@@ -44,6 +44,11 @@
 #include <utility>
 #include <vector>
 
+#ifdef AG_PYTHON_EXT
+#define PY_SSIZE_T_CLEAN
+#include <Python.h>
+#endif
+
 #ifdef _WIN32
 #ifndef NOMINMAX
 #define NOMINMAX
@@ -2518,3 +2523,10 @@ AG_API int64_t ag_generate(void* handle, const uint32_t* prefix, size_t prefix_l
 }
 
 }  // extern "C"
+
+#ifdef AG_PYTHON_EXT
+PyMODINIT_FUNC PyInit__core(void) {
+    static PyModuleDef def = {PyModuleDef_HEAD_INIT, "any_gram._core", nullptr, -1, nullptr};
+    return PyModule_Create(&def);
+}
+#endif

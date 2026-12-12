@@ -50,6 +50,7 @@ setup(
             'any_gram._core',
             sources=['any_gram/_core.cpp'],
             language='c++',
+            define_macros=[('AG_PYTHON_EXT', '1')],
             extra_compile_args=extra_compile_args,
             extra_link_args=extra_link_args,
         )

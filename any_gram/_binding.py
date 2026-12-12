@@ -26,8 +26,10 @@ def _prebuilt_path() -> Path | None:
     ext_suffix = sysconfig.get_config_var('EXT_SUFFIX')
     candidates = [pkg_dir / f'_core{ext_suffix}'] if ext_suffix else []
     candidates += sorted(pkg_dir.glob('_core*.so')) + sorted(pkg_dir.glob('_core*.pyd'))
+    # pip refreshes mtimes in extraction order on wheel install; only rebuild on mtime in git checkouts.
+    in_source_tree = (pkg_dir.parent / '.git').exists()
     for p in candidates:
-        if p.exists() and p.stat().st_mtime >= SRC_PATH.stat().st_mtime:
+        if p.exists() and (not in_source_tree or p.stat().st_mtime >= SRC_PATH.stat().st_mtime):
             return p
     return None
 
