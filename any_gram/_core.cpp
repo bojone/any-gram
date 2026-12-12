@@ -2085,15 +2085,14 @@ void build_weiner_links(const std::vector<IdxT>& sa, const std::vector<IdxT>& b_
 
     auto run_passes = [&](auto&& lca) {
         struct VFrame { IdxT node, first_k; };
-        auto walk = [&](uint32_t w, std::vector<VFrame>& vstk, auto need_dst_tag, auto&& emit) {
-            constexpr bool NEED_DST = decltype(need_dst_tag)::value;
+        auto walk = [&](uint32_t w, std::vector<VFrame>& vstk, bool need_dst, auto&& emit) {
             IdxT beg = bwt_off[w], cnt = bwt_off[w + 1] - beg;
             const IdxT* pos_list = bp + beg;
             vstk.clear();
             vstk.push_back({0, 0});
             auto flush_node = [&](IdxT top_node, IdxT fk, IdxT lk_k, IdxT stop_anc) {
                 IdxT dst = 0;
-                if constexpr (NEED_DST) {
+                if (need_dst) {
                     dst = (fk == lk_k) ? static_cast<IdxT>(S_rep + M - size_t(sap[pos_list[fk]]))
                                        : lca(lp_p[lf_of(w, fk)], lp_p[lf_of(w, lk_k)]);
                 }
@@ -2129,7 +2128,7 @@ void build_weiner_links(const std::vector<IdxT>& sa, const std::vector<IdxT>& b_
             while (true) {
                 size_t ti = next_t.fetch_add(1, std::memory_order_relaxed);
                 if (ti >= tok_order.size()) break;
-                walk(tok_order[ti], vstk, std::false_type{}, [&](IdxT x, IdxT) {
+                walk(tok_order[ti], vstk, false, [&](IdxT x, IdxT) {
                     deg_a[x].fetch_add(1, std::memory_order_relaxed);
                 });
             }
@@ -2152,7 +2151,7 @@ void build_weiner_links(const std::vector<IdxT>& sa, const std::vector<IdxT>& b_
                 size_t ti = next_t.fetch_add(1, std::memory_order_relaxed);
                 if (ti >= tok_order.size()) break;
                 uint32_t w = tok_order[ti];
-                walk(w, vstk, std::true_type{}, [&](IdxT x, IdxT dst) {
+                walk(w, vstk, true, [&](IdxT x, IdxT dst) {
                     IdxT pos = ehd[x] + deg_a[x].fetch_add(1, std::memory_order_relaxed);
                     etd[pos] = SAM<IdxT>::pack_edge(w, dst);
                 });

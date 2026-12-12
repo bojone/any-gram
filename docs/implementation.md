@@ -54,7 +54,7 @@
 3. **BWT 分桶与并行虚树 Weiner 链接（`build_weiner_links`）**：
    - 调用 `parallel_bucket_sort` 按右扩展词 $`w = T^R[\mathrm{SA}_R[i] - 1] - 1`$ 分桶得到 `bwt_off / bwt_pos`，随后立即释放反转流 $`T^R`$。
    - 真实语料上 $`\mathrm{ST}(T^R)`$ 平均深度仅 ~3.5～4.5、最大仅 ~150～220。当 `max_depth <= 512` 时直接跳过 HLD，采用零内存的 3 行直爬 `lca(u, v)`；仅当 `max_depth > 512`（极端病态重复串）时自动调用 `build_hld`（基于 `group_by_key` + BFS + 重儿子链）保证 $`O(\log S_{\mathrm{rep}})`$ 最坏界。
-   - 按桶大小降序动态调度所有非空词桶，在 `build_weiner_links` 内跑两遍无锁并行虚树：Pass 1（`NEED_DST = false`）计度时完全跳过 `lf_of` 与目标 `lca`；前缀和得到 `edge_head` 后，Pass 2（`NEED_DST = true`）利用免 `ISA` 的保序 LF 映射将打包边散射至 `edge_td`，释放 `bwt_pos`；随后 `parallel_dynamic` 逐状态排序出边（`<= 32` 插入排序，更大 `std::sort`），并由 `b_off` 直接填充 `root_trans`。
+   - 按桶大小降序动态调度所有非空词桶，在 `build_weiner_links` 内跑两遍无锁并行虚树：Pass 1（`need_dst = false`）计度时完全跳过 `lf_of` 与目标 `lca`；前缀和得到 `edge_head` 后，Pass 2（`need_dst = true`）利用免 `ISA` 的保序 LF 映射将打包边散射至 `edge_td`，释放 `bwt_pos`；随后 `parallel_dynamic` 逐状态排序出边（`<= 32` 插入排序，更大 `std::sort`），并由 `b_off` 直接填充 `root_trans`。
 4. **全阶折扣、原始流、回退权重与一元分布（`estimate_discounts`）**：
    - `estimate_discounts` 在 `S_rep` 与 `(sa, leaf_parent)` 上并行累加全阶 $`c^\ast`$ 直方图：为避免高并发原子争用，前 `hot = 256` 阶使用线程私有累加数组，更高长尾阶使用共享原子数组；再做后缀差分恢复单例计数 `n[0]`，池化估计 `D_glob`，收缩并取后缀最小值裁剪冗余尾部得到 `D_cont`，重建区间乘积缓存后立即释放 `sa` 与 `leaf_parent`。
    - 顺序写出紧凑原始流 `corpus16` / `corpus32`；在 `S_rep` 上单趟并行计算 `tot_cs` 与 `gamma_cont`；由 `root_trans` 一次扫出经验一元 `p_emp` 与 KN 续接一元 `p1`。
