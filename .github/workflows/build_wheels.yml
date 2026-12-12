@@ -47,8 +47,7 @@ jobs:
           CIBW_ENVIRONMENT_MACOS: 'MACOSX_DEPLOYMENT_TARGET=11.0'
           CIBW_TEST_REQUIRES: 'numpy'
           CIBW_TEST_COMMAND: >-
-            python -c "import any_gram; from any_gram._binding import _prebuilt_path; assert _prebuilt_path() is not None; lm = any_gram.AnyGram(order='inf', n_threads=2).fit([[0, 1, 2, 0, 1], [1, 2, 3]], vocab_size=4); assert lm.order == 'inf' and len(lm.generate([0, 1], max_tokens=8, seed=42)) == 8"
-            && python -c "import sys, unittest; sys.path.insert(0, '{project}/tests'); import test_any_gram as t; r = unittest.TextTestRunner(verbosity=1).run(unittest.defaultTestLoader.loadTestsFromModule(t)); sys.exit(0 if r.wasSuccessful() else 1)"
+            python -c "import any_gram, io, sys, unittest; from any_gram._binding import _prebuilt_path; assert _prebuilt_path() is not None, 'prebuilt extension missing'; lm = any_gram.AnyGram(order='inf', n_threads=2).fit([[0, 1, 2, 0, 1], [1, 2, 3]], vocab_size=4); assert lm.order == 'inf' and len(lm.generate([0, 1], max_tokens=8, seed=42)) == 8; sys.path.insert(0, '{project}/tests'); import test_any_gram as t; buf = io.StringIO(); r = unittest.TextTestRunner(stream=buf, verbosity=2).run(unittest.defaultTestLoader.loadTestsFromModule(t)); sys.stderr.write(buf.getvalue()); print('::error::' + buf.getvalue()[-3500:].replace('%', '%25').replace('\r', '%0D').replace('\n', '%0A')) if not r.wasSuccessful() else None; sys.exit(0 if r.wasSuccessful() else 1)"
 
       - uses: actions/upload-artifact@v4
         with:
