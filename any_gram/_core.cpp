@@ -139,7 +139,8 @@ struct MMapFile {
 
     bool open(const char* path) {
 #ifdef _WIN32
-        hfile = CreateFileA(path, GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+        hfile = CreateFileA(path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE, nullptr,
+                            OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
         if (hfile == INVALID_HANDLE_VALUE) return false;
         LARGE_INTEGER sz;
         if (!GetFileSizeEx(hfile, &sz)) return false;

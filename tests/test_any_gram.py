@@ -229,15 +229,15 @@ class TestAnyGram(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             path = Path(td) / 'inf.agm'
             lm_inf.save(path)
-            lm_loaded = AnyGram.load(path, n_threads=4)
-            for n in (1, 2, 3, 6, 10):
-                lm_n = AnyGram(order=n, m_prior=50.0, n_threads=4).fit(docs, vocab_size=V)
-                p_sep = np.concatenate(lm_n.scores(test_docs))
-                p_uni = np.concatenate(lm_inf.scores(test_docs, order=n))
-                p_ld = np.concatenate(lm_loaded.scores(test_docs, order=n))
-                assert np.array_equal(
-                    p_sep, p_uni), f'order={n} mismatch between separate fit and inf-fit query'
-                assert np.array_equal(p_sep, p_ld), f'order={n} mismatch after save/load'
+            with AnyGram.load(path, n_threads=4) as lm_loaded:
+                for n in (1, 2, 3, 6, 10):
+                    lm_n = AnyGram(order=n, m_prior=50.0, n_threads=4).fit(docs, vocab_size=V)
+                    p_sep = np.concatenate(lm_n.scores(test_docs))
+                    p_uni = np.concatenate(lm_inf.scores(test_docs, order=n))
+                    p_ld = np.concatenate(lm_loaded.scores(test_docs, order=n))
+                    assert np.array_equal(
+                        p_sep, p_uni), f'order={n} mismatch between separate fit and inf-fit query'
+                    assert np.array_equal(p_sep, p_ld), f'order={n} mismatch after save/load'
 
     def test_convergence(self):
         test_limit_convergence_and_nesting()
@@ -553,14 +553,15 @@ class TestAnyGram(unittest.TestCase):
                     b = np.concatenate(m.scores(test_docs, order=n))
                     assert np.array_equal(a, b), f'{name} mismatch at order={n}'
             lib.ag_free(h64)
+            ref.free()
 
             uni = AnyGram(order=1, n_threads=2).fit(docs, V)
             uni_path = Path(td) / 'uni.agm'
             uni.save(uni_path)
             for up in (False, True):
-                u2 = AnyGram.load(uni_path, n_threads=2, unpack=up)
-                assert np.array_equal(np.concatenate(uni.scores(test_docs)),
-                                      np.concatenate(u2.scores(test_docs)))
+                with AnyGram.load(uni_path, n_threads=2, unpack=up) as u2:
+                    assert np.array_equal(np.concatenate(uni.scores(test_docs)),
+                                          np.concatenate(u2.scores(test_docs)))
 
             # Large vocabulary (>= 65535) keeps 8-byte edges and 4-byte corpus, and a hub token
             # followed by 66k distinct tokens forces a heavy (> 65536-edge) 256-state CSR block.
@@ -570,15 +571,20 @@ class TestAnyGram(unittest.TestCase):
             big_lm = AnyGram(order='inf', m_prior=50.0, n_threads=4).fit(big_docs, big_v)
             big_path = Path(td) / 'big_v.agm'
             big_lm.save(big_path)
-            big_loaded = AnyGram.load(big_path, n_threads=4)
-            big_unpacked = AnyGram.load(big_path, n_threads=4, unpack=True)
             assert big_path.read_bytes()[74:76] == bytes([8, 4])
             probes = [[0, 25000, 0, 65999], [1, 2, 3]] + big_docs[1:3]
-            for n in (1, 2, 3, 'inf'):
-                a = np.concatenate(big_lm.scores(probes, order=n))
-                b = np.concatenate(big_loaded.scores(probes, order=n))
-                c = np.concatenate(big_unpacked.scores(probes, order=n))
-                assert np.array_equal(a, b) and np.array_equal(a, c), f'big-vocab mismatch at {n}'
+            with AnyGram.load(big_path,
+                              n_threads=4) as big_loaded, AnyGram.load(big_path,
+                                                                       n_threads=4,
+                                                                       unpack=True) as big_unpacked:
+                for n in (1, 2, 3, 'inf'):
+                    a = np.concatenate(big_lm.scores(probes, order=n))
+                    b = np.concatenate(big_loaded.scores(probes, order=n))
+                    c = np.concatenate(big_unpacked.scores(probes, order=n))
+                    assert np.array_equal(a, b) and np.array_equal(a,
+                                                                   c), f'big-vocab mismatch at {n}'
+            for _, m in models:
+                m.free()
 
     def test_wide_storage_unpack(self):
         import ctypes
@@ -692,11 +698,11 @@ def test_32_vs_64_bit_parity():
             lib.ag_free(h64)
             assert struct.unpack('<I', p32.read_bytes()[56:60])[0] == 0
             assert struct.unpack('<I', p64.read_bytes()[56:60])[0] == 1
-            m32, m64 = AnyGram.load(p32, n_threads=4), AnyGram.load(p64, n_threads=4)
-            for n in (1, 2, 3, 6, 'inf'):
-                a = np.concatenate(m32.scores(test_docs, order=n))
-                b = np.concatenate(m64.scores(test_docs, order=n))
-                assert np.array_equal(a, b), f'32/64 mismatch at trial={trial} order={n}'
+            with AnyGram.load(p32, n_threads=4) as m32, AnyGram.load(p64, n_threads=4) as m64:
+                for n in (1, 2, 3, 6, 'inf'):
+                    a = np.concatenate(m32.scores(test_docs, order=n))
+                    b = np.concatenate(m64.scores(test_docs, order=n))
+                    assert np.array_equal(a, b), f'32/64 mismatch at trial={trial} order={n}'
 
 
 def test_limit_convergence_and_nesting():
@@ -739,14 +745,14 @@ def test_save_load_threads_and_metrics(tmp_path):
         assert abs(b1 - b8) < 1e-9 and n1 == n8 == 150
         path = tmp_path / f'model_{order}.agm'
         lm1.save(path)
-        loaded = AnyGram.load(path, n_threads=4)
-        b_load, _ = loaded.score(test_docs)
-        assert abs(b1 - b_load) < 1e-12
-        assert loaded.order == order
-        ppl = loaded.ppl(test_docs)
-        bpb = loaded.bpb(test_docs, [45] * 10)
-        assert math.isclose(ppl, 2.0**(b1 / 150), rel_tol=1e-12)
-        assert math.isclose(bpb, b1 / 450.0, rel_tol=1e-12)
+        with AnyGram.load(path, n_threads=4) as loaded:
+            b_load, _ = loaded.score(test_docs)
+            assert abs(b1 - b_load) < 1e-12
+            assert loaded.order == order
+            ppl = loaded.ppl(test_docs)
+            bpb = loaded.bpb(test_docs, [45] * 10)
+            assert math.isclose(ppl, 2.0**(b1 / 150), rel_tol=1e-12)
+            assert math.isclose(bpb, b1 / 450.0, rel_tol=1e-12)
         per_doc = lm1.scores(test_docs, order=order)
         assert all(s.ndim == 1 and len(s) == 15 and np.all(s > 0) for s in per_doc)
         assert math.isclose(float(np.sum(per_doc)), b1, rel_tol=1e-12)

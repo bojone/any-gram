@@ -45,7 +45,7 @@ jobs:
         run: |
           python -m cibuildwheel --output-dir wheelhouse > cibw.log 2>&1 || {
             cat cibw.log
-            python -c "import pathlib, re; lines = pathlib.Path('cibw.log').read_text(errors='replace').splitlines(); hits = [l[:300] for l in lines if re.search(r'error C|error:|Traceback|FAILED|AssertionError|RuntimeError|ValueError|fatal error', l)]; out = ' | '.join(hits[-25:] + ['--- TAIL ---'] + [l[:200] for l in lines[-15:]]); print('::error::' + out[:5800])"
+            python -c "import pathlib, re; lines = pathlib.Path('cibw.log').read_text(errors='replace').splitlines(); hits = [l[:300] for l in lines if re.search(r'^ERROR:|^FAIL:|error C|error:|\w+Error:|Permission denied|fatal error', l) and 'cibuildwheel: Command' not in l]; out = ' | '.join(hits[-25:] + ['--- TAIL ---'] + [l[:200] for l in lines[-12:]]); print('::error::' + out[:5800])"
             exit 1
           }
           cat cibw.log
