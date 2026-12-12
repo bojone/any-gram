@@ -1,0 +1,49 @@
+[[中文](README.md)|English]
+
+# Test Suite
+
+Python tests use only the standard library (`unittest`) and `numpy`; native tests require a C++17 compiler.
+
+## Run
+
+```bash
+python3 tests/test_any_gram.py
+mkdir -p build
+g++ -O2 -std=c++17 -pthread tests/test_core.cpp -o build/test_core
+./build/test_core
+```
+
+Coverage:
+- **Brute-force parity**: `order = 1, 2, 3, 4, 6, 8, inf` checked token-by-token against an independent pure-Python dictionary-enumeration reference (max relative error `< 1e-14`).
+- **$`n \to \infty`$ convergence & multi-order consistency**: `AnyGram(order='inf').score(docs, order=n)` is bit-identical to fitting `AnyGram(order=n)` separately, and converges exactly to `inf` once $`n-1`$ exceeds the longest matched history suffix.
+- **Full-order discounts and long matches**: independent enumeration beyond order 96; verifies that both continuation and finite-order top discounts are bounded above by the global prior, that continuation discounts are non-decreasing across orders, and that redundant constant-tail rows are trimmed; block boundaries, evidence-free tails, product underflow, and finite-history sufficiency. Old formats and invalid discount tables are rejected.
+- **Sparse top cache & multi-order consistency**: checks bitvector-indexed top-level backoff weights (`top_vals`) against the independent reference across `order = 1..8, inf`, including repeated finite-order queries on the same unbounded handle across 32/64-bit paths and `unpack`.
+- **Next-token probabilities & sampling**: verifies `next_probs()` sums to 1 and matches `scores()` token-by-token across `order = 1, 2, 3, 6, 'inf'`, empty/non-empty prefixes, and `mmap` / `unpack`; verifies `generate()` empirical sampling frequencies, deterministic `seed` parity, greedy & temperature decoding, `eos_token` stopping, and parameter validation.
+- **Persistence & metrics**: `.agm` save/load roundtrips, `ppl` / `bpb` accounting, and metadata restoration.
+- **Wide-array unpacking**: all four narrow/wide combinations of `link / root`, 6/8-byte edges and 2/4-byte corpus streams, mmap expansion, and save/reload roundtrips. Native tests also cover owned wide arrays retained after fitting, checking buffer reuse and bit-parity after repeated unpacking and re-compaction.
+- **Large-scale indexing & succinct storage**: bit-parity between 32-bit and forced 64-bit index paths, multi-thread consistency of parallel suffix-array construction and prefix doubling for documents $`\ge 2^{18}`$ tokens, and bit-exact roundtrips of the lossless repeat-only `ANYGRAM1` format across independent Python decoding, zero-copy `mmap`, `unpack=True` expansion, and re-saving (including 8-byte edges, 4-byte corpus streams, and high-degree heavy CSR blocks).
+- **Large task counts & deep-tree fallback**: the native test verifies worker counts, partition boundaries, and total coverage beyond $`2^{31}`$, $`2^{32}`$, and $`2^{40}`$, and runs a 5000-token repeated spine to exercise the `build_hld` LCA fallback (`depth > 512`).
+- **Edge cases & input validation**: empty documents, empty corpora, unseen tokens, negative IDs / lengths, mismatched `(flat, lens)`, invalid hyperparameters (`m_prior`, `eps`, `n_threads`, `vocab_size >= 2^23`), and context-manager cleanup (`with AnyGram.load(...) as lm:`).
+
+## Sanitizer Checks
+
+```bash
+# ASan + UBSan (full Python test suite)
+g++ -O1 -g -std=c++17 -fsanitize=address,undefined -fno-omit-frame-pointer \
+    -shared -fPIC -pthread any_gram/_core.cpp -o /tmp/libag_asan.so
+
+LD_PRELOAD=$(g++ -print-file-name=libasan.so) ASAN_OPTIONS=detect_leaks=0 python3 -c "
+import ctypes, sys, unittest
+sys.path.insert(0, '.')
+_orig = ctypes.CDLL
+ctypes.CDLL = lambda path, *a, **kw: _orig('/tmp/libag_asan.so', *a, **kw)
+sys.path.insert(0, 'tests')
+import test_any_gram as t
+res = unittest.TextTestRunner().run(unittest.defaultTestLoader.loadTestsFromModule(t))
+sys.exit(0 if res.wasSuccessful() else 1)
+"
+
+# TSan (data-race check on native C++ tests)
+g++ -O1 -g -std=c++17 -fsanitize=thread -pthread tests/test_core.cpp -o /tmp/test_core_tsan
+/tmp/test_core_tsan
+```

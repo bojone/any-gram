@@ -1,0 +1,352 @@
+[[中文](algorithm.md)|English]
+
+# Algorithm & Mathematical Principles of any-gram
+
+This document develops the mathematical formulation and linear-space indexing algorithms of `any-gram` from first principles:
+
+1. **Section 1**: $`n`$-gram language models, smoothing, Modified Kneser-Ney (MKN), and why naively taking $`n \to \infty`$ degenerates;
+2. **Section 2**: How **Shrinkage-MKN** unifies every finite order $`n`$ and $`n = \infty`$ under one non-degenerate definition;
+3. **Section 3**: How **suffix-automaton / suffix-tree duality** and **telescoping sums** evaluate exact unbounded continuation counts in linear space $`O(M)`$ and full multi-core parallelism;
+4. **Section 4**: Complexity, fit-once multi-order querying, and exact next-token distributions / autoregressive sampling.
+
+---
+
+## 1. Background: From $`n`$-gram Language Models to MKN
+
+### 1.1 Language models, $`n`$-grams, and why smoothing is needed
+
+**Basic notation**: Let the vocabulary be $`\mathcal{V} = \{0, 1, \dots, V - 1\}`$ of size $`V`$, and let the training corpus consist of $`D`$ documents containing $`N`$ tokens in total. Index the tokens of a single document from 1 as $`w_1, w_2, \dots, w_L`$.
+
+A **language model** assigns a probability to a document via the chain rule:
+
+$$
+P(w_1, w_2, \dots, w_L) = \prod_{i=1}^{L} P(w_i \mid w_1, \dots, w_{i-1})
+$$
+
+Two equivalent cross-entropy metrics (both lower-is-better) are commonly used to evaluate a model:
+
+- **Perplexity (PPL)**: $`2^{-\frac{1}{N_{\mathrm{eval}}} \sum \log_2 P(w_i \mid w_{ < i })`$, the effective branching factor per token;
+- **Bits per byte (BPB)**: $`-\frac{1}{N_{\mathrm{bytes}}} \sum \log_2 P(w_i \mid w_{ < i })`$, where $`N_{\mathrm{bytes}}`$ is the total UTF-8 byte length of the heldout text. Because different tokenizers split text into different token counts, normalizing by UTF-8 bytes makes BPB directly comparable across tokenizers.
+
+An **$`n`$-gram model** approximates $`P(w_i \mid w_{1:i-1})`$ using only the preceding $`n-1`$ tokens. More generally, at position $`i \ge 1`$, there are $`i - 1`$ preceding tokens; denote the length-$`k`$ context suffix ($`0 \le k \le i - 1`$) by
+
+$$
+h_k = w_{i-k:i-1} \qquad (h_0 = \varepsilon \text{ is the empty context})
+$$
+
+Write $`h_k w`$ for the $`(k+1)`$-gram formed by appending $`w`$ to $`h_k`$, and $`c(s)`$ for the raw occurrence count of sequence $`s`$ in the training corpus. All sums over continuations $`w' \in \mathcal{V}`$ below count **within-document** continuations only (never crossing document boundaries).
+
+A naive maximum-likelihood estimate $`P_{\mathrm{MLE}}(w \mid h_{n-1}) = \frac{c(h_{n-1} w)}{\sum_{w' \in \mathcal{V}} c(h_{n-1} w')}`$ suffers from **zero-probability collapse**: any unseen $`n`$-gram receives probability $`0`$, sending $`-\log_2 P`$, PPL, and BPB to $`+\infty`$. As $`n`$ grows, almost every test $`n`$-gram is unseen.
+
+**Smoothing** fixes this in two steps:
+
+1. **Discounting**: shave a small amount of probability mass off every observed continuation;
+2. **Interpolated backoff**: redistribute that shaved mass to shorter contexts (stepping down from $`h_{n-1}`$ to $`h_{n-2}`$, all the way to the unigram base), so unseen long sequences inherit positive probability from shorter observed patterns.
+
+### 1.2 Full definition of Modified Kneser-Ney (MKN-$`n`$)
+
+**Interpolated Modified Kneser-Ney (MKN; Chen & Goodman, 1998)** is the gold standard among count-based $`n`$-gram models thanks to two key ideas:
+
+1. **Three-tier absolute discounting**: Low-count and high-count $`k`$-grams overfit differently. At each order $`k \ge 2`$, MKN maintains three non-negative discount parameters $`D_{k,1}, D_{k,2}, D_{k,3+}`$ (bounded by $`0 \le D_{k,1} \le 1,\; 0 \le D_{k,2} \le 2,\; 0 \le D_{k,3+} \le 3`$) for counts 1, 2, and $`\ge 3`$, respectively, defining the order-$`k`$ **absolute discount function** $`D_k : \mathbb{Z}_{\ge 0} \to \mathbb{R}_{\ge 0}`$:
+
+$$
+D_k(x) = \begin{cases}
+0, & x = 0 \\
+D_{k,1}, & x = 1 \\
+D_{k,2}, & x = 2 \\
+D_{k,3+}, & x \ge 3
+\end{cases}
+$$
+
+Because $`0 \le D_k(x) \le x`$, we always have $`\max(x - D_k(x),\, 0) = x - D_k(x)`$ for every non-negative integer count $`x`$. Sections 1.3 and 2 specify how these discount parameters are estimated.
+
+2. **Left-continuation counts $`c^\ast`$ at backoff levels (the core idea of Kneser-Ney)**: Consider a classic example—in English news, `"Francisco"` has a high raw count $`c(\text{Francisco})`$, yet it almost always follows `"San"`. When a backoff model falls all the way down to a context-free unigram to guess a word after an unfamiliar history, it should *not* assign high probability to `"Francisco"`; it should favor versatile words like `"the"` or `"of"` that appear after thousands of *distinct* preceding words. For any sequence $`s`$, define its **left-continuation count** as
+
+$$
+c^\ast(s) = \bigl|\{u \in \mathcal{V} \cup \{\langle \mathrm{s}\rangle\} : c(u s) > 0\}\bigr|
+$$
+
+where $`u s`$ prepends token $`u`$ to the left of $`s`$ and $`\langle \mathrm{s}\rangle`$ marks document starts. In words, $`c^\ast(s)`$ counts how many *distinct* tokens immediately precede $`s`$ anywhere in the training corpus (appearing at a document start counts as one left neighbor $`\langle \mathrm{s}\rangle`$).
+
+With single-`<s>` boundary truncation (contexts never cross document starts and no extra padding symbols are prepended), standard interpolated MKN-$`n`$ predicts $`w = w_i`$ (preceded by $`i - 1`$ tokens) as follows:
+
+- **Case A: Document-initial token ($`i = 1`$) or unigram model ($`n = 1`$)**—no context is available, so the model uses the additively smoothed empirical unigram distribution:
+
+$$
+P_{\mathrm{emp}}(w) = \frac{c(w) + \varepsilon}{N + \varepsilon V}
+$$
+
+with a small floor $`\varepsilon > 0`$ (default $`\varepsilon = 10^{-4}`$) ensuring strictly positive probability even for unseen tokens.
+
+- **Case B: $`n \ge 2`$ with full context ($`i - 1 \ge n - 1`$)—top level (order $`n`$)**—uses raw counts $`c(h_{n-1} w)`$, the order-$`n`$ discount function $`D_n(\cdot)`$, and the top-level backoff weight $`\gamma_n(h_{n-1})`$:
+
+$$
+P_{\mathrm{top}}^{(n)}(w \mid h_{n-1}) = \frac{\max\Big(c(h_{n-1} w) - D_n\big(c(h_{n-1} w)\big),\, 0\Big)}{\sum_{w' \in \mathcal{V}} c(h_{n-1} w')} + \gamma_n(h_{n-1})\,P_{\mathrm{cont}}(w \mid h_{n-2})
+$$
+
+where the **top-level backoff weight** $`\gamma_n(h_{n-1})`$ is uniquely determined by requiring $`\sum_{w \in \mathcal{V}} P_{\mathrm{top}}^{(n)}(w \mid h_{n-1}) = 1`$:
+
+$$
+\gamma_n(h_{n-1}) = \begin{cases}
+\dfrac{\sum_{w' \in \mathcal{V}} D_n\big(c(h_{n-1} w')\big)}{\sum_{w' \in \mathcal{V}} c(h_{n-1} w')}, & \sum_{w' \in \mathcal{V}} c(h_{n-1} w') > 0 \\[10pt]
+1, & \sum_{w' \in \mathcal{V}} c(h_{n-1} w') = 0
+\end{cases}
+$$
+
+Check normalization: assuming $`\sum_{w \in \mathcal{V}} P_{\mathrm{cont}}(w \mid h_{n-2}) = 1`$, summing $`P_{\mathrm{top}}^{(n)}(w \mid h_{n-1})`$ over $`w \in \mathcal{V}`$ cancels the subtracted $`-D_n(\cdot)`$ terms against the numerator of $`\gamma_n(h_{n-1})`$, yielding exactly $`1`$. When $`h_{n-1}`$ has no within-document continuations (unseen or only observed at document ends, so the denominator is 0), the first term is 0 and $`\gamma_n(h_{n-1}) = 1`$, passing all probability mass unchanged to the shorter context.
+
+- **Case C: Backoff levels (orders $`2 \dots n-1`$, context length $`1 \le k \le n - 2`$), and early document positions $`2 \le i \le n - 1`$ (starting directly at $`k = i - 1`$)**—use left-continuation counts $`c^\ast(h_k w)`$, discount function $`D_{k+1}(\cdot)`$, and backoff weight $`\gamma_{k+1}(h_k)`$:
+
+$$
+P_{\mathrm{cont}}(w \mid h_k) = \frac{\max\Big(c^\ast(h_k w) - D_{k+1}\big(c^\ast(h_k w)\big),\, 0\Big)}{\sum_{w' \in \mathcal{V}} c^\ast(h_k w')} + \gamma_{k+1}(h_k)\,P_{\mathrm{cont}}(w \mid h_{k-1})
+$$
+
+Again, normalization $`\sum_{w \in \mathcal{V}} P_{\mathrm{cont}}(w \mid h_k) = 1`$ uniquely determines the **order-$`(k+1)`$ backoff weight** $`\gamma_{k+1}(h_k)`$:
+
+$$
+\gamma_{k+1}(h_k) = \begin{cases}
+\dfrac{\sum_{w' \in \mathcal{V}} D_{k+1}\big(c^\ast(h_k w')\big)}{\sum_{w' \in \mathcal{V}} c^\ast(h_k w')}, & \sum_{w' \in \mathcal{V}} c^\ast(h_k w') > 0 \\[10pt]
+1, & \sum_{w' \in \mathcal{V}} c^\ast(h_k w') = 0
+\end{cases}
+$$
+
+- **Base level ($`k = 0`$, empty context $`h_0 = \varepsilon`$)**—the continuation unigram floored with a tiny uniform prior $`\varepsilon / V`$ for unseen tokens:
+
+$$
+P_{\mathrm{cont}}(w \mid h_0) = (1 - \varepsilon)\,\frac{c^\ast(w)}{\sum_{w' \in \mathcal{V}} c^\ast(w')} + \frac{\varepsilon}{V}
+$$
+
+By induction from $`k = 0`$ upward, every order and every context produces a strictly positive, exactly normalized distribution over $`\mathcal{V}`$.
+
+### 1.3 What happens if we naively take $`n \to \infty`$?
+
+Let $`l`$ ($`0 \le l \le i - 1`$) be the longest suffix of $`w_{1:i-1}`$ (at $`i \ge 2`$) that appears anywhere in training.
+
+- If $`l = 0`$ (the preceding token was never seen), every level $`k \ge 1`$ has $`\gamma = 1`$ and falls straight through to $`P_{\mathrm{cont}}(w_i \mid h_0)`$.
+- If $`l \ge 1`$, then for every $`n > l + 1`$, the top-order context $`h_{n-1}`$ is unseen ($`\gamma_n(h_{n-1}) = 1`$), as is every length above $`l`$. Therefore **the count structure has an exact, well-defined limit as $`n \to \infty`$**:
+
+$$
+P_{\mathrm{MKN}\text{-}\infty}(w_i \mid w_{1:i-1}) = P_{\mathrm{cont}}(w_i \mid h_l)
+$$
+
+i.e. pure $`c^\ast`$ backoff starting from the longest matched history suffix $`h_l`$.
+
+**The sole mathematical obstacle is discount estimation.** Standard MKN estimates discounts independently at each order $`k \ge 2`$ from "count-of-counts" statistics: let $`n_{k,r}`$ be the number of distinct $`k`$-grams whose count ($`c`$ at the top level, $`c^\ast`$ at backoff levels) equals $`r`$ (so $`n_{k,1}`$ is the number of singletons, $`n_{k,2}`$ the number of count-2 types, etc.). Chen & Goodman's Good-Turing formulas are:
+
+$$
+y_k = \frac{n_{k,1}}{n_{k,1} + 2 n_{k,2}}, \qquad
+D_{k,1}^{\mathrm{CG}} = 1 - 2 y_k \frac{n_{k,2}}{n_{k,1}}, \qquad
+D_{k,2}^{\mathrm{CG}} = 2 - 3 y_k \frac{n_{k,3}}{n_{k,2}}, \qquad
+D_{k,3+}^{\mathrm{CG}} = 3 - 4 y_k \frac{n_{k,4}}{n_{k,3}}
+$$
+
+Boundary fallbacks (matching `any-gram`): if $`n_{k,1} = 0`$ or $`n_{k,2} = 0`$, all three discounts default to $`0.5`$; if $`n_{k,3} = 0`$, set $`D_{k,2}^{\mathrm{CG}} = D_{k,1}^{\mathrm{CG}}`$; if $`n_{k,3} = 0`$ or $`n_{k,4} = 0`$, set $`D_{k,3+}^{\mathrm{CG}} = D_{k,2}^{\mathrm{CG}}`$; if any tier leaves its valid range $`(0, 1]`$, $`(0, 2]`$, $`(0, 3]`$, all three fall back to $`y_k`$.
+
+At high orders, independent per-order estimation breaks down completely:
+
+1. **Singleton domination drives $`D_{k,1}^{\mathrm{CG}} \to 1`$**: Almost all long $`k`$-grams occur once ($`n_{k,2} / n_{k,1} \to 0`$), forcing $`y_k \to 1`$ and $`D_{k,1}^{\mathrm{CG}} \to 1`$. A singleton continuation then retains mass $`1 - D_{k,1} \to 0`$ and $`\gamma \to 1`$, wiping out the high-order match and collapsing the model back to low orders.
+2. **Small-sample oscillation**: $`n_{k,3}`$ and $`n_{k,4}`$ vanish quickly, making $`D_{k,2}^{\mathrm{CG}}`$ and $`D_{k,3+}^{\mathrm{CG}}`$ noisy.
+
+---
+
+## 2. Unified Model: Shrinkage-MKN
+
+To give **every finite order $`n`$ and $`n \to \infty`$ one consistent, non-degenerate definition**, `any-gram` makes a single refinement to discount estimation: **each order's Chen & Goodman discounts are shrunk by effective sample size toward a corpus-wide pooled prior, and capped above by that prior.**
+
+This is the sole model definition, with no fixed order cutoff or bucket. One exact implementation convention is worth stating explicitly: all count-of-counts histograms (both backoff $`c^\ast`$ histograms $`n_{k,r}`$ and finite-order top-level raw-count histograms) are accumulated over the full separator-delimited stream $`T`$ of Section 3.1—so separator-containing $`k`$-grams are included, and stream prefixes $`T[0..p]`$ with no left neighbor are counted as singletons in $`n_{k,1}`$—whereas predicted continuations $`w'`$ and backoff weights $`\gamma`$ in Section 1.2 strictly range over within-document vocabulary tokens $`\mathcal{V}`$. For all backoff levels ($`k \ge 2`$), define the **highest evidence-bearing discount order** $`J`$ as
+
+$$
+J = \max\Big(\{1\} \cup \{k \ge 2 : n_{k,2} + n_{k,3} + n_{k,4} > 0\}\Big)
+$$
+
+$`J`$ is determined solely by the corpus (not a hyperparameter or a cap on matching/query order). Every order $`k > J`$ has $`n_{k,2} = n_{k,3} = n_{k,4} = 0`$, so the shrinkage rule below assigns $`\hat{D}_k = \bar{D}`$ identically; infinitely many orders thus require only a finite table plus a constant prior tail.
+
+### 2.1 Global prior $`\bar{D}`$
+
+Pool the per-order $`c^\ast`$ histograms $`(n_{k,1}, n_{k,2}, n_{k,3}, n_{k,4})`$ across $`2 \le k \le J`$ weighted by effective sample size $`n_{k,2}`$:
+
+$$
+N_r = \sum_{k=2}^{J} \frac{n_{k,2}}{\max_{2 \le j \le J} n_{j,2}}\, n_{k,r} \qquad (r = 1, 2, 3, 4)
+$$
+
+Dividing by the maximum avoids floating-point overflow while keeping real-valued weights. If no order has $`n_{k,2} > 0`$, the prior defaults to $`\bar{D} = (0.5, 0.5, 0.5)`$; otherwise applying the Section 1.3 Chen & Goodman formula once to $`(N_1, N_2, N_3, N_4)`$ yields the **global prior** $`\bar{D} = (\bar{D}_1, \bar{D}_2, \bar{D}_3)`$ (subscript $`3`$ denotes the $`3+`$ bin). Because low orders (2–4) have vastly larger $`n_{k,2}`$, they naturally dominate the pool and prevent high-order singletons from pushing $`\bar{D}_1`$ toward $`1`$.
+
+### 2.2 Per-order shrinkage and prior upper bound (suffix minimum)
+
+Index the three discount bins by $`r \in \{1, 2, 3\}`$ ($`D_{k,3} \equiv D_{k,3+}`$), whose effective sample size in Chen & Goodman is $`n_{k, r+1} \in \{n_{k,2}, n_{k,3}, n_{k,4}\}`$. For every backoff order $`k \ge 2`$:
+
+$$
+D_{k,r}^{\mathrm{shr}} = \Pi_{[0,\,r]}\!\left( \frac{n_{k,r+1}}{n_{k,r+1} + m}\, D_{k,r}^{\mathrm{CG}} + \frac{m}{n_{k,r+1} + m}\, \bar{D}_r \right) \qquad (r \in \{1, 2, 3\})
+$$
+
+where $`\Pi_{[0,r]}(x) = \min(r, \max(0, x))`$ clips to $`[0, r]`$ and $`m > 0`$ is the prior strength (default $`m = 10^5`$).
+
+**Why shrinkage alone is not enough**: On multi-billion-token corpora, $`n_{k,2}`$ remains far above $`m = 10^5`$ up to high orders, so the shrinkage weight stays near $`1`$ while Good-Turing already drives $`D_{k,1}^{\mathrm{CG}}`$ toward $`1`$, creating a non-monotone hump that rises above $`\bar{D}_1`$ before dropping back once evidence runs out. This is model misspecification, not just variance: Good-Turing assumes i.i.d. draws from one fixed distribution and mistakes "a long context is rare" for "its continuation is unpredictable", whereas longer contexts usually make the next token *more* predictable.
+
+Setting $`D_{j,r}^{\mathrm{shr}} = \bar{D}_r`$ for all $`j > J`$, the final continuation discounts take the **suffix minimum**:
+
+$$
+\hat{D}_{k,r} = \min_{j \ge k} D_{j,r}^{\mathrm{shr}} \qquad (k \ge 2,\; r \in \{1, 2, 3\})
+$$
+
+With zero extra hyperparameters, this simultaneously guarantees:
+
+1. Because $`D_{j,r}^{\mathrm{shr}} = \bar{D}_r`$ for $`j > J`$, every $`\hat{D}_{k,r} \le \bar{D}_r`$—the global prior acts as both shrinkage center and ceiling, flattening the high-order hump;
+2. $`\hat{D}_{k,r}`$ is monotonically non-decreasing in $`k`$, keeping smaller discounts at low orders and smoothly approaching the prior plateau $`\bar{D}_r`$;
+3. When querying a finite order $`n \ge 2`$, the top-level raw-count ($`c`$) histogram undergoes the exact same shrinkage formula to produce $`D_{n,r}^{\mathrm{raw,shr}}`$ and is likewise capped at the global prior:
+
+$$
+\hat{D}_{n,r}^{\mathrm{raw}} = \min\!\left(\bar{D}_r,\; D_{n,r}^{\mathrm{raw,shr}}\right) \qquad (r \in \{1, 2, 3\})
+$$
+
+**Key properties**:
+
+1. **Exact unification of finite $`n`$ and $`\infty`$**: $`\bar{D}`$ and every $`\hat{D}_k`$ depend **only on the corpus, never on $`n`$**. Hence a separately fitted $`n`$-gram model and an $`\infty`$-gram model share bit-identical backoff distributions at all orders $`k < n`$, and agree bit-for-bit once $`n > l + 1`$.
+2. **Classic MKN at low orders**: At orders 2–4, $`n_{k,r+1} \gg m`$ and most bins lie below the prior ceiling, preserving standard MKN accuracy.
+3. **Insensitive to $`m`$**: With the prior cap in place, sweeping $`m`$ across four orders of magnitude ($`10^2 \dots 10^5`$) shifts 300 MB BPB-inf by only `0.00005` (`0.00012` on 96 MB); only $`m \to 0`$ exposes small-sample downward spikes (`+0.0012` on 96 MB).
+
+### 2.3 Equivalent regularization view
+
+For each bin $`r \in \{1, 2, 3\}`$ with fixed prior $`\mu = \bar{D}_r`$, effective sample size $`s = n_{k,r+1}`$, and local estimate $`x = D_{k,r}^{\mathrm{CG}}`$, the shrinkage step is exactly the solution of the constrained quadratic problem
+
+$$
+D_{k,r}^{\mathrm{shr}} = \arg\min_{0 \le d \le r} \left[ s(d - x)^2 + m(d - \mu)^2 \right]
+$$
+
+The first term fits local evidence; the second penalizes deviation from the prior (returning $`\mu`$ when $`s = 0`$). The prior $`\mu`$ is fixed via Section 2.1 before solving for $`D_{k,r}^{\mathrm{shr}}`$ and taking the suffix minimum; jointly optimizing $`\mu`$ is a different model that empirically raises $`\bar{D}_1`$ and worsens BPB-inf.
+
+---
+
+## 3. Core Index: Exact Unbounded $`c^\ast`$ in Linear Space $`O(M)`$
+
+Storing every $`k`$-gram of all lengths in a hash table would take $`O(N^2)`$ space—completely infeasible at gigabyte scale. `any-gram` uses **suffix-automaton / suffix-tree duality** and the **non-longest-suffix lemma** to compute exact $`c(s)`$ and $`c^\ast(s)`$ for arbitrary lengths in linear space $`O(M)`$ and full multi-core parallelism.
+
+### 3.1 Preliminaries: Suffix Array, Suffix Tree, and Suffix Automaton
+
+Concatenate all $`D`$ training documents using a reserved separator token $`\mathrm{SEP} = V \notin \mathcal{V}`$ into a single stream of length $`M = N + D + 1`$:
+
+$$
+T = \mathrm{SEP}\; d_1\; \mathrm{SEP}\; d_2\; \mathrm{SEP}\; \cdots\; d_D\; \mathrm{SEP}
+$$
+
+and let $`T^R`$ be its exact reversal, $`T^R[j] = T[M - 1 - j]`$ ($`0 \le j < M`$).
+
+1. **Suffix Array ($`\mathrm{SA}`$) & LCP**: Sort all $`M`$ suffixes of a string lexicographically. Recording their starting positions gives the suffix array $`\mathrm{SA}[0..M-1]`$; its inverse $`\mathrm{ISA}`$ maps position $`p`$ to its sorted rank ($`\mathrm{SA}[\mathrm{ISA}[p]] = p`$); $`\mathrm{LCP}[i]`$ is the longest common prefix length between adjacent sorted suffixes $`\mathrm{SA}[i-1]`$ and $`\mathrm{SA}[i]`$. For example, `"ababa"` has sorted suffixes `"a"`, `"aba"`, `"ababa"`, `"ba"`, `"baba"` with LCP `-, 1, 3, 0, 2`. Every repeated substring occupies one contiguous interval in $`\mathrm{SA}`$.
+2. **Suffix Tree ($`\mathrm{ST}`$)**: A compressed trie of all suffixes (non-branching chains collapsed into single edges). Each **internal node $`v`$** represents a substring occurring $`\ge 2`$ times at string depth $`d`$; its leaf count is the substring's raw frequency, and its branching degree is the number of distinct characters that immediately follow it.
+3. **Suffix Automaton (SAM) & `endpos` equivalence classes**: For any non-empty substring $`s`$, let $`\mathrm{endpos}(s)`$ be the set of ending indices where $`s`$ occurs in $`T`$. Grouping all substrings that share the exact same `endpos` set produces one SAM **state $`v`$**. Those substrings form a contiguous length range $`(L_{\min}(v),\, L_{\max}(v)]`$ of suffixes of the state's longest string $`s_{L_{\max}}(v)`$ (where $`L_{\max}(v) = \mathrm{len}[v]`$). Dropping one more left token to length $`L_{\min}(v)`$ strictly enlarges `endpos`, landing in $`v`$'s **suffix link** $`\mathrm{link}[v]`$ (so $`L_{\min}(v) = \mathrm{len}[\mathrm{link}[v]]`$). A length-$`M`$ string has at most $`2M - 1`$ SAM states and $`3M - 4`$ edges—strictly linear.
+
+### 3.2 Duality: Reversed Suffix Tree $`\mathrm{ST}(T^R)`$ gives states, counts, and $`c^\ast`$ at once
+
+By a classic theorem of Blumer et al. (1985), **the suffix-link tree of the forward SAM $`F`$ over $`T`$ is strictly isomorphic to the suffix tree $`\mathrm{ST}(T^R)`$ of the reversed stream $`T^R`$**.
+
+Intuitively, sharing an ending position in $`T`$ and stripping tokens from the left (following forward suffix links) is identical to sharing a starting position in $`T^R`$ and stripping tokens from the right (climbing parent pointers in $`\mathrm{ST}(T^R)`$).
+
+Let $`\mathrm{SA}_R`$ and $`\mathrm{ISA}_R`$ be the suffix array and inverse suffix array of $`T^R`$. Rather than building two serial SAMs, `any-gram` reads all repeat-state quantities directly off $`\mathrm{ST}(T^R)`$:
+
+- **Repeated states $`S_{\mathrm{rep}}`$ ($`\mathrm{occ} \ge 2`$) $`\Longleftrightarrow`$ internal nodes of $`\mathrm{ST}(T^R)`$** (~23–27% of full SAM states):
+  - Each internal node $`v`$ corresponds to a maximal LCP interval $`[l..r]`$ of depth $`d`$ in $`\mathrm{SA}_R`$;
+  - Forward suffix link `link[v]` = parent in $`\mathrm{ST}(T^R)`$; `len[v]` = depth $`d`$; raw count `occ[v]` = $`r - l + 1`$;
+  - **Left-continuation count $`c^\ast`$ comes for free**: distinct *left* neighbors of $`s = s_{L_{\max}}(v)`$ in $`T`$ are distinct *right* neighbors of $`s^R`$ in $`T^R`$, i.e. the branching degree of $`v`$ in $`\mathrm{ST}(T^R)`$ minus at most one direct leaf reaching the end of $`T^R`$ (index $`0`$ of $`T`$, which has no left neighbor):
+
+$$
+c^\ast\big(s_{L_{\max}}(v)\big) = \deg_{\mathrm{ST}(T^R)}(v) - \mathbb{1}\big[\text{a direct leaf } i \text{ of } v \text{ satisfies } M - \mathrm{SA}_R[i] = \mathrm{len}[v]\big]
+$$
+
+- **Unique corpus prefixes ($`\mathrm{occ} = 1`$) $`\Longleftrightarrow`$ leaves of $`\mathrm{ST}(T^R)`$**: Any substring appearing once belongs to an `endpos` class whose longest string is a full stream prefix $`T[0..p]`$ ($`p = \mathrm{len}[v] - 1`$). Its sole next token is $`T[p+1]`$, and its suffix link lies inside $`S_{\mathrm{rep}}`$. Thus the ~77% unique-prefix states are **never materialized**—we store only $`S_{\mathrm{rep}}`$ and the raw stream $`T`$, encoding any transition to a unique prefix as target ID $`S_{\mathrm{rep}} + p`$.
+
+Below, $`\mathrm{trans}_F(v, w)`$ denotes the forward transition from $`v`$ on $`w`$ ($`0`$ if absent), and $`\deg_F(v)`$ denotes the number of **non-$`\mathrm{SEP}`$** outgoing edges from $`v`$. Because the final token of $`T`$ is always $`\mathrm{SEP}`$, no within-document context can end at the very end of $`T`$, so subtracting document-final occurrences gives the exact within-document continuation sum:
+
+$$
+\sum_{w' \in \mathcal{V}} c\big(s_{L_{\max}}(v)\, w'\big) = \mathrm{occ}[v] - \mathrm{occ}\big[\mathrm{trans}_F(v, \mathrm{SEP})\big]
+$$
+
+### 3.3 Parallel Virtual-Tree Weiner Links & `ISA`-Free LF Mapping
+
+To recover every forward transition $`\mathrm{trans}_F(v, w)`$ on $`S_{\mathrm{rep}}`$ directly from $`\mathrm{ST}(T^R)`$, observe that appending $`w`$ on the right of $`s`$ equals prepending $`w`$ on the left of $`s^R`$—a **Weiner link** in $`\mathrm{ST}(T^R)`$. Three exact identities allow generating all $`E_{\mathrm{rep}}`$ edges lock-free in parallel per token $`w`$:
+
+1. **Coordinate reversal & BWT**: The suffix $`T^R[p..M-1]`$ starting at $`p = \mathrm{SA}_R[i]`$ corresponds to forward prefix $`T[0..M - 1 - p]`$. For every $`p \ge 1`$, its next token in $`T`$ is the preceding character in $`T^R`$, i.e. the **Burrows–Wheeler Transform (BWT)**:
+
+$$
+w = T[M - p] = T^R[p - 1] = \mathrm{BWT}(T^R)[i]
+$$
+
+Appending $`w`$ yields prefix $`T[0..M - p]`$ (encoded as $`S_{\mathrm{rep}} + (M - p)`$ if unique). Only $`p = 0`$ (the end of $`T`$) has no right extension.
+
+2. **`ISA`-free order-preserving LF mapping**: Bucket all SA indices $`i`$ with $`p = \mathrm{SA}_R[i] > 0`$ by $`w = \mathrm{BWT}(T^R)[i]`$ to get an ordered list $`i_0 < i_1 < \cdots < i_{m_w - 1}`$ per token $`w`$, and let $`B[w]`$ be the start of bucket $`w`$ in $`\mathrm{SA}_R`$. Because prepending the *same* token $`w`$ to already-sorted suffixes strictly preserves their lexicographical order, the exact SA rank of the $`k`$-th $`w`$-preceded suffix needs no inverse suffix array `ISA`—accounting only for the single length-1 suffix $`T^R[M - 1] = T[0] = \mathrm{SEP}`$ (at rank $`r_{\mathrm{last}} = \mathrm{ISA}_R[M - 1]`$), which has no predecessor and occupies one slot inside the $`\mathrm{SEP}`$ bucket:
+
+$$
+\mathrm{LF}(w, k) = B[w] + k + \mathbb{1}\big[\,w = \mathrm{SEP} \;\land\; B[w] + k \ge r_{\mathrm{last}}\,\big]
+$$
+
+3. **Virtual-tree monotone stack & endpoint LCA**: For a fixed token $`w`$, state $`v \in S_{\mathrm{rep}}`$ has outgoing edge $`\mathrm{trans}_F(v, w)`$ iff its subtree in $`\mathrm{ST}(T^R)`$ contains at least one leaf $`i_k`$ from bucket $`w`$. Pushing $`u_k = \mathrm{parent}(i_k)`$ in SA order (DFS order of $`\mathrm{ST}(T^R)`$) onto a monotone stack implicitly builds the **virtual tree** over bucket $`w`$:
+   - Every internal node along a compressed virtual edge $`(y, x]`$ covers the exact same leaf range $`[a, b]`$ ($`0 \le a \le b < m_w`$) and therefore shares the same transition target $`\mathrm{dst}`$;
+   - If $`a = b`$ (single leaf), the right extension occurs once and targets unique suffix $`S_{\mathrm{rep}} + M - \mathrm{SA}_R[i_a]`$;
+   - If $`a < b`$ ($`\ge 2`$ leaves), order-preservation of $`\mathrm{LF}(w, \cdot)`$ implies that the leftmost and rightmost leaves of the target subtree are $`\mathrm{LF}(w, a)`$ and $`\mathrm{LF}(w, b)`$, whose **lowest common ancestor (LCA)** equals the LCA of the entire leaf set:
+
+$$
+\mathrm{dst} = \mathrm{LCA}_{\mathrm{ST}(T^R)}\!\Big(\mathrm{parent}\big(\mathrm{LF}(w, a)\big),\; \mathrm{parent}\big(\mathrm{LF}(w, b)\big)\Big)
+$$
+
+Since each token $`w`$ has an independent virtual tree and natural corpora have average $`\mathrm{ST}(T^R)`$ depth ~3.5–4.5 (max ~150–220), a zero-memory 3-line direct-climb LCA generates all $`E_{\mathrm{rep}}`$ edges lock-free across all CPU cores; only pathological deep trees (depth exceeding $`512`$) fall back to **Heavy-Light Decomposition (HLD)** for strict $`O(\log S_{\mathrm{rep}})`$ worst-case bounds.
+
+### 3.4 Non-longest-suffix lemma & shadow-state theorem
+
+We only store `cstar[v]` for each repeated state's *longest* string $`s_{L_{\max}}(v)`$. What about shorter substrings $`s_k`$ ($`L_{\min}(v) < k < L_{\max}(v)`$) inside the same state?
+
+**Lemma (Non-longest-suffix lemma)**: Let $`s_k`$ be the length-$`k`$ suffix of $`s_{L_{\max}}(v)`$.
+
+1. **When $`L_{\min}(v) < k < L_{\max}(v)`$ (non-maximal string)**: Because $`s_k`$ and $`s_{k+1}`$ share the exact same `endpos` set, every occurrence of $`s_k`$ is immediately preceded by the *same* token (the first token of $`s_{k+1}`$). Hence for every $`w \in \mathcal{V}`$:
+
+$$
+c^\ast(s_k w) = \mathbb{1}\big[\mathrm{trans}_F(v, w) \ne 0\big], \qquad
+\sum_{w' \in \mathcal{V}} c^\ast(s_k w') = \deg_F(v), \qquad
+\gamma_{k+1}(s_k) = \begin{cases} \hat{D}_{k+1,1}, & \deg_F(v) > 0 \\ 1, & \deg_F(v) = 0 \end{cases}
+$$
+
+(Since every seen non-$`\mathrm{SEP}`$ edge has $`c^\ast = 1`$, the numerator of $`\gamma_{k+1}`$ is $`\deg_F(v) \hat{D}_{k+1,1}`$ and the denominator is $`\deg_F(v)`$, canceling to $`\hat{D}_{k+1,1}`$.)
+
+2. **When $`k = L_{\max}(v)`$ (maximal string)**: Let $`u = \mathrm{trans}_F(v, w)`$. If $`u \in S_{\mathrm{rep}}`$ and $`\mathrm{len}[u] = L_{\max}(v) + 1`$, then $`s_{L_{\max}} w`$ is the longest string of $`u`$ and $`c^\ast(s_{L_{\max}} w) = \mathrm{cstar}[u]`$; otherwise (including unique-suffix leaves with $`\mathrm{len} > L_{\max}(v) + 1`$), $`s_{L_{\max}} w`$ is non-maximal in its target state and has $`c^\ast = 1`$ by part 1 (except for a unique prefix starting at index 0 of $`T`$, which has no left neighbor and $`c^\ast = 0`$).
+
+3. **Shadow-state theorem for unique prefixes**: Streaming scoring and sampling track both the unique-prefix cursor `leaf_pos` (length $`l`$) and a **shadow state** $`(v_{\mathrm{rep}}, l_{\mathrm{rep}})`$ on $`S_{\mathrm{rep}}`$ (the longest *repeated* suffix of the current context). Because every `occ == 1` prefix has its suffix link strictly equal to $`v_{\mathrm{rep}}`$, the entire unique-suffix interval $`[l_{\mathrm{rep}}+1, l]`$ satisfies the non-longest-suffix lemma (with at most one outgoing edge `corpus[leaf_pos + 1]`) and is skipped in one $`O(1)`$ step directly into $`v_{\mathrm{rep}}`$.
+
+### 3.5 Backoff operator composition & $`O(1)`$ telescoping interval jumps
+
+Write each backoff level as the affine operator $`\mathcal{T}_h[P](w) = R_h(w) + b_h P(w)`$, where $`R_h(w)`$ is the retained probability mass at context $`h`$ and $`b_h = \gamma(h)`$ is its backoff weight ($`\sum_w R_h(w) + b_h = 1`$). Composing two adjacent levels gives
+
+$$
+(R_1, b_1) \circ (R_2, b_2) = (R_1 + b_1 R_2,\; b_1 b_2)
+$$
+
+with an empty-continuation context acting as the identity $`(0, 1)`$. On a non-maximal interval $`[a, b]`$ ($`a = \max(1, L_{\min}(v) + 1)`$, $`b < L_{\max}(v)`$) of a state with $`\deg_F(v) > 0`$, write $`d_t = \hat{D}_{t+1,1}`$ ($`\bar{D}_1`$ for $`t + 1 > J`$). Every level $`t \in [a, b]`$ assigns mass $`\frac{1 - d_t}{\deg_F(v)}`$ to each seen continuation $`w`$ with backoff weight $`d_t`$, so the cumulative contribution across the entire interval collapses into a **telescoping sum**:
+
+$$
+\frac{1}{\deg_F(v)} \sum_{t=a}^{b} (1 - d_t) \prod_{j=t+1}^{b} d_j
+= \frac{1}{\deg_F(v)} \sum_{t=a}^{b} \left(\prod_{j=t+1}^{b} d_j - \prod_{j=t}^{b} d_j\right)
+= \frac{1 - \prod_{j=a}^{b} d_j}{\deg_F(v)}
+$$
+
+(with empty product $`\prod_{j=b+1}^{b} d_j = 1`$). Thus whether an interval spans 5 or 50,000 tokens, it is evaluated **exactly in $`O(1)`$ time**.
+
+To prevent floating-point underflow on very long products, the implementation caches both 32-entry block-local prefix products and high-precision log-prefix sums $`A(t) = \sum_{j=1}^{t} \log d_j`$: intra-block intervals divide two cached products, while cross-block or tiny products use
+
+$$
+\prod_{j=a}^{b} d_j = \exp\!\big(A(b) - A(a - 1)\big)
+$$
+
+extending linearly with slope $`\log \bar{D}_1`$ beyond $`J`$.
+
+---
+
+## 4. Complexity, Fit-Once Multi-Order Queries & Sampling
+
+- **Build**: Parallel suffix-array sorting and Kasai LCP take $`O(M \log M)`$ worst-case time and $`O(M)`$ peak space (~38–42 B/token in 32-bit mode, ~56–57 B/token in 64-bit mode); building $`\mathrm{ST}(T^R)`$ in parallel across `lcp == 0` boundaries takes $`O(M)`$; per-token parallel virtual-tree Weiner links use zero-memory direct-climb LCA (falling back to HLD on pathological deep trees) in $`O(E_{\mathrm{rep}} \log S_{\mathrm{rep}})`$ worst-case time. Full-order discount estimation takes $`O(M + J)`$.
+- **Scoring**: Amortized $`O(1)`$ state updates per token, at most one edge lookup per suffix-link ancestor, and $`O(1)`$ interval jumps—reaching tens to nearly a hundred million tokens/s at 32 threads.
+- **Fit once, query any order**: Because $`\bar{D}`$, $`\hat{D}_k`$, and $`S_{\mathrm{rep}}`$ are independent of $`n`$, querying any finite order $`n \ge 2`$ on a fitted `AnyGram(order='inf')` model scans only the ~23% repeated states $`S_{\mathrm{rep}}`$ to populate two lightweight caches, matching a separately fitted order-$`n`$ model bit-for-bit:
+  1. Order-$`n`$ raw-count histogram and $`\hat{D}_n^{\mathrm{raw}}`$: counts $`\ge 2`$ live entirely in $`S_{\mathrm{rep}}`$, while the exact number of length-$`n`$ raw singletons $`n_1^{\mathrm{raw}}(n)`$ follows from subtracting repeated-window occurrences from the $`M - n + 1`$ total length-$`n`$ windows in $`T`$:
+
+$$
+n_1^{\mathrm{raw}}(n) = (M - n + 1) - \sum_{\substack{v \in S_{\mathrm{rep}} \\ L_{\min}(v) < n \le L_{\max}(v)}} \mathrm{occ}[v]
+$$
+
+  2. Sparse top-level backoff weights $`\gamma_n`$ only for repeated states covering length $`n - 1`$ (unique suffixes always have top-level backoff weight $`\hat{D}_{n,1}^{\mathrm{raw}}`$).
+- **Exact next-token distributions & autoregressive sampling**: Given any prefix (possibly empty) and any order $`1 \le n \le \infty`$, walking the same suffix chain accumulates all non-zero edge masses onto the $`P_{\mathrm{cont}}(\cdot \mid h_0)`$ base to return the exact normalized distribution $`P(\cdot \mid h)`$ (`next_probs()`), directly supporting greedy, exact, and temperature-rescaled sampling (`generate()`).

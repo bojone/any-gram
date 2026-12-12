@@ -1,0 +1,49 @@
+[中文|[English](README_en.md)]
+
+# 测试套件
+
+Python 测试仅依赖标准库 `unittest` 与 `numpy`（无需 `pytest`）；原生测试使用 C++17 编译器。
+
+## 运行单元测试
+
+```bash
+python3 tests/test_any_gram.py
+mkdir -p build
+g++ -O2 -std=c++17 -pthread tests/test_core.cpp -o build/test_core
+./build/test_core
+```
+
+覆盖内容：
+- **独立暴力参考逐词核对**：`order = 1, 2, 3, 4, 6, 8, inf` 在随机与嵌套前缀语料上与纯 Python 字典枚举参考实现逐词对比（最大相对误差 `< 1e-14`）。
+- **$`n \to \infty`$ 收敛与多阶一致性**：验证 `AnyGram(order='inf').score(docs, order=n)` 与单独训练 `AnyGram(order=n)` 逐位一致；当 $`n-1`$ 超过最长匹配上文长度时与 `inf` 严格相等。
+- **全阶折扣与超长匹配**：独立枚举核对超过 96 阶的折扣和概率；验证回退折扣与有限阶顶层折扣均以全局先验为上界、回退折扣随阶数单调不减，且常数尾部冗余行已裁剪；覆盖分块边界、无证据尾部、乘积下溢，以及有限阶预测只依赖所需后缀的性质。旧格式与非法折扣表明确拒绝加载。
+- **稀疏顶层缓存与多阶一致性**：在 `order = 1..8, inf` 上核对稀疏位图索引的顶层回退权重（`top_vals`）与独立参考逐词一致，并验证同一个无界模型跨多个有限阶连续查询（含 32/64 位路径及 `unpack`）结果逐位不变。
+- **下一词分布与自回归采样**：验证 `next_probs()` 跨 `order = 1, 2, 3, 6, 'inf'`、空/非空前缀及 `mmap` / `unpack` 与 `scores()` 逐词精度一致且严格归一；验证 `generate()` 大样本频率分布、固定 `seed` 确定性复现、`temperature=0` 贪心与温度缩放、`eos_token` 提前停机及非法参数校验。
+- **存读一致性与指标**：`.agm` 存读逐位一致、`ppl` / `bpb` 公式核对、元信息完整恢复。
+- **宽数组解包**：覆盖 `link / root` 的全部 4 种窄/宽组合、6/8 字节边与 2/4 字节语料流、`mmap` 解包与重存回读；原生测试另覆盖内存构建后保留的宽数组，检查原缓冲区复用、重复解包及重新紧凑化后的逐位一致性。
+- **大规模索引与紧凑存储**：32 位与强制 64 位索引路径逐位对拍、长度 $`\ge 2^{18}`$ 的超长文档并行后缀数组与前缀倍增多线程一致性，以及无损重复状态紧凑格式 `ANYGRAM1` 的独立 Python 解码校验、`mmap` 直接加载、`unpack=True` 平铺展开与重存的逐位一致性（含大词表 8 字节边、4 字节语料流与超高出度重块路径）。
+- **超大任务量调度与超深树兜底**：原生测试直接检查超过 $`2^{31}`$、$`2^{32}`$、$`2^{40}`$ 的任务区间划分、线程数和覆盖总量，并构造深度超过 $`512`$ 的重复长串专门覆盖 `build_hld` 重链剖分兜底路径。
+- **边界情形与输入校验**：空文档、全空语料、未登录词、负 token ID / 负长度 / 不匹配的 `(flat, lens)` / 非法超参（`m_prior`、`eps`、`n_threads`、`vocab_size >= 2^23`）报错，以及上下文管理器（`with AnyGram.load(...) as lm:`）自动释放。
+
+## Sanitizer 检查
+
+```bash
+# ASan + UBSan（Python 全量单测）
+g++ -O1 -g -std=c++17 -fsanitize=address,undefined -fno-omit-frame-pointer \
+    -shared -fPIC -pthread any_gram/_core.cpp -o /tmp/libag_asan.so
+
+LD_PRELOAD=$(g++ -print-file-name=libasan.so) ASAN_OPTIONS=detect_leaks=0 python3 -c "
+import ctypes, sys, unittest
+sys.path.insert(0, '.')
+_orig = ctypes.CDLL
+ctypes.CDLL = lambda path, *a, **kw: _orig('/tmp/libag_asan.so', *a, **kw)
+sys.path.insert(0, 'tests')
+import test_any_gram as t
+res = unittest.TextTestRunner().run(unittest.defaultTestLoader.loadTestsFromModule(t))
+sys.exit(0 if res.wasSuccessful() else 1)
+"
+
+# TSan（多线程数据竞争检查）
+g++ -O1 -g -std=c++17 -fsanitize=thread -pthread tests/test_core.cpp -o /tmp/test_core_tsan
+/tmp/test_core_tsan
+```
