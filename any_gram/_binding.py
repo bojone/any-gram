@@ -94,6 +94,11 @@ def load_lib() -> ctypes.CDLL:
         ctypes.c_void_p, U32P, U32P, ctypes.c_size_t, ctypes.c_int32, ctypes.c_int, ctypes.c_void_p
     ]
     lib.ag_score.restype = ctypes.c_double
+    lib.ag_score_loo.argtypes = [
+        ctypes.c_void_p, U32P, U32P, ctypes.c_size_t, ctypes.c_int32, ctypes.c_double, ctypes.c_int,
+        ctypes.c_void_p
+    ]
+    lib.ag_score_loo.restype = ctypes.c_double
     lib.ag_next_probs.argtypes = [
         ctypes.c_void_p, U32P, ctypes.c_size_t, ctypes.c_int32, ctypes.c_int, ctypes.c_void_p
     ]

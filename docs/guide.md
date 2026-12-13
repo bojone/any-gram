@@ -21,11 +21,11 @@ AnyGram(order='inf', m_prior=1e5, eps=1e-4, n_threads=32, verbose=False)
 | 接口 | 说明 |
 | :--- | :--- |
 | `fit(docs, vocab_size=None)` | 在语料上训练模型并返回 `self`。`docs` 支持嵌套列表、二维 NumPy 数组或零拷贝 `(flat_uint32, lens_uint32)`。 |
-| `score(docs, order=None)` | 返回 `(total_bits, total_tokens)`，即 $`-\sum \log_2 P(w_i \mid w_{ < i })`$ 与总 token 数；`order=None` 沿用训练阶。 |
-| `scores(docs, order=None)` | 返回 `list[np.ndarray]`，每篇文档一个 `float64` 逐 token 比特数（$`-\log_2 P`$）数组，求和严格等于 `score()` 的总比特数。 |
-| `ppl(docs, order=None)` | 返回逐 token 困惑度 $`2^{\text{total\_bits} / \text{total\_tokens}}`$。 |
-| `bpb(docs, byte_lens, order=None)` | 返回每字节比特数 $`\text{total\_bits} / \sum \text{byte\_lens}`$。 |
-| `next_probs(prefix=(), order=None)` | 返回给定 `prefix`（可为空）的精确下一词分布 `float64[V]`（和严格为 `1`）。 |
+| `score(docs, order=None, loo=-1.0)` | 返回 `(total_bits, total_tokens)`，即 $`-\sum \log_2 P(w_i \mid w_{ < i })`$ 与总 token 数；`order=None` 沿用训练阶，`loo < 0` 关闭，`[0, 1]` 为留一重叠率阈值。 |
+| `scores(docs, order=None, loo=-1.0)` | 返回 `list[np.ndarray]`，每篇文档一个 `float64` 逐 token 比特数（$`-\log_2 P`$）数组，求和严格等于 `score()` 的总比特数。 |
+| `ppl(docs, order=None, loo=-1.0)` | 返回逐 token 困惑度 $`2^{\text{total\_bits} / \text{total\_tokens}}`$。 |
+| `bpb(docs, byte_lens, order=None, loo=-1.0)` | 返回每字节比特数 $`\text{total\_bits} / \sum \text{byte\_lens}`$。 |
+| `next_probs(prefix=(), order=None)` | 返回给定 `prefix`（可为空）的精确下一词分布 `float64[V]`（归一化，浮点求和与 `1` 的误差约 $`10^{-16}`$）。 |
 | `generate(prefix=(), max_tokens=64, order=None, temperature=1.0, eos_token=None, seed=None)` | 自回归采样最多 `max_tokens` 个新 token ID（`temperature=0` 为贪心）。 |
 | `save(path)` / `AnyGram.load(path, n_threads=32, unpack=False)` | 保存或零拷贝 `mmap` 加载 `.agm`（`ANYGRAM1`）；`unpack=True` 展开为平铺 `FlatNode`。 |
 | `free()` / `with AnyGram.load(...) as lm:` | 显式释放底层 C++ 内存与 `mmap` 句柄（也支持上下文管理器自动释放）。 |
@@ -52,7 +52,7 @@ for n in (2, 3, 6, 12, 'inf'):
 bits, n_tokens = lm.score(test_docs, order=6)
 token_bits = lm.scores(test_docs)  # list[np.ndarray]，每篇文档一个 float64 数组，求和等于总 bits
 
-# 查询下一词精确概率分布 P(. | prefix)（返回 float64[V]，和严格为 1）
+# 查询下一词精确概率分布 P(. | prefix)（返回 float64[V]，归一化，浮点求和误差约 1e-16）
 probs = lm.next_probs(prefix=[10, 25], order='inf')
 
 # 给定 prefix（可为空）自回归采样生成新 token
@@ -64,6 +64,30 @@ gen = lm.generate(prefix=[10, 25], max_tokens=32, order='inf',
 - `prefix`：上下文 token 序列，可为空 `()`（从文档首词分布 $`P_{\mathrm{emp}}`$ 起采样）；返回值仅包含新生成的 token ID 列表（若遇到 `eos_token` 则包含该 token 并提前停止）。
 - `temperature=1.0` 为按模型原始分布精确采样，`temperature=0.0` 为确定性贪心解码，其他正数按 $`P^{1/T}`$ 缩放；传入整数 `seed` 保证跨平台确定复现；需要自定义 `top_k` / `top_p` 时可直接调用 `next_probs()`。
 - 支持任意 `order`（在同一个 `'inf'` 模型上直接切换 `order=2 / 3 / 6 / 'inf'` 采样）。
+
+### 留一法（LOO）与防污染打分
+
+`score()`、`scores()`、`bpb()` 与 `ppl()` 均接受可选参数 `loo`，无需重训、也不增加任何 `.agm` 存盘开销（要求模型以 `order >= 2` 或 `'inf'` 训练）：
+
+```python
+# 1. 100% 匹配文档级留一（loo=1：固定全局折扣下精确扣减匹配的训练文档；干净测试集上自动不扣减）
+train_loo_bpb = lm.bpb(train_docs, train_byte_lens, order='inf', loo=1)
+
+# 2. 未知测试集防污染打分（0 <= loo <= 1：如 0.5 拦截近重复，0 总是扣减最相近训练文档）
+eval_clean_bpb = lm.bpb(test_docs, test_byte_lens, order='inf', loo=0.5)
+eval_closest_bpb = lm.bpb(test_docs, test_byte_lens, order='inf', loo=0)
+```
+
+| `loo` 取值 | 适用场景 | 行为说明 |
+| :--- | :--- | :--- |
+| 负数（默认 `-1.0`） | 标准留出集评测 | 原生流式打分，不开启留一扣减。 |
+| `1` / `1.0` | 训练集交叉验证 / 精确原文去重 | 仅当文档 100% 匹配某篇训练文档（全篇精确命中 `SEP · d · SEP`，含训练集内重复副本；或 100% 唯一片段满覆盖）时动态精确扣减该训练文档的频次、$`c^\ast`$ 与回退权重；无 100% 匹配时自动不做扣减（干净测试集零误伤）。 |
+| $`0 < \tau < 1`$（如 `0.5`） | 来源未知、可能混有近重复的测试集 | 计算待测文档 $`d`$ 与各训练文档 $`d'`$ 的**唯一匹配区间并集覆盖率** $`\mathrm{overlap}(d, d') \in [0, 1]`$；当最大覆盖率 $`\ge \tau`$ 时动态扣减最相近的训练文档 $`d^\ast`$，干净文档自动走标准打分。 |
+| `0` / `0.0` | 最严防污染探针 | 只要存在任意唯一叶子命中（$`\mathrm{overlap} > 0`$），**总是**扣减最相近的那篇训练文档 $`d^\ast`$。 |
+
+300 MB 开源语料（32 线程，`unpack=True`）上，`loo=1` 在训练集上吞吐约 **85～106 MB/s**（全量 300 MB 留一约 3～3.5 秒）、在干净测试集上约 **141～171 MB/s**（干净中文/英文 BPB 变动均为 `0.0000`）；`loo=0.5` 在训练集上约 **82～95 MB/s**、在测试集上约 **121～151 MB/s**，可将 90%～100% 近重复污染样本拉回正常留出水平（98% 重合从 `0.3631` 恢复至 `1.6229`），干净中文 / 英文变动仅 `+0.002`～`+0.005`。
+
+两点边界说明：(1) 所有频次、$`c^\ast`$ 与回退权重均精确动态扣减，仅全局折扣 $`\hat{D}_k`$ 固定为全语料估计值（若连折扣一起重估，差异为单篇文档长度占比 $`O(L_d / N)`$）；(2) 防污染模式每次至多扣减重合度最高的一篇训练文档，且依赖全语料唯一匹配（`occ == 1`）定位重合片段，数学细节见[算法文档 §5](algorithm.md#5-单模型零重训文档级留一法loo与防污染打分)。
 
 ### 大规模语料零拷贝输入
 
@@ -116,4 +140,4 @@ lm3 = AnyGram.load('model.agm', n_threads=32, unpack=True)  # 内存充裕时展
 
 - **文档边界与 EOS**：每篇文档独立建模（句首视为 `<s>`，上文不跨文档），打分不计句尾 `</s>`。若希望建模自然停机 EOS（用于完整 $`\mathcal{V}^\ast`$ 分布或生成停机），只需由分词器/数据层将 `<eos>` 作为词表内普通 token 追加到每篇文档末尾，采样时传入 `eos_token=eos_id` 即可。
 - **Token ID 范围**：必须为非负整数且 `< vocab_size`（支持最大词表 $`V < 2^{23}`$，约 838 万）；建议传入连续编号的词表 ID。使用 `(flat, lens)` 零拷贝接口时须满足 `lens.sum() == len(flat)`。
-- **线程安全**：单个模型句柄**不是线程安全的**——有限阶查询会按需重建该句柄的顶层缓存 `gamma_top`，请勿在多线程中并发调用同一对象（尤其在不同 `order` 下）。多进程评测建议每个进程独立 `load()`（默认 `mmap` 模式下物理页由操作系统自动共享），单进程多阶评测建议按同一 `order` 批量打分。
+- **线程安全**：单个模型句柄**不是线程安全的**——有限阶查询会按需重建该句柄的顶层回退权重缓存 `top_vals`，请勿在多线程中并发调用同一对象（尤其在不同 `order` 下）。多进程评测建议每个进程独立 `load()`（默认 `mmap` 模式下物理页由操作系统自动共享），单进程多阶评测建议按同一 `order` 批量打分。

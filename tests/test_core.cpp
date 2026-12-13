@@ -37,6 +37,16 @@ void check_owned_unpack(uint32_t V) {
         }
         if (!round) { m->compact(4); m->unpack(4); }
     }
+    double loo_c[12], loo_u[12];
+    for (int i = 0; i < 3; ++i) {
+        for (double thr : {0.0, 0.5, 1.0}) {
+            m->compact(4);
+            assert(ag_score_loo(m, tokens, lens, 2, orders[i], thr, 4, loo_c) > 0.0);
+            m->unpack(4);
+            assert(ag_score_loo(m, tokens, lens, 2, orders[i], thr, 4, loo_u) > 0.0);
+            for (int j = 0; j < 12; ++j) assert(std::fabs(loo_c[j] - loo_u[j]) < 1e-12);
+        }
+    }
     delete m;
 }
 

@@ -2,7 +2,7 @@
 
 # Implementation Walkthrough
 
-This document maps each subsystem of `any-gram` directly to the source code (`any_gram/_core.cpp`, 2,532 lines; `any_gram/core.py`, 285 lines; `any_gram/_binding.py`, 116 lines), covering key engineering details and edge cases. For mathematical derivations, see [Algorithm & Mathematical Principles](algorithm_en.md).
+This document maps each subsystem of `any-gram` directly to the source code (`any_gram/_core.cpp`, 2,882 lines; `any_gram/core.py`, 311 lines; `any_gram/_binding.py`, 121 lines), covering key engineering details and edge cases. For mathematical derivations, see [Algorithm & Mathematical Principles](algorithm_en.md).
 
 ---
 
@@ -66,9 +66,10 @@ Core reusable building blocks inside `_core.cpp`:
 ## 4. Streaming Scoring, Next-Token Probabilities & Sampling
 
 - **Shared state machine `Cursor`**: Tracks `(v_rep, l_rep, in_leaf, leaf_pos, l)` with inline `leaf_next`, `apply_hits`, and `advance`, shared across `score_impl`, `fill_next_probs`, and `sample_impl`. On a unique leaf, advancing checks `corpus[leaf_pos + 1] == w`; mismatching falls straight back to `v_rep`.
-- **Batch scoring (`ag_score` → `score_impl`)**: Documents are sorted longest-first, scored via `parallel_dynamic` (blocks of 8), and reduced deterministically in document order. Walking `S_rep` ancestors calls **`trans(cur, w)` at most once per ancestor**—combining maximal `cstar`, non-maximal `interval_product`, and recording `hit_dst / hit_rep` while prefetching the next `FlatNode`—then advances via `st.apply_hits(...)` with zero duplicate edge lookups.
+- **Batch scoring (`ag_score` → `score_impl`)**: Documents are sorted longest-first, scored via `parallel_dynamic` (blocks of 8, or 4 under LOO), and reduced deterministically in document order. Walking `S_rep` ancestors calls **`trans(cur, w)` at most once per ancestor**—combining maximal `cstar`, non-maximal `interval_product`, and recording the first any-edge and repeat-edge hits into `Hit{dst, rep, len, rep_len}` while prefetching the next `FlatNode`—then advances via `st.apply_hits(...)` with zero duplicate edge lookups.
 - **Lazy finite-order preparation (`prepare_top_impl`)**: `resolve_query_order` validates the query order and triggers `prepare_top(order)`. It scans `S_rep` only, recovers exact raw singletons via $`n_1^{\mathrm{raw}}(n) = (M - n + 1) - \sum \mathrm{occ}[v]`$ to compute `D_top`, and populates sparse `top_vals` indexed by `RankBits top_idx` for repeated states covering length `order - 1`.
-- **Exact distribution & autoregressive sampling (`ag_next_probs` / `ag_generate` → `sample_impl`)**: Unified behind a single virtual `ModelBase::sample` and `sample_impl`. After advancing `prefix`, `out_probs != nullptr` calls `fill_next_probs` (accumulating non-`SEP` edges along the suffix chain onto `prod * p1[w]`) for an exact normalized `float64[V]`; otherwise it generates up to `max_tokens` supporting greedy (`temperature=0`), exact (`temperature=1`), or numerically stable `pow(p / pmax, 1/T)` sampling with a deterministic `SplitMix64` PRNG, stopping early on `eos_token`.
+- **Zero-retrain document-level LOO & anti-contamination scoring (`ag_score_loo` → `score_impl` → `score_doc<Compact, LOO>`)**: Standard and LOO scoring share one templated loop `score_doc<Compact, LOO>` and `Cursor::apply_hits<Compact, LOO>`; `if constexpr` compiles `LOO=false` down to the zero-overhead native hot loop. On first LOO call, `loo_total_tokens` and `loo_tot_c1` are computed lazily once (zero `.agm` format change). Each worker thread reuses one `ExclTable` across documents (POD `ExclNode`s + flat `std::vector<ExclEdge>` pool): `find_exact_doc` tests exact `SEP · d · SEP` membership (catching both unique and duplicated training docs and locking `[e_beg, e_end)`); otherwise `find_matched_doc` maintains one `last_end` per candidate document to accumulate unique-span union coverage `[i - st.l + 1, i]` in $`O(1)`$/step, deducting the top document iff `best.cnt > 0 && best.cnt >= threshold * L`. `build_excl_table` computes `occ_e / eff_e / next_e / d_cstar`; the shared scoring loop filters dead states via `alive_dst` and differentially updates backoff weights via `ensure_cont_cache` / `top_gamma_loo` (with `disc_of(0) = 0`). On 300 MB (32 threads, `unpack=True`), `loo=1` reaches **85–106 MB/s** on training documents and **141–171 MB/s** on eval, while `loo=0.5` reaches **82–95 MB/s** on training and **121–151 MB/s** on eval. Out-of-vocabulary tokens set an independent `std::atomic<int> bad_tok` flag (never overloading negative `doc_bits` sentinels), and per-token bits are floored at `0.0` so 1-ulp overshoot (`p = 1 + ulp` on $`V = 1`$ corpora) never yields negative bits.
+- **Exact distribution & autoregressive sampling (`ag_next_probs` / `ag_generate` → `sample_impl`)**: Unified behind a single virtual `ModelBase::sample` and `sample_impl`. After advancing `prefix`, `out_probs != nullptr` calls `fill_next_probs` (accumulating non-`SEP` edges along the suffix chain onto `prod * p1[w]`) for a normalized `float64[V]` (summing to 1 within ~$`10^{-16}`$ floating-point rounding); otherwise it generates up to `max_tokens` supporting greedy (`temperature=0`), exact (`temperature=1`), or numerically stable `pow(p / pmax, 1/T)` sampling with a deterministic `SplitMix64` PRNG, stopping early on `eos_token`.
 
 ---
 
@@ -120,7 +121,7 @@ An `.agm` file consists of a **64-byte fixed header** followed by **27 length-pr
 
 - `_normalize_order` accepts positive integers $`n \ge 1`$ and `'inf'` (case-insensitive; also accepts `'infinity'`, `math.inf`, `None`), rejecting booleans, non-integer floats, and invalid strings.
 - `__init__` validates finite positive `m_prior` / `eps` and `n_threads >= 1`; `fit()` enforces $`1 \le V < 2^{23}`$ and token range bounds; `_pack_docs` accepts nested Python sequences, 2D NumPy arrays, or zero-copy `(flat, lens)` pairs while verifying non-negative lengths and `lens.sum() == len(flat)` before touching C++.
-- `_resolve_query_order` forbids querying a higher order or `'inf'` on a finite-order model while letting `order=None` default to the fitted order.
+- `_resolve_query_order` forbids querying a higher order or `'inf'` on a finite-order model while letting `order=None` default to the fitted order; `_normalize_loo` requires a finite number $`\le 1`$ (negative disables LOO, `[0, 1]` sets threshold) while rejecting booleans, non-numeric values, values `> 1`, and LOO on `order=1` models.
 - Context-manager hooks (`__enter__ / __exit__`) support deterministic cleanup via `with AnyGram.load(...) as lm:`.
 
 ---
@@ -180,4 +181,4 @@ On 900M (100k, 2.8 GB model ≫ LLC), single-thread `unpack=True` reaches **16.9
 | 10 GB / 50k (64-bit fit, 64T) | `47.0 min` → **2.1 min** (22.3×) | `389.9 GB` → **118.5 GB** (-70%) | — (1-doc boundary fixed) |
 | 30 GB / 20k (64-bit fit, 64T) | `251.7 min` → **7.6 min** (32.9×) | `1,255.5 GB` → **390.6 GB** (-69%) | — (1-doc boundary fixed) |
 
-The entire single-file C++17 core is **2,532 lines**, compiling to a **654 KB** `_core*.so`.
+The entire single-file C++17 core is **2,882 lines**, compiling to a **707 KB** `_core*.so`.

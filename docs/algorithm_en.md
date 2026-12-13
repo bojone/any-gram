@@ -7,7 +7,8 @@ This document develops the mathematical formulation and linear-space indexing al
 1. **Section 1**: $`n`$-gram language models, smoothing, Modified Kneser-Ney (MKN), and why naively taking $`n \to \infty`$ degenerates;
 2. **Section 2**: How **Shrinkage-MKN** unifies every finite order $`n`$ and $`n = \infty`$ under one non-degenerate definition;
 3. **Section 3**: How **suffix-automaton / suffix-tree duality** and **telescoping sums** evaluate exact unbounded continuation counts in linear space $`O(M)`$ and full multi-core parallelism;
-4. **Section 4**: Complexity, fit-once multi-order querying, and exact next-token distributions / autoregressive sampling.
+4. **Section 4**: Complexity, fit-once multi-order querying, and exact next-token distributions / autoregressive sampling;
+5. **Section 5**: **Zero-retrain document-level leave-one-out (LOO) and anti-contamination scoring** via dynamic state deduction.
 
 ---
 
@@ -350,3 +351,76 @@ $$
 
   2. Sparse top-level backoff weights $`\gamma_n`$ only for repeated states covering length $`n - 1`$ (unique suffixes always have top-level backoff weight $`\hat{D}_{n,1}^{\mathrm{raw}}`$).
 - **Exact next-token distributions & autoregressive sampling**: Given any prefix (possibly empty) and any order $`1 \le n \le \infty`$, walking the same suffix chain accumulates all non-zero edge masses onto the $`P_{\mathrm{cont}}(\cdot \mid h_0)`$ base to return the exact normalized distribution $`P(\cdot \mid h)`$ (`next_probs()`), directly supporting greedy, exact, and temperature-rescaled sampling (`generate()`).
+
+
+---
+
+## 5. Zero-Retrain Document-Level LOO & Anti-Contamination Scoring
+
+Evaluating an unbounded model ($`n = \infty`$) directly on its own training set drives BPB near $`0`$, because after a few prefix tokens the cursor enters a unique leaf (`occ == 1`) pointing to the document itself. Classical document-level leave-one-out (LOO) would refit the model $`D`$ times on $`D - 1`$ documents—infeasible for large corpora.
+
+Exploiting `any-gram`'s repeat-only suffix automaton, **a single full-corpus model (zero extra bytes in `.agm`)** can dynamically deduct any excluded document $`e`$ (length $`L_e`$) at scoring time, matching brute-force leave-one-doc-out retraining **to floating-point machine precision ($`< 10^{-12}`$)** under fixed global discounts $`\hat{D}_k`$ (and bit-for-bit across the `mmap`, compact in-memory, and `unpack=True` views).
+
+### 5.1 Equivalence-Class Subset Invariance & Document-Local Statistics
+
+Any two substrings $`s_1, s_2`$ belonging to a repeated state $`v \in S_{\mathrm{rep}}`$ share the exact same corpus end-position set $`\mathrm{Endpos}_{\mathcal{D}}(v)`$. Intersecting with the stream indices $`P_e \subseteq \{0, \dots, M - 1\}`$ occupied by document $`e`$ preserves equality:
+
+$$
+\mathrm{Endpos}_e(s_1) = \mathrm{Endpos}_{\mathcal{D}}(s_1) \cap P_e = \mathrm{Endpos}_{\mathcal{D}}(s_2) \cap P_e = \mathrm{Endpos}_e(s_2)
+$$
+
+Hence every substring inside state $`v`$ also shares a single document-local occurrence count `occ_e[v]`. A single $`O(L_e \cdot \bar{l}_{\mathrm{rep}})`$ scan over $`e`$ suffices to record per visited repeated state $`v`$:
+
+- `occ_e[v]`: occurrences of $`v`$ in $`e`$ (if `occ_e[v] == occ[v]`, state $`v`$ vanishes and is skipped during matching/backoff);
+- `eff_e[v]` and sparse continuation edges `next_e[v]`: non-separator continuations following $`v`$ inside $`e`$ (typically 1–2 edges per state);
+- The exact corpus span $`[e_{\mathrm{beg}},\, e_{\mathrm{end}})`$ of $`e`$ when $`e`$ is unique in the corpus (located beforehand by Section 5.4's exact or overlap match; if $`e`$ appears $`\ge 2`$ times in training, none of its substrings belong to a single document's unique leaf, so no span needs locking), allowing $`O(1)`$ filtering of all unique leaves belonging to $`e`$.
+
+### 5.2 Exact Three-Way Decomposition of $`c^\ast(v)`$ Deduction
+
+For any surviving repeated state $`v`$ (longest string $`s`$, length $`L_v = \mathrm{len}[v]`$), the exact drop $`\delta_e(v)`$ in left-continuation count $`c^\ast(v)`$ upon removing $`e`$ is the sum of three disjoint cases:
+
+1. **Vanishing repeated left extensions**: In $`\mathrm{ST}(T^R)`$, each child $`u \in S_{\mathrm{rep}}`$ with $`\mathrm{link}[u] = v`$ corresponds bijectively to one distinct in-document left neighbor occurring $`\ge 2`$ times; if `occ_e[u] == occ[u]`, add $`+1`$;
+2. **Vanishing unique in-document left extensions**: At position $`i \ge L_v`$ in $`e`$, if the longest repeated match is $`v`$ (`l_rep == L_v`) and extending one token left enters a unique leaf belonging to $`e`$, that left neighbor occurs only once corpus-wide—add $`+1`$;
+3. **Vanishing document-start left neighbor $`\mathrm{SEP}`$**: Advancing a parallel cursor from `root[SEP]` over $`e[0 \dots i]`$, if $`\mathrm{SEP} \cdot e[0 \dots i]`$ lands in a unique leaf while $`e[0 \dots i]`$ is the maximal string of $`v`$ ($`\mathrm{len}[v] = i + 1`$), add $`+1`$.
+
+For any surviving transition $`u = \mathrm{trans}_F(v, w)`$ at context length $`k \ge 1`$, the LOO continuation count $`c^{\ast\prime}(h_k w)`$ is therefore $`\mathrm{cstar}[u] - \delta_e(u)`$ when $`u \in S_{\mathrm{rep}}`$ and $`\mathrm{len}[u] = k + 1`$, $`1`$ for non-maximal or other-document leaf transitions, and $`0`$ if $`u`$ vanishes. At $`k = 0`$, treating the root as the length-0 context with $`u = \mathrm{root}[w]`$ yields the LOO unigram continuation count $`c^{\ast\prime}(w)`$ by the exact same formula.
+
+### 5.3 $`O(1)`$ Incremental Backoff-Weight Updates
+
+Only continuations $`w' \in \mathrm{next}_e[v]`$ change count when removing $`e`$, so backoff weights update differentially without rescanning all global outgoing edges:
+
+- **Top level (finite $`n \ge 2`$)** with $`C'(v) = C(v) - \mathrm{eff}_e[v]`$:
+
+$$
+\gamma'_n(v) = \frac{\gamma_n(v)\,C(v) - \sum_{w' \in \mathrm{next}_e[v]} \Big[D_n\big(c(v, w')\big) - D_n\big(c(v, w') - c_e(v, w')\big)\Big]}{C'(v)}
+$$
+
+- **Maximal continuation level ($`k = \mathrm{len}[v]`$)** with $`T'(v) = T(v) - \sum_{w' \in \mathrm{next}_e[v]} \big(c^\ast(v, w') - c^{\ast\prime}(v, w')\big)`$:
+
+$$
+\gamma'_{k+1}(v) = \frac{\gamma_{k+1}(v)\,T(v) - \sum_{w' \in \mathrm{next}_e[v]} \Big[D_{k+1}\big(c^\ast(v, w')\big) - D_{k+1}\big(c^{\ast\prime}(v, w')\big)\Big]}{T'(v)}
+$$
+
+- **Non-maximal telescoping intervals**: Subtract vanished edges in `next_e[v]` from $`\deg_F(v)`$ to get $`\deg'_F(v)`$; surviving edges still satisfy $`c^\ast = 1`$, so the interval product $`P = \prod_{j=a}^{b} \hat{D}_{j+1,1}`$ remains exact in $`O(1)`$;
+- **Unigram base**: $`P'_{\mathrm{emp}}(w) = \frac{c(w) - c_e(w) + \varepsilon}{(N - L_e) + \varepsilon V}`$, and $`P'_1(w)`$ updates similarly via single-token $`\delta_e`$.
+
+The sole difference versus refitting on $`D - 1`$ documents is the $`O(L_e / N)`$ shift in global discounts $`\hat{D}_k`$: under fixed $`\hat{D}_k`$, per-token error is $`< 3 \times 10^{-14}`$ in the unit tests and $`< 4 \times 10^{-13}`$ across 20,000 randomized small corpora (744k document–order pairs); with refitted discounts, BPB-inf on the first 80 documents (21,784 tokens) of the open ZH/EN/code mixed corpus differs from 80× brute-force retraining by only $`3.5 \times 10^{-5}`$ (`3.29728` vs `3.29732`).
+
+### 5.4 Unified Numeric Parameter: `loo` $`\in (-\infty, 1]`$ (Negative Disables, $`[0, 1]`$ Threshold)
+
+A single finite numeric parameter `loo` $`\le 1`$ unifies standard scoring, fixed-discount document-level LOO, and anti-contamination scoring (negative values, default `-1.0`, disable LOO; $`\tau \in [0, 1]`$ sets the overlap threshold):
+
+1. **Exact full-document check**: Advance from `root[SEP]` over $`d[0 \dots L - 1]`$ and trailing $`\mathrm{SEP}`$ to test whether $`\mathrm{SEP} \cdot d \cdot \mathrm{SEP}`$ occurs in `corpus`. If so, $`d \in \mathcal{D}`$ is a 100% verbatim training document (whether unique or duplicated $`\ge 2`$ times in $`\mathcal{D}`$): its overlap is $`1`$, so we set $`e = d`$ and deduct one exact copy (locking its unique span $`[e_{\mathrm{beg}},\, e_{\mathrm{end}})`$ immediately when unique);
+2. **Unique-span union coverage**: Otherwise, scan $`d`$ forward once: whenever position $`i \in \{0, \dots, L - 1\}`$ lands in a unique leaf (`occ == 1`) with match length $`l_i`$, the entire closed interval $`[i - l_i + 1,\, i]`$ matches the unique enclosing training document $`d'`$ (located via `SEP` in `corpus`). Define the **discontinuous unique overlap rate** as the union coverage of these spans:
+
+$$
+\mathrm{overlap}(d, d') = \frac{1}{L}\left|\bigcup_{\substack{0 \le i < L \\ \text{leaf}(i) \in d'}} [\,i - l_i + 1,\; i\,]\right| \in [0, 1]
+$$
+
+Because every suffix-automaton step increases match length by at most 1 ($`l_i \le l_{i-1} + 1`$), both interval endpoints $`i - l_i + 1`$ and $`i`$ are **monotonically non-decreasing**, so a single `last_end` integer per candidate document computes the exact union size in $`O(1)`$ per step. Taking $`d^\ast = \arg\max_{d'} \mathrm{overlap}(d, d')`$, we deduct $`e = d^\ast`$ iff $`\mathrm{overlap}(d, d^\ast) > 0`$ and $`\mathrm{overlap}(d, d^\ast) \ge \tau`$.
+
+Both endpoints are clean and continuous:
+- **`loo < 0`** (default `-1.0`): Disables LOO (native streaming scoring);
+- **`loo=0`**: **Always** deducts the closest matching training document $`d^\ast`$ whenever any unique match exists;
+- **`loo=0.5`** (or any $`0 < \tau < 1`$): Deducts $`d^\ast`$ once coverage reaches $`\tau`$, catching 90%–100% near-duplicates while leaving clean test documents virtually untouched;
+- **`loo=1`**: Deducts iff 100% matched (a verbatim training document or 100% verbatim excerpt); implements exact document-level LOO **under fixed global discounts** on training sets (to machine precision; differing from discount-refit LOO only by $`O(L_e / N)`$), and automatically equals `loo < 0` on clean test documents with no 100% match.

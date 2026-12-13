@@ -6,19 +6,23 @@ any-gram 是一个统一的**任意阶 Modified Kneser-Ney（MKN）语言模型*
 
 > **当前定位**：`any-gram` 目前采用单机全内存并行构建，定位为面向**数十 GB 至数百 GB 级语料**的快速实验与评测工具（如分词器全阶 BPB 评测、无界统计语言模型研究等），暂时还不算面向 TB 级外存或分布式部署的工业级库；未来如有必要，可基于现有 `lcp == 0` 桶天然解耦的结构向外存分片构建等工业级方向拓展。
 
+**最新动态（`0.1.1`，相对上一版 `0.1.0`）**：新增**单模型零重训文档级留一法（LOO）与防污染打分**——不修改 `.agm` 格式（0 字节额外存储），`score / scores / bpb / ppl` 通过统一数值参数 `loo`（默认 `-1.0` 关闭，`[0, 1]` 为重叠率阈值）即可动态精确扣减匹配训练文档的频次、$`c^\ast`$ 与回退权重：`loo=1` 仅扣 100% 匹配文档（固定全局折扣下与逐篇重训逐 token 误差 $`< 10^{-12}`$，重估折扣时仅差单篇文档占比量级；干净测试集零误伤），`loo=0.5` 自动识别并扣减 90%～100% 近重复污染，`loo=0` 总是扣减最相近训练文档；300 MB 全量留一仅需约 **3～3.5 秒**。同时修复了 $`V = 1`$ 退化词表下浮点负零误报越界的问题（详见[更新日志](https://github.com/bojone/any-gram/blob/main/docs/CHANGELOG.md)）。
+
 ## 文档
 
 - [与主流实现的区别](https://github.com/bojone/any-gram/blob/main/docs/distinction.md)（[English](https://github.com/bojone/any-gram/blob/main/docs/distinction_en.md)）：设计初衷（为何不是重复造轮子），以及与 KenLM、官方 infini-gram 在精度、训练、推理速度、体积与易用性上的同场对比。
-- [使用指南与 API 速查](https://github.com/bojone/any-gram/blob/main/docs/guide.md)（[English](https://github.com/bojone/any-gram/blob/main/docs/guide_en.md)）：参数说明、零拷贝大规模语料训练、多阶查询与模型存取。
-- [算法数学原理](https://github.com/bojone/any-gram/blob/main/docs/algorithm.md)（[English](https://github.com/bojone/any-gram/blob/main/docs/algorithm_en.md)）：收缩 MKN 的统一极限、后缀树对偶精确 $`c^\ast`$、并行虚树 Weiner 链接、非最长后缀引理与望远镜跳跃。
+- [使用指南与 API 速查](https://github.com/bojone/any-gram/blob/main/docs/guide.md)（[English](https://github.com/bojone/any-gram/blob/main/docs/guide_en.md)）：参数说明、零拷贝大规模语料训练、多阶查询、留一法与模型存取。
+- [算法数学原理](https://github.com/bojone/any-gram/blob/main/docs/algorithm.md)（[English](https://github.com/bojone/any-gram/blob/main/docs/algorithm_en.md)）：收缩 MKN 的统一极限、后缀树对偶精确 $`c^\ast`$、并行虚树 Weiner 链接、非最长后缀引理、望远镜跳跃与零重训留一法。
 - [代码实现解析](https://github.com/bojone/any-gram/blob/main/docs/implementation.md)（[English](https://github.com/bojone/any-gram/blob/main/docs/implementation_en.md)）：`_core.cpp` 的数据结构、构建、流式打分与 `mmap` 加载流程。
 - [性能数据与可复现基准](https://github.com/bojone/any-gram/blob/main/docs/benchmarks.md)（[English](https://github.com/bojone/any-gram/blob/main/docs/benchmarks_en.md)）：`any-gram` 在开源语料上的构建开销、吞吐与不同分词器的全阶 BPB 评测。
+- [更新日志](https://github.com/bojone/any-gram/blob/main/docs/CHANGELOG.md)（[English](https://github.com/bojone/any-gram/blob/main/docs/CHANGELOG_en.md)）：自 `0.1.0` 起的版本变更记录。
 - [测试套件](https://github.com/bojone/any-gram/blob/main/tests/README.md)（[English](https://github.com/bojone/any-gram/blob/main/tests/README_en.md)）：独立暴力参考逐位对拍、收敛性验证与 Sanitizer 检查。
 
 ## 核心特性
 
 - **任意阶严格统一**：有限阶 $`n`$ 与 $`n \to \infty`$ 共用同一个收缩 MKN（Shrinkage-MKN）定义——各阶 Chen & Goodman 折扣按有效样本量向全语料共享先验平滑收缩，并以先验为上界（后缀最小值），无固定阶数分桶；消除了高阶 Good-Turing 退化与驼峰（$`D_1 \to 1`$）。当 $`n-1`$ 超过最长匹配上文长度时，$`n`$ 阶模型输出与 $`\infty`$ 阶模型**严格收敛到同一数值**。
 - **一次训练，任意阶评测**：全局先验、逐阶回退折扣与重复状态后缀自动机只依赖语料，与 $`n`$ 无关。只需训练一次 `AnyGram(order='inf')`，即可通过 `score(docs, order=n)` 直接评测任意有限阶，结果与单独训练 $`n`$ 阶模型**逐位一致**。
+- **单模型零重训文档级留一法（LOO）与防污染打分**：在不修改 `.agm` 索引与存盘格式（0 字节额外存储）的前提下，`score / scores / bpb / ppl` 原生支持统一数值参数 `loo`（默认 `-1.0`，负数关闭，`[0, 1]` 为重叠率阈值）：`loo=1` 仅当文档 100% 匹配训练文档时精确动态扣减其频次、$`c^\ast`$ 与回退权重（训练集上固定折扣下与“删 1 篇重训 $`D`$ 次”逐 token 误差 $`< 10^{-12}`$，无 100% 匹配的干净测试文档上自动退化为不扣减）；传入 $`\tau \in [0, 1]`$（如 `0.5`）按唯一匹配区间并集覆盖率自动识别并扣减高重合训练文档（`loo=0` 总是扣减最相近的训练文档）。
 - **精确无界平滑概率**：原生 infini-gram 在去重留出集上有 56%～59% 的零概率，无法单独计算困惑度；`any-gram` 在所有阶数上直接输出严格归一的正概率分布，原生支持 `ppl` 与 `bpb`。
 - **全核并行极速构建、流式打分与无损紧凑存储**：通过反转后缀数组 + 并行后缀树 + 直爬虚树 Weiner 链接直接构造重复状态子自动机，900 MB 语料训练加保存仅需 **7.2 秒 / 6.69 GB 内存**（比 KenLM-6 快 82×～117×，比仅建后缀数组的官方 infini-gram 快 29×）；结合“非最长后缀引理”与望远镜级数整段跳跃，32 线程打分吞吐达**数百 MB/s**；单文件 `.agm` 采用免解压无损紧凑布局（仅 12～17 B/token，接近信息论熵下界的 1.4×），支持 `mmap` 零拷贝毫秒级冷启动，内存充裕时可用 `AnyGram.load(..., unpack=True)` 展开平铺数组获得最高吞吐；仅依赖 C++17 编译器与 `numpy`。
 
@@ -48,7 +52,7 @@ from any_gram import AnyGram
 train_docs = [[1, 2, 3, 1, 2], [2, 3, 4, 5], [1, 2, 3, 4]]
 test_docs = [[1, 2, 3, 4], [2, 4, 1]]
 
-# 训练一次无界模型（默认 order='inf'，支持任意非负 uint32 token ID）
+# 训练一次无界模型（默认 order='inf'；token ID 为 [0, vocab_size) 内的非负整数，词表上限 V < 2^23）
 lm = AnyGram(order='inf', n_threads=32).fit(train_docs, vocab_size=6)
 
 # 在同一个模型上评测任意阶
@@ -56,6 +60,10 @@ print('BPB (6-gram):', lm.bpb(test_docs, byte_lens=[16, 12], order=6))
 print('BPB (inf-gram):', lm.bpb(test_docs, byte_lens=[16, 12]))
 print('PPL (3-gram):', lm.ppl(test_docs, order=3))
 token_bits = lm.scores(test_docs)  # 逐 token 比特数，求和等于 score() 的总比特数
+
+# 单模型零重训留一法（默认 loo=-1 关闭；[0, 1] 为重叠率阈值：1 仅扣 100% 匹配，0.5 拦截近重复，0 总是扣最相近文档）
+print('Train LOO BPB-inf:', lm.bpb(train_docs, byte_lens=[20, 16, 16], loo=1))
+print('Test anti-contamination BPB-inf:', lm.bpb(test_docs, byte_lens=[16, 12], loo=0.5))
 
 # 下一词概率分布与自回归随机采样（支持空 prefix、任意阶与温度缩放）
 probs = lm.next_probs(prefix=[1, 2])

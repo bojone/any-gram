@@ -18,7 +18,7 @@ README = (Path(__file__).resolve().parent / 'README_en.md').read_text(encoding='
 
 setup(
     name='any-gram',
-    version='0.1.0',
+    version='0.1.1',
     python_requires='>=3.10',
     description='Any-order Modified Kneser-Ney language models (orders 1..infinity)',
     long_description=README,

@@ -14,7 +14,8 @@
 1. **One mathematical definition from $`n=1`$ to $`n=\infty`$**: Shrinkage-MKN shrinks per-order Chen & Goodman discounts toward a corpus-wide prior by effective sample size, eliminating high-order Good-Turing degeneration while preserving classic MKN at low orders.
 2. **Fit once, query every order**: The global prior, continuation discounts, and repeat-only suffix automaton depend only on the corpus, not on $`n`$. One `AnyGram(order='inf')` fit answers any $`1 \le n \le \infty`$ query—bit-identical to fitting order $`n`$ separately.
 3. **Exact $`c^\ast`$ in linear space, parallel build & fast scoring**: Suffix-automaton / suffix-tree duality constructs the repeat-only SAM and exact $`c^\ast`$ directly in parallel via reversed suffix array + virtual-tree Weiner links in $`O(N)`$ space, and telescoping products skip entire non-maximal suffix intervals in $`O(1)`$.
-4. **Minimal engineering surface**: Pure C++17 + `numpy`, one-line in-memory Python `fit()`, and single-file `.agm` with millisecond zero-copy `mmap` loading.
+4. **Zero-retrain LOO & anti-contamination evaluation**: With zero retraining and zero extra storage, a unified `loo` argument on `score / scores / bpb / ppl` (negative disables, `[0, 1]` sets overlap threshold) provides document-level LOO cross-validation on training sets and automatic near-duplicate deduction on unknown test sets.
+5. **Minimal engineering surface**: Pure C++17 + `numpy`, one-line in-memory Python `fit()`, and single-file `.agm` with millisecond zero-copy `mmap` loading.
 
 In short, the three tools are **complementary**: KenLM targets fixed low-order production LMs, infini-gram targets exact corpus-scale substring retrieval, and `any-gram` targets consistent any-order (up to $`\infty`$) smoothed modeling and tokenizer evaluation.
 
@@ -130,7 +131,7 @@ Steady-state throughput on **mixed heldout document prefixes** (ZH + EN + Code; 
 
 - **Single-thread**: KenLM `probing` is fastest (direct hash lookup per order); `any-gram` runs at ~81–113% of KenLM-6 `probing` and edges out KenLM-6 `trie-q8`.
 - **Multi-thread (32T)**: `any-gram` at $`n=\infty`$ beats KenLM-6 across all six settings—**2.0–6.6×** faster than `probing` and **2.3–4.5×** faster than `trie-q8`. The gap widens with scale: at 900M, KenLM-6 `probing` drops to 31–41 MB/s as its hash table far exceeds LLC, while `any-gram` sustains 154–273 MB/s via compact transitions and $`O(1)`$ telescoping suffix jumps.
-- **Load latency**: `any-gram` cold-loads in **3.2–4.3 ms** across all six models (up to 3.1 GB) via zero-copy `mmap`—**15–139×** faster than KenLM-6 `probing` (52–569 ms, which populates its hash table into RAM).
+- **Load latency**: Pure `mmap` open plus first unbounded-order query takes **3.2–4.3 ms** across all six `any-gram` models (up to 3.1 GB)—**15–139×** faster than KenLM-6 `probing` (52–569 ms, which populates its hash table into RAM). A first finite-order query adds ~1–4 ms to lazily build the `top_vals` cache (included in the finite-order load-latency rows above).
 
 ## 5. Usability & Engineering Integration
 
@@ -141,6 +142,7 @@ Steady-state throughput on **mixed heldout document prefixes** (ZH + EN + Code; 
 | Data input | In-memory `uint32` / NumPy / `memmap` (zero-copy) | Space-delimited text file on disk + large ARPA temp files | Raw binary token file + suffix array on disk |
 | Multi-order support | **Fit once, query any $`1 \le n \le \infty`$** | Retrain per order; recompile to exceed order 6 | Unbounded raw counts only |
 | Smoothed PPL / BPB | Built-in `ppl()` / `bpb()` (exact $`\log_2`$) | Returns $`\log_{10}`$ with `</s>` charged by default | Not provided ($`P=0`$ on 56–59% of tokens) |
+| LOO & anti-contamination | Built-in `loo` parameter (zero-retrain document-level LOO under fixed global discounts + automatic near-duplicate deduction) | Requires $`D`$ separate refits; no built-in anti-contamination scoring | No smoothed scoring |
 | Model loading | `AnyGram.load()` (`mmap`, milliseconds) | `kenlm.Model()` (default `POPULATE_OR_READ` into RAM; C++ supports `LAZY` `mmap`) | Memory-mapped suffix array |
 
 ## 6. Other Related Libraries & Ecosystem Landscape

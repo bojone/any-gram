@@ -325,6 +325,121 @@ class TestAnyGram(unittest.TestCase):
             last = np.array([p[-1] for p in lm.scores(windows, order=n)])
             assert np.array_equal(full[positions], last), f'finite history mismatch at order={n}'
 
+    def test_loo_exactness_and_threshold(self):
+        rng = np.random.default_rng(7)
+        docs = [
+            rng.integers(0, 12, size=int(rng.integers(6, 25)), dtype=np.uint32).tolist()
+            for _ in range(30)
+        ]
+        docs[0] = [1, 2, 3, 1, 2, 3, 1, 2, 3, 4, 5, 1, 2, 3]
+        docs[1] = [7, 8, 9, 10, 11, 7, 8, 9, 10, 11]
+        docs[2] = list(docs[1])
+        docs[3] = [0]
+        docs[5] = [13, 14, 15]
+        V = 16
+        byte_lens = [len(d) * 3 for d in docs]
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / 'loo.agm'
+            with AnyGram(order='inf', m_prior=1e15, n_threads=4).fit(docs, vocab_size=V) as lm:
+                D_glob = lm.global_discount
+                lm.save(p)
+                refs = []
+                for i in range(len(docs)):
+                    ref = RefShrinkageMKN(docs[:i] + docs[i + 1:],
+                                          V,
+                                          None,
+                                          m_prior=1e15,
+                                          eps=lm.eps)
+                    ref.D_glob = list(D_glob)
+                    ref.D_top = list(D_glob)
+                    ref.D_cont = {k: list(D_glob) for k in ref.D_cont}
+                    refs.append(ref)
+                loaded = [
+                    lm,
+                    AnyGram.load(p, n_threads=4, unpack=False),
+                    AnyGram.load(p, n_threads=4, unpack=True),
+                ]
+                try:
+                    for m in loaded:
+                        for order in (1, 2, 3, 4, 6, 'inf'):
+                            fast = m.scores(docs, order=order, loo=1)
+                            tot_bits, n_tok = m.score(docs, order=order, loo=1.0)
+                            self.assertAlmostEqual(tot_bits,
+                                                   sum(float(a.sum()) for a in fast),
+                                                   places=9)
+                            self.assertAlmostEqual(m.bpb(docs, byte_lens, order=order, loo=1),
+                                                   tot_bits / sum(byte_lens),
+                                                   places=12)
+                            self.assertAlmostEqual(m.ppl(docs, order=order, loo=1),
+                                                   2.0**(tot_bits / n_tok),
+                                                   places=9)
+                            ref_ord = None if order == 'inf' else order
+                            for i, d in enumerate(docs):
+                                refs[i].order = ref_ord
+                                ref_bits = np.array([
+                                    -math.log2(max(refs[i].prob(d[:k], d[k]), 1e-300))
+                                    for k in range(len(d))
+                                ])
+                                self.assertLess(float(np.abs(fast[i] - ref_bits).max()), 1e-11)
+                    # Empty docs, negative=off parity, and invalid loo / order=1 error paths.
+                    self.assertEqual(lm.score([], loo=1), (0.0, 0))
+                    self.assertEqual(lm.score(docs), lm.score(docs, loo=-1))
+                    self.assertEqual(lm.score(docs), lm.score(docs, loo=-0.25))
+                    for bad_loo in (True, False, 'auto', 'exact', None, 1.1, 2, math.nan, math.inf,
+                                    -math.inf):
+                        with self.assertRaises(ValueError):
+                            lm.score(docs, loo=bad_loo)
+                    with self.assertRaises(ValueError):
+                        lm.score([[V]], loo=1)
+                finally:
+                    for m in loaded[1:]:
+                        m.free()
+
+        with AnyGram(order=1, n_threads=4).fit(docs, vocab_size=V) as lm1:
+            with self.assertRaises(ValueError):
+                lm1.score(docs, loo=1)
+
+        # Single-token vocabulary: p == 1 up to 1-ulp rounding must never yield negative bits
+        # or be mistaken for an OOV error sentinel.
+        v1_docs = [[0] * L for L in (11, 21, 20, 12, 16, 20, 5, 20, 16)]
+        with AnyGram(order='inf', m_prior=1e15, n_threads=3).fit(v1_docs, vocab_size=1) as lm_v1:
+            for loo in (-1, 1, 0.5):
+                for order in (1, 2, 4, 6, 'inf'):
+                    bits, n_tok = lm_v1.score(v1_docs, order=order, loo=loo)
+                    self.assertGreaterEqual(bits, 0.0)
+                    self.assertLess(bits, 1e-10)
+                    self.assertAlmostEqual(lm_v1.ppl(v1_docs, order=order, loo=loo), 1.0, places=12)
+
+        # Continuous threshold semantics across [0, 1] on clean, excerpt, and 98%-overlap docs.
+        long_docs = [rng.integers(0, 500, size=100, dtype=np.uint32).tolist() for _ in range(60)]
+        clean = [rng.integers(0, 500, size=100, dtype=np.uint32).tolist() for _ in range(10)]
+        excerpts = [d[15:85] for d in long_docs[:10]]
+        mut = [
+            d[:40] + [(d[40] + 1) % 500] + d[41:80] + [(d[80] + 1) % 500] + d[81:]
+            for d in long_docs[:10]
+        ]
+        with AnyGram(order='inf', n_threads=4).fit(long_docs, vocab_size=500) as lm:
+            # Clean docs: loo=1 == loo=-1 (no 100% match); 0.5 untouched; 0 deducts closest.
+            b_clean_std = lm.score(clean, order='inf', loo=-1)[0]
+            self.assertAlmostEqual(lm.score(clean, order='inf', loo=1)[0], b_clean_std, places=12)
+            self.assertAlmostEqual(lm.score(clean, order='inf', loo=0.5)[0], b_clean_std, places=9)
+            b_clean_0 = lm.score(clean, order='inf', loo=0)[0]
+            self.assertGreater(b_clean_0, b_clean_std)
+
+            # 100% verbatim excerpts are caught even at loo=1.
+            b_exc_std = lm.score(excerpts, order='inf', loo=-1)[0]
+            b_exc_1 = lm.score(excerpts, order='inf', loo=1)[0]
+            self.assertGreater(b_exc_1, b_exc_std * 2.5)
+
+            # 98% near-duplicates: caught at 0.5 and 0.9, missed at 1.0 (not 100% match).
+            b_mut_std = lm.score(mut, order='inf', loo=-1)[0]
+            b_mut_05 = lm.score(mut, order='inf', loo=0.5)[0]
+            b_mut_09 = lm.score(mut, order='inf', loo=0.9)[0]
+            b_mut_10 = lm.score(mut, order='inf', loo=1.0)[0]
+            self.assertGreater(b_mut_05, b_mut_std * 2.5)
+            self.assertGreater(b_mut_09, b_mut_std * 2.5)
+            self.assertAlmostEqual(b_mut_10, b_mut_std, places=9)
+
     def test_save_load_and_metrics(self):
         with tempfile.TemporaryDirectory() as td:
             test_save_load_threads_and_metrics(Path(td))

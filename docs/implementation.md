@@ -2,7 +2,7 @@
 
 # 代码实现解析
 
-本文对照源码（`any_gram/_core.cpp` 2,532 行、`any_gram/core.py` 285 行、`any_gram/_binding.py` 116 行）逐模块拆解 `any-gram` 的工程实现与关键边界细节。数学推导请参阅[算法与数学原理](algorithm.md)。
+本文对照源码（`any_gram/_core.cpp` 2,882 行、`any_gram/core.py` 311 行、`any_gram/_binding.py` 121 行）逐模块拆解 `any-gram` 的工程实现与关键边界细节。数学推导请参阅[算法与数学原理](algorithm.md)。
 
 ---
 
@@ -66,9 +66,10 @@
 ## 4. 流式打分、下一词分布与自回归采样
 
 - **共用状态机 `Cursor`**：维护 `(v_rep, l_rep, in_leaf, leaf_pos, l)`，提供 `leaf_next`、`apply_hits` 与 `advance`，被 `score_impl`、`fill_next_probs` 与 `sample_impl` 三者共用。处于唯一后缀时，匹配下一个词只需比对 `corpus[leaf_pos + 1] == w` 并递增游标；失配则直接回退到影子状态 `v_rep`。
-- **批量打分（`ag_score` → `score_impl`）**：文档按长度降序，由 `parallel_dynamic`（每块 8 篇）并行打分后按文档顺序归约（跨线程数逐比特一致）。在 `S_rep` 上沿后缀链下行时，**每个祖先状态全程仅调用一次 `trans(cur, w)`**（同时完成最长串层 `cstar` 计算、非最长区间 `interval_product`、以及记录首次命中的任意边 `hit_dst` 与重复边 `hit_rep`），并预取下一祖先的 `FlatNode`；打分循环结束直接调用 `st.apply_hits(...)` 推进状态，零重复查边。
+- **批量打分（`ag_score` → `score_impl`）**：文档按长度降序，由 `parallel_dynamic`（普通模式每块 8 篇、LOO 每块 4 篇）并行打分后按文档顺序归约（跨线程数逐比特一致）。在 `S_rep` 上沿后缀链下行时，**每个祖先状态全程仅调用一次 `trans(cur, w)`**（同时完成最长串层 `cstar` 计算、非最长区间 `interval_product`、以及将首次命中的任意边与重复边记录到 `Hit{dst, rep, len, rep_len}`），并预取下一祖先的 `FlatNode`；打分循环结束直接调用 `st.apply_hits(...)` 推进状态，零重复查边。
 - **有限阶按需准备（`prepare_top_impl`）**：`resolve_query_order` 统一检查查询阶合法性并触发 `prepare_top(order)`。该函数仅扫 `S_rep` 统计覆盖长度 `order` 的频次直方图，用精确恒等式 $`n_1^{\mathrm{raw}}(n) = (M - n + 1) - \sum \mathrm{occ}[v]`$ 恢复单例数得到 `D_top`，再用 `RankBits top_idx` 稀疏构建覆盖长度 `order - 1` 的状态顶层回退权重 `top_vals`。
-- **精确分布与自回归采样（`ag_next_probs` / `ag_generate` → `sample_impl`）**：合并为单一虚接口 `ModelBase::sample` 与单一 `sample_impl`：推进 `prefix` 后，若 `out_probs != nullptr` 则调用 `fill_next_probs`（沿后缀链稀疏累加全部非 `SEP` 出边并叠加 `prod * p1[w]`）输出严格归一的 `float64[V]`；否则循环 `max_tokens` 步，支持贪心（`temperature=0`）、原分布（`temperature=1`）或按 `pow(p / pmax, 1/T)` 数值稳定温度缩放后以 `SplitMix64` PRNG 确定性采样，命中 `eos_token` 提前返回。
+- **单模型零重训文档级 LOO 与防污染打分（`ag_score_loo` → `score_impl` → `score_doc<Compact, LOO>`）**：普通打分与 LOO 共用同一模板主循环 `score_doc<Compact, LOO>` 与 `Cursor::apply_hits<Compact, LOO>`，`LOO=false` 经 `if constexpr` 编译期裁剪为零额外分支的原生热循环。首次启用 LOO 时惰性一次统计 `loo_total_tokens` 与 `loo_tot_c1`（不改 `.agm` 格式）。每个工作线程跨文档复用 `ExclTable`（POD `ExclNode` + 扁平边池 `std::vector<ExclEdge>`）：先调 `find_exact_doc` 检查 `SEP · d · SEP`（命中 100% 原文训练文档，含重复副本并直接锁定 `[e_beg, e_end)`），未命中则调 `find_matched_doc` 维护每候选文档 `last_end` 在 $`O(1)`$/步内累加唯一匹配区间 `[i - st.l + 1, i]` 的并集覆盖长度，当 `best.cnt > 0 && best.cnt >= threshold * L` 时定位对应训练文档；随后 `build_excl_table` 统计 `occ_e / eff_e / next_e / d_cstar`，打分主循环通过 `alive_dst` 过滤失效态，并由 `ensure_cont_cache` / `top_gamma_loo` 差分更新回退权重（`disc_of(0) = 0`）。300 MB 语料 32 线程 `unpack=True` 实测吞吐：`loo=1` 训练集约 **85～106 MB/s**、测试集约 **141～171 MB/s**；`loo=0.5` 训练集约 **82～95 MB/s**、测试集约 **121～151 MB/s**。越界 token 通过独立的 `std::atomic<int> bad_tok` 上报（不复用 `doc_bits` 负值哨兵），逐 token 比特数钳制下界 `0.0`，避免 $`V = 1`$ 等退化词表下 `p = 1 + 1 ulp` 产生负比特。
+- **精确分布与自回归采样（`ag_next_probs` / `ag_generate` → `sample_impl`）**：合并为单一虚接口 `ModelBase::sample` 与单一 `sample_impl`：推进 `prefix` 后，若 `out_probs != nullptr` 则调用 `fill_next_probs`（沿后缀链稀疏累加全部非 `SEP` 出边并叠加 `prod * p1[w]`）输出归一化的 `float64[V]`（浮点求和与 1 的误差约 $`10^{-16}`$）；否则循环 `max_tokens` 步，支持贪心（`temperature=0`）、原分布（`temperature=1`）或按 `pow(p / pmax, 1/T)` 数值稳定温度缩放后以 `SplitMix64` PRNG 确定性采样，命中 `eos_token` 提前返回。
 
 ---
 
@@ -120,7 +121,7 @@
 
 - `_normalize_order` 接受正整数 `n >= 1` 及 `'inf'`（不区分大小写，亦兼容 `'infinity'`、`math.inf`、`None`），拒绝 `bool`、非整浮点与非法字符串。
 - `__init__` 立即校验 `m_prior` / `eps`（正有限数）与 `n_threads >= 1`；`fit()` 校验 `1 <= vocab_size < 2^23` 及所有 token ID 越界；`_pack_docs` 支持 Python 嵌套列表、二维 NumPy 数组及零拷贝 `(flat, lens)` 对，并对 `(flat, lens)` 严格校验非负且 `lens.sum() == len(flat)`，杜绝向 C++ 传入越界切片。
-- `_resolve_query_order` 拦截对有限阶模型显式查询更高阶或 `'inf'` 的调用，而 `order=None` 默认沿用模型训练阶数。
+- `_resolve_query_order` 拦截对有限阶模型显式查询更高阶或 `'inf'` 的调用，而 `order=None` 默认沿用模型训练阶数；`_normalize_loo` 校验 `loo` 为有限实数且 $`\le 1`$（负数关闭、`[0, 1]` 为阈值），拒绝 `bool`、非数值、`> 1`、非有限数以及在 `order=1` 模型上开启 LOO。
 - 支持上下文管理器 `__enter__ / __exit__`，配合 `with AnyGram.load(...) as lm:` 确定性释放 `mmap` 句柄。
 
 ---
@@ -180,4 +181,4 @@
 | 10 GB / 50k（64 位纯构建，64 线程） | `47.0 min` → **2.1 min**（22.3×） | `389.9 GB` → **118.5 GB**（-70%） | —（修复旧 1-doc 边界） |
 | 30 GB / 20k（64 位纯构建，64 线程） | `251.7 min` → **7.6 min**（32.9×） | `1,255.5 GB` → **390.6 GB**（-69%） | —（修复旧 1-doc 边界） |
 
-整个 C++17 单文件核心仅 **2,532 行**，编译产物 `_core*.so` 仅 **654 KB**。
+整个 C++17 单文件核心仅 **2,882 行**，编译产物 `_core*.so` 仅 **707 KB**。

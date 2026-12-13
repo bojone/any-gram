@@ -21,11 +21,11 @@ AnyGram(order='inf', m_prior=1e5, eps=1e-4, n_threads=32, verbose=False)
 | Method / Property | Description |
 | :--- | :--- |
 | `fit(docs, vocab_size=None)` | Fit the model and return `self`. `docs` accepts nested sequences, 2D NumPy arrays, or zero-copy `(flat_uint32, lens_uint32)`. |
-| `score(docs, order=None)` | Return `(total_bits, total_tokens)` where bits = $`-\sum \log_2 P(w_i \mid w_{ < i })`$; `order=None` uses the fitted order. |
-| `scores(docs, order=None)` | Return `list[np.ndarray]`, one `float64` array of per-token bits ($`-\log_2 P`$) per document (sums to `score()`'s total bits). |
-| `ppl(docs, order=None)` | Return per-token perplexity $`2^{\text{total\_bits} / \text{total\_tokens}}`$. |
-| `bpb(docs, byte_lens, order=None)` | Return bits per byte $`\text{total\_bits} / \sum \text{byte\_lens}`$. |
-| `next_probs(prefix=(), order=None)` | Return exact next-token probability distribution `float64[V]` (sums to `1`) for an optional `prefix`. |
+| `score(docs, order=None, loo=-1.0)` | Return `(total_bits, total_tokens)` where bits = $`-\sum \log_2 P(w_i \mid w_{ < i })`$; `order=None` uses the fitted order; `loo < 0` disables LOO and `[0, 1]` sets the overlap threshold. |
+| `scores(docs, order=None, loo=-1.0)` | Return `list[np.ndarray]`, one `float64` array of per-token bits ($`-\log_2 P`$) per document (sums to `score()`'s total bits). |
+| `ppl(docs, order=None, loo=-1.0)` | Return per-token perplexity $`2^{\text{total\_bits} / \text{total\_tokens}}`$. |
+| `bpb(docs, byte_lens, order=None, loo=-1.0)` | Return bits per byte $`\text{total\_bits} / \sum \text{byte\_lens}`$. |
+| `next_probs(prefix=(), order=None)` | Return exact next-token probability distribution `float64[V]` for an optional `prefix` (normalized; sums to `1` up to ~$`10^{-16}`$ floating-point rounding). |
 | `generate(prefix=(), max_tokens=64, order=None, temperature=1.0, eos_token=None, seed=None)` | Autoregressively sample up to `max_tokens` new token IDs (`temperature=0` is greedy). |
 | `save(path)` / `AnyGram.load(path, n_threads=32, unpack=False)` | Save or zero-copy `mmap`-load `.agm` (`ANYGRAM1`); `unpack=True` expands to flat `FlatNode` arrays. |
 | `free()` / `with AnyGram.load(...) as lm:` | Deterministically release C++ buffers and `mmap` handles (also supported via context manager). |
@@ -48,7 +48,7 @@ for n in (2, 3, 6, 12, 'inf'):
 bits, n_tokens = lm.score(test_docs, order=6)
 token_bits = lm.scores(test_docs)  # list[np.ndarray], one float64 per-token-bits array per document
 
-# Exact next-token probability distribution P(. | prefix) as float64[V] (sums to 1)
+# Exact next-token probability distribution P(. | prefix) as float64[V] (sums to 1 within ~1e-16)
 probs = lm.next_probs(prefix=[10, 25], order='inf')
 
 # Autoregressive sampling from an optional (possibly empty) prefix
@@ -60,6 +60,30 @@ gen = lm.generate(prefix=[10, 25], max_tokens=32, order='inf',
 - `prefix` may be empty `()` (sampling the first token from $`P_{\mathrm{emp}}`$); returns only newly generated token IDs (including `eos_token` if hit early).
 - `temperature=1.0` samples from the exact model distribution, `temperature=0.0` is greedy decoding, and any positive value rescales by $`P^{1/T}`$; an integer `seed` guarantees reproducible output. Call `next_probs()` directly if you want custom `top_k` / `top_p` filtering.
 - Accepts any `order` on the same `'inf'` index (`order=2 / 3 / 6 / 'inf'`).
+
+### Leave-One-Out (LOO) & Anti-Contamination Scoring
+
+`score()`, `scores()`, `bpb()`, and `ppl()` all accept an optional `loo` argument with zero retraining and zero extra `.agm` storage (requires a model fitted with `order >= 2` or `'inf'`):
+
+```python
+# 1. 100%-match document-level LOO (loo=1: exact deduction under fixed global discounts; no-op on clean test sets)
+train_loo_bpb = lm.bpb(train_docs, train_byte_lens, order='inf', loo=1)
+
+# 2. Anti-contamination scoring (0 <= loo <= 1: e.g. 0.5 catches near-duplicates, 0 deducts closest)
+eval_clean_bpb = lm.bpb(test_docs, test_byte_lens, order='inf', loo=0.5)
+eval_closest_bpb = lm.bpb(test_docs, test_byte_lens, order='inf', loo=0)
+```
+
+| `loo` | Use case | Behavior |
+| :--- | :--- | :--- |
+| Negative (default `-1.0`) | Standard held-out evaluation | Native streaming scoring without deduction. |
+| `1` / `1.0` | In-corpus LOO / exact-copy removal | Deducts a training document's exact counts, $`c^\ast`$, and backoff weights iff the input matches 100% (exact full-document membership `SEP · d · SEP`, including duplicated training docs, or 100% unique-span coverage); becomes a no-op when no 100% match exists. |
+| $`0 < \tau < 1`$ (e.g. `0.5`) | Unknown test sets with possible near-duplicates | Computes each training document $`d'`$'s **unique-span union coverage** $`\mathrm{overlap}(d, d') \in [0, 1]`$; deducts the closest document $`d^\ast`$ iff $`\mathrm{overlap}(d, d^\ast) \ge \tau`$, scoring clean documents natively. |
+| `0` / `0.0` | Strictest anti-contamination probe | **Always** deducts the closest matching training document $`d^\ast`$ whenever any unique match exists ($`\mathrm{overlap} > 0`$). |
+
+On a 300 MB corpus (32 threads, `unpack=True`), `loo=1` reaches **85–106 MB/s** on training documents (~3–3.5 s for a full 300 MB LOO pass) and **141–171 MB/s** on clean held-out sets (`+0.0000` shift on clean ZH/EN); `loo=0.5` reaches **82–95 MB/s** on training and **121–151 MB/s** on eval, recovering held-out BPB across 90%–100% near-duplicates (`0.3631 → 1.6229` at 98% overlap) while shifting clean ZH/EN BPB by only `+0.002`–`+0.005`.
+
+Two boundary notes: (1) all counts, $`c^\ast`$, and backoff weights are deducted exactly, while global discounts $`\hat{D}_k`$ stay fixed at their full-corpus estimates (differing from discount-refit LOO by the single-document token share $`O(L_d / N)`$); (2) anti-contamination mode deducts at most the single closest training document per input and locates overlap via corpus-unique matches (`occ == 1`)—see [Algorithm §5](algorithm_en.md#5-zero-retrain-document-level-loo--anti-contamination-scoring) for details.
 
 ### Zero-copy Large Corpora
 
@@ -106,4 +130,4 @@ For multi-GB corpora, pass `(flat_uint32, lens_uint32)` via `numpy.memmap` to av
 
 - **Document boundaries & EOS**: Each document is modeled independently (`<s>` at start; `</s>` is not charged). If you want an explicit stopping EOS token (for a normalized distribution over $`\mathcal{V}^\ast`$ or natural stopping during `generate()`), append `<eos>` as an ordinary token ID from your tokenizer/data pipeline to every document and pass `eos_token=eos_id` to `generate()`.
 - **Token IDs**: Non-negative integers `< vocab_size` (supports up to $`V < 2^{23}`$, ~8.38M tokens). When passing `(flat, lens)` zero-copy arrays, `lens.sum()` must equal `len(flat)`.
-- **Thread safety**: A single model handle is **not thread-safe**—finite-order queries lazily rebuild its `gamma_top` cache, so do not call methods concurrently on the same object from multiple threads (especially at different `order` values). Use one `load()` handle per process (physical pages are shared automatically under `mmap`), and batch scoring by `order` within a process.
+- **Thread safety**: A single model handle is **not thread-safe**—finite-order queries lazily rebuild its top-level backoff cache `top_vals`, so do not call methods concurrently on the same object from multiple threads (especially at different `order` values). Use one `load()` handle per process (physical pages are shared automatically under `mmap`), and batch scoring by `order` within a process.

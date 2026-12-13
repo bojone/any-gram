@@ -151,14 +151,34 @@ class AnyGram:
                              f"order={self.order}; fit with order='inf' to query any order.")
         return q_order
 
-    def _score_bits(self, flat: np.ndarray, lens: np.ndarray, order,
-                    out: np.ndarray | None) -> float:
+    @staticmethod
+    def _normalize_loo(loo: float) -> float:
+        if (isinstance(loo, bool) or not isinstance(loo, (int, float)) or not (-1e308 <= loo <= 1.0)
+                or (isinstance(loo, float) and not math.isfinite(loo))):
+            raise ValueError(
+                f'loo must be a finite number <= 1 (negative disables LOO, [0, 1] sets threshold), '
+                f'got {loo!r}')
+        return float(loo)
+
+    def _score_bits(self,
+                    flat: np.ndarray,
+                    lens: np.ndarray,
+                    order,
+                    out: np.ndarray | None,
+                    loo: float = -1.0) -> float:
         q_order = self._resolve_query_order(order)
+        loo_thr = self._normalize_loo(loo)
+        if loo_thr >= 0.0 and self._order_code == 1:
+            raise ValueError("loo requires a model fitted with order >= 2 or 'inf'.")
         if len(flat) == 0:
             return 0.0
         out_ptr = out.ctypes.data if out is not None else None
-        bits = self._lib.ag_score(self._handle, flat, lens, len(lens), q_order, self.n_threads,
-                                  out_ptr)
+        if loo_thr < 0.0:
+            bits = self._lib.ag_score(self._handle, flat, lens, len(lens), q_order, self.n_threads,
+                                      out_ptr)
+        else:
+            bits = self._lib.ag_score_loo(self._handle, flat, lens, len(lens), q_order, loo_thr,
+                                          self.n_threads, out_ptr)
         if bits < 0:
             raise ValueError('invalid query order or token ID out of vocabulary range.')
         return float(bits)
@@ -211,27 +231,33 @@ class AnyGram:
             raise RuntimeError('ag_generate failed (invalid arguments or token ID out of range).')
         return out[:n].tolist()
 
-    def scores(self, docs, order=None) -> list[np.ndarray]:
-        """Return per-token bits (-log2 P) as float64 arrays, one per document (sums to score()[0])."""
+    def scores(self, docs, order=None, loo: float = -1.0) -> list[np.ndarray]:
+        """Return per-token bits (-log2 P) as float64 arrays, one per document (sums to score()[0]).
+
+        Negative ``loo`` (default ``-1.0``) disables LOO. A threshold in ``[0, 1]`` enables
+        zero-retrain document-level LOO, deducting the closest training document whenever its
+        unique-span coverage reaches ``loo`` (``1`` deducts only 100%-matched training documents;
+        ``0`` always deducts the closest matching training document).
+        """
         flat, lens = _pack_docs(docs)
         out = np.zeros(len(flat), dtype=np.float64)
-        self._score_bits(flat, lens, order, out)
+        self._score_bits(flat, lens, order, out, loo=loo)
         offsets = np.concatenate([[0], np.cumsum(lens, dtype=np.int64)])
         return [out[offsets[i]:offsets[i + 1]] for i in range(len(lens))]
 
-    def score(self, docs, order=None) -> tuple[float, int]:
+    def score(self, docs, order=None, loo: float = -1.0) -> tuple[float, int]:
         """Return (total_bits, total_tokens) = (-sum log2 p, N_tokens)."""
         flat, lens = _pack_docs(docs)
-        return self._score_bits(flat, lens, order, None), int(len(flat))
+        return self._score_bits(flat, lens, order, None, loo=loo), int(len(flat))
 
-    def ppl(self, docs, order=None) -> float:
+    def ppl(self, docs, order=None, loo: float = -1.0) -> float:
         """Perplexity per token: 2 ** (total_bits / total_tokens)."""
-        bits, n_tokens = self.score(docs, order=order)
+        bits, n_tokens = self.score(docs, order=order, loo=loo)
         return float(2.0**(bits / max(n_tokens, 1)))
 
-    def bpb(self, docs, byte_lens, order=None) -> float:
+    def bpb(self, docs, byte_lens, order=None, loo: float = -1.0) -> float:
         """Bits per byte: total_bits / sum(byte_lens), where byte_lens[i] is doc i's UTF-8 byte length."""
-        bits, _ = self.score(docs, order=order)
+        bits, _ = self.score(docs, order=order, loo=loo)
         return float(bits / max(float(np.sum(byte_lens)), 1.0))
 
     def save(self, path: str | Path):
