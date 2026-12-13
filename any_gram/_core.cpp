@@ -2003,7 +2003,7 @@ struct AnyGramModel : ModelBase {
             double bits = std::max(0.0, -std::log2(std::max(p, 1e-300)));
             if (out_bits) out_bits[i] = bits;
             acc += bits;
-            if (q_order != 1) st.apply_hits<Compact, LOO>(vw, ex, w, nw, hit);
+            if (q_order != 1) st.template apply_hits<Compact, LOO>(vw, ex, w, nw, hit);
         }
         return acc;
     }
