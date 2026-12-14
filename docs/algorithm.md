@@ -89,7 +89,7 @@ $$
 
 $$
 \gamma_n(h_{n-1}) = \begin{cases}
-\dfrac{\sum_{w' \in \mathcal{V}} D_n\big(c(h_{n-1} w')\big)}{\sum_{w' \in \mathcal{V}} c(h_{n-1} w')}, & \sum_{w' \in \mathcal{V}} c(h_{n-1} w') > 0 \\[10pt]
+\dfrac{\sum_{w' \in \mathcal{V}} D_n\big(c(h_{n-1} w')\big)}{\sum_{w' \in \mathcal{V}} c(h_{n-1} w')}, & \sum_{w' \in \mathcal{V}} c(h_{n-1} w') > 0 \\
 1, & \sum_{w' \in \mathcal{V}} c(h_{n-1} w') = 0
 \end{cases}
 $$
@@ -106,7 +106,7 @@ $$
 
 $$
 \gamma_{k+1}(h_k) = \begin{cases}
-\dfrac{\sum_{w' \in \mathcal{V}} D_{k+1}\big(c^\ast(h_k w')\big)}{\sum_{w' \in \mathcal{V}} c^\ast(h_k w')}, & \sum_{w' \in \mathcal{V}} c^\ast(h_k w') > 0 \\[10pt]
+\dfrac{\sum_{w' \in \mathcal{V}} D_{k+1}\big(c^\ast(h_k w')\big)}{\sum_{w' \in \mathcal{V}} c^\ast(h_k w')}, & \sum_{w' \in \mathcal{V}} c^\ast(h_k w') > 0 \\
 1, & \sum_{w' \in \mathcal{V}} c^\ast(h_k w') = 0
 \end{cases}
 $$
