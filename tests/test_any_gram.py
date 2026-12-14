@@ -580,6 +580,15 @@ class TestAnyGram(unittest.TestCase):
         emp = Counter(t for d in docs for t in d)
         lp1 = m1.scores([[0, 1]], order=1)[0][0]
         assert abs(2.0**(-lp1) - emp[0] / total) < 1e-9
+        # Skewed corpus with a single 1-gram bucket > 262,144 tokens to exercise 2nd-token bucket split.
+        skew = (rng.random(350_000) > 0.85).astype(np.uint32) * rng.integers(
+            1, V, size=350_000, dtype=np.uint32)
+        sdocs = [skew[:175_000], skew[175_000:]]
+        s1 = AnyGram(order='inf', n_threads=1).fit(sdocs, V)
+        s8 = AnyGram(order='inf', n_threads=8).fit(sdocs, V)
+        sp = [sdocs[0][:200], rng.integers(0, V, size=200, dtype=np.uint32)]
+        assert np.array_equal(np.concatenate(s1.scores(sp, order='inf')),
+                              np.concatenate(s8.scores(sp, order='inf')))
 
     def test_compact_format_and_unpack(self):
         import ctypes
@@ -796,6 +805,108 @@ class TestAnyGram(unittest.TestCase):
                         finally:
                             for model in models:
                                 model.free()
+
+    def test_trainer_delete_perturbation(self):
+        rng = np.random.default_rng(7)
+        pairs = [(1, 2), (3, 4), (5, 6), (7, 8), (9, 10), (11, 12)]
+        raw_docs = []
+        for _ in range(120):
+            doc = []
+            for _ in range(60):
+                r = rng.random()
+                if r < 0.24:
+                    k = int(r // 0.04)
+                    doc.extend(pairs[k])
+                    if k % 2 == 0:
+                        doc.append(13 + k)
+                else:
+                    doc.append(int(rng.integers(0, 16)))
+            raw_docs.append(doc)
+
+        mapping = {16 + j: p for j, p in enumerate(pairs)}
+
+        def merge_tokens(doc, target):
+            u, v = mapping[target]
+            out, i = [], 0
+            while i < len(doc):
+                if i + 1 < len(doc) and doc[i] == u and doc[i + 1] == v:
+                    out.append(target)
+                    i += 2
+                else:
+                    out.append(doc[i])
+                    i += 1
+            return out
+
+        merged_docs = [d for d in raw_docs]
+        for target in mapping:
+            merged_docs = [merge_tokens(d, target) for d in merged_docs]
+
+        splits = np.array([[16 + j, u, v] for j, (u, v) in enumerate(pairs)] + [[30, 0, 1]],
+                          dtype=np.uint32)
+        k_splits = [(16 + j, (u, v, (j % 3) + 1)) for j, (u, v) in enumerate(pairs[:3])] + [
+            (19, (7, 8, 9, 10)),
+            (30, (0, 1, 2)),
+        ]
+        for order in (1, 2, 3, 6, 'inf'):
+            with AnyGram(order='inf', m_prior=50.0, n_threads=4).fit(merged_docs,
+                                                                     vocab_size=32,
+                                                                     compact=False) as lm:
+                assert lm.vocab_size == 32
+                lg, rg, cc = lm.score_delete_words(merged_docs, splits, order=order)
+                assert lg.shape == (7, ) and rg.shape == (7, ) and cc.shape == (7, )
+                assert np.all(np.isfinite(lg)) and np.all(np.isfinite(rg))
+                assert np.all(cc[:6] > 0) and cc[6] == 0 and lg[6] == 0.0 and rg[6] == 0.0
+                lg2, rg2, cc2 = lm.score_delete_words(merged_docs, splits, order=order)
+                assert np.allclose(lg, lg2, rtol=1e-9, atol=1e-9)
+                assert np.allclose(rg, rg2, rtol=1e-9, atol=1e-9) and np.array_equal(cc, cc2)
+
+                # Compact model parity with unpacked fit(compact=False) view.
+                with AnyGram(order='inf', m_prior=50.0, n_threads=4).fit(merged_docs,
+                                                                         vocab_size=32) as lmc:
+                    lgc, rgc, ccc = lmc.score_delete_words(merged_docs, splits, order=order)
+                    assert np.allclose(lg, lgc, rtol=1e-9, atol=1e-9)
+                    assert np.allclose(rg, rgc, rtol=1e-9, atol=1e-9) and np.array_equal(cc, ccc)
+
+                # General k >= 3 variable-length splits.
+                klg, krg, kcc = lm.score_delete_words(merged_docs, k_splits, order=order)
+                assert klg.shape == (5, ) and np.all(np.isfinite(klg)) and np.all(np.isfinite(krg))
+                assert np.all(kcc[:4] > 0) and kcc[4] == 0 and klg[4] == 0.0 and krg[4] == 0.0
+
+                lg0, rg0, cc0 = lm.score_delete_words(merged_docs,
+                                                      splits[:6],
+                                                      order=order,
+                                                      loo=False)
+                assert np.all(np.isfinite(lg0)) and np.array_equal(cc0, cc[:6])
+
+                with self.assertRaises(ValueError):
+                    lm.score_delete_words(merged_docs, np.zeros((2, 2), dtype=np.uint32))
+                with self.assertRaises(ValueError):
+                    lm.score_delete_words(merged_docs, np.array([[99, 1, 2]], dtype=np.uint32))
+                with self.assertRaises(ValueError):
+                    lm.score_delete_words(merged_docs, np.array([[-1, 1, 2]], dtype=np.int64))
+                with self.assertRaises(ValueError):
+                    lm.score_delete_words(merged_docs, [(16, (1, ))])
+                with self.assertRaises(ValueError):
+                    lm.score_delete_words(merged_docs, [(16, (-1, 2))])
+                with self.assertRaises(ValueError):
+                    lm.score_delete_words([[0, 99]], splits[:2], order=order)
+                elg, erg, ecc = lm.score_delete_words([[], []], splits[:2], order=order)
+                assert np.all(elg == 0.0) and np.all(erg == 0.0) and np.all(ecc == 0)
+
+        # fit(compact=False) save() -> load() roundtrip parity and order=1 rejection.
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / 'unpacked.agm'
+            with AnyGram(order='inf', m_prior=50.0, n_threads=4).fit(merged_docs,
+                                                                     vocab_size=32,
+                                                                     compact=False) as lm_u:
+                b0, _ = lm_u.score(merged_docs, order='inf', loo=1.0)
+                lm_u.save(p)
+            with AnyGram.load(p, n_threads=4) as lm_l:
+                b1, _ = lm_l.score(merged_docs, order='inf', loo=1.0)
+                assert abs(b0 - b1) <= 1e-11 * max(1.0, abs(b0))
+        with AnyGram(order=1, n_threads=4).fit(merged_docs, vocab_size=32) as lm1:
+            with self.assertRaises(ValueError):
+                lm1.score_delete_words(merged_docs, splits[:2], order=1)
 
 
 def test_32_vs_64_bit_parity():

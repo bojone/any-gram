@@ -20,11 +20,12 @@ AnyGram(order='inf', m_prior=1e5, eps=1e-4, n_threads=32, verbose=False)
 
 | 接口 | 说明 |
 | :--- | :--- |
-| `fit(docs, vocab_size=None)` | 在语料上训练模型并返回 `self`。`docs` 支持嵌套列表、二维 NumPy 数组或零拷贝 `(flat_uint32, lens_uint32)`。 |
+| `fit(docs, vocab_size=None, compact=True)` | 在语料上训练模型并返回 `self`。`docs` 支持嵌套列表、二维 NumPy 数组或零拷贝 `(flat_uint32, lens_uint32)`；`compact=False` 跳过紧凑编码直建内存平铺 `FlatNode` 视图（可随时再 `save()`）。 |
 | `score(docs, order=None, loo=-1.0)` | 返回 `(total_bits, total_tokens)`，即 $`-\sum \log_2 P(w_i \mid w_{ < i })`$ 与总 token 数；`order=None` 沿用训练阶，`loo < 0` 关闭，`[0, 1]` 为留一重叠率阈值。 |
 | `scores(docs, order=None, loo=-1.0)` | 返回 `list[np.ndarray]`，每篇文档一个 `float64` 逐 token 比特数（$`-\log_2 P`$）数组，求和严格等于 `score()` 的总比特数。 |
 | `ppl(docs, order=None, loo=-1.0)` | 返回逐 token 困惑度 $`2^{\text{total\_bits} / \text{total\_tokens}}`$。 |
 | `bpb(docs, byte_lens, order=None, loo=-1.0)` | 返回每字节比特数 $`\text{total\_bits} / \sum \text{byte\_lens}`$。 |
+| `score_delete_words(docs, splits, order=None, loo=True)` | 一阶微扰评估将每个候选词 $`w`$ 全局替换为 $`(a_0, \dots, a_{k-1})`$（$`k \ge 2`$）的 $`n`$ 阶 NLL 变化，返回 `(left_gain, right_gain, counts)`（删除损失为 `-(left_gain + right_gain)`）。 |
 | `next_probs(prefix=(), order=None)` | 返回给定 `prefix`（可为空）的精确下一词分布 `float64[V]`（归一化，浮点求和与 `1` 的误差约 $`10^{-16}`$）。 |
 | `generate(prefix=(), max_tokens=64, order=None, temperature=1.0, eos_token=None, seed=None)` | 自回归采样最多 `max_tokens` 个新 token ID（`temperature=0` 为贪心）。 |
 | `save(path)` / `AnyGram.load(path, n_threads=32, unpack=False)` | 保存或零拷贝 `mmap` 加载 `.agm`（`ANYGRAM1`）；`unpack=True` 展开为平铺 `FlatNode`。 |
@@ -109,6 +110,16 @@ byte_lens = [len(t.encode('utf-8')) for t in eval_texts]
 print('BPB-inf:', lm.bpb(encode_flat(tok, eval_texts), byte_lens))
 ```
 
+```python
+# 内存直建平铺视图（跳过紧凑编码，适合高频迭代；需要落盘时仍可直接 lm.save()）
+lm = AnyGram(order='inf', n_threads=32).fit(train_docs, vocab_size=10000, compact=False)
+
+# 任意 k >= 2 段替换的 LOO 删除微扰：支持 (w, u, v) 二维数组或 (w, (a_0, ..., a_{k-1})) 变长序列
+splits = [(300, (10, 25)), (4000, (10, 25, 300))]
+left_gain, right_gain, counts = lm.score_delete_words(train_docs, splits, order='inf', loo=True)
+deletion_loss = -(left_gain + right_gain)  # 越小（或越负）越值得删除该 token
+```
+
 ## 3. 模型保存与加载
 
 ```python
@@ -122,14 +133,14 @@ lm3 = AnyGram.load('model.agm', n_threads=32, unpack=True)  # 内存充裕时展
 
 ### 内存占用与大规模语料
 
-无界模型（`order='inf'`）的索引与语料 token 数 $`N`$ 成正比。记拼接分隔符后的语料流总长为 $`M = N + D + 1`$（$`D`$ 为文档数），引擎在 $`3M < 2^{32}`$ 时使用 32 位索引，超过后自动切换 64 位索引：现版全并行后缀数组 + 并行反转后缀树 + 直爬虚树 Weiner 链接构建路径下，训练峰值内存仅约 **38～42 B/token（32 位）**，64 位路径在 10 GB／30 GB 上实测仅约 **56～57 B/token**，无损紧凑 `ANYGRAM1` 模型体积仅 **12.4～16.9 B/token**，单机可轻松支持数十～上百 GB 级语料：
+无界模型（`order='inf'`）的索引与语料 token 数 $`N`$ 成正比。记拼接分隔符后的语料流总长为 $`M = N + D + 1`$（$`D`$ 为文档数），引擎在 $`M < 2^{31} - 64`$（约 21.4 亿 token / 10 GB 文本，若极端语料总边数 $`E_{\mathrm{rep}} > 2^{32} - 1`$ 则自动回退）时使用 32 位索引，超过后自动切换 64 位索引：现版全并行后缀数组 + 并行反转后缀树 + 直爬虚树 Weiner 链接构建路径下，训练峰值内存仅约 **38～42 B/token（32 位）**，64 位路径在 30 GB 上实测仅约 **56 B/token**，无损紧凑 `ANYGRAM1` 模型体积仅 **12.4～16.9 B/token**，单机可轻松支持数十～上百 GB 级语料：
 
 | 语料规模 | Token 数 | 峰值内存 | 模型体积 | 耗时 |
 | :--- | ---: | ---: | ---: | ---: |
 | 96 MB（中英代码混合，50k 词表） | 1,959 万 | 0.82 GB | 0.24 GB | 0.9 s |
 | 300 MB（中英代码混合，50k 词表） | 5,944 万 | 2.43 GB | 0.75 GB | 2.5 s |
 | 900 MB（中英代码混合，100k 词表） | 16,666 万 | 6.69 GB | 2.81 GB | 7.2 s |
-| 10 GB（中英代码混合，50k 词表） | 20.6 亿 | 118.5 GB | 28.4 GB | 2.1 min（构建） |
+| 10 GB（中英代码混合，50k 词表） | 20.6 亿 | 77.4 GB | 28.4 GB | 1.6 min（构建） |
 | 30 GB（悟道中文，20k 词表） | 69.4 亿 | 390.6 GB | 109.8 GB | 7.6 min（构建） |
 
 （96M～900M 是在 `ANYGRAM1`、48 线程下实测的训练加保存耗时；10 GB 与 30 GB 为 64 线程端到端实测纯构建耗时，另写盘耗时分别为 28.6 s 与 254.3 s，详见[基准文档](benchmarks.md)；内存统一为十进制 GB。）

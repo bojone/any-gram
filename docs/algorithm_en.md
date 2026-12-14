@@ -424,3 +424,57 @@ Both endpoints are clean and continuous:
 - **`loo=0`**: **Always** deducts the closest matching training document $`d^\ast`$ whenever any unique match exists;
 - **`loo=0.5`** (or any $`0 < \tau < 1`$): Deducts $`d^\ast`$ once coverage reaches $`\tau`$, catching 90%–100% near-duplicates while leaving clean test documents virtually untouched;
 - **`loo=1`**: Deducts iff 100% matched (a verbatim training document or 100% verbatim excerpt); implements exact document-level LOO **under fixed global discounts** on training sets (to machine precision; differing from discount-refit LOO only by $`O(L_e / N)`$), and automatically equals `loo < 0` on clean test documents with no 100% match.
+
+---
+
+## 6. General $`k \ge 2`$ Token-Replacement LOO Perturbation (`score_delete_words`)
+
+In vocabulary optimization (such as high-order BytePiece pruning) and sequence compression, a central query is: how much does the document-level LOO $`n`$-gram NLL change if a token $`w`$ is replaced everywhere by a length-$`k`$ ($`k \ge 2`$) sequence $`\mathbf{a} = (a_0, a_1, \dots, a_{k-1})`$? Rebuilding the suffix automaton $`|V|`$ times is intractable; reusing the existing SAM and Section 5's LOO deduction, a single pass evaluates the first-order perturbation for all candidates simultaneously.
+
+### 6.1 Local First-Order Decomposition
+
+Replacing every occurrence of $`w`$ with $`(a_0, \dots, a_{k-1})`$ decomposes the NLL change into the occurrences of $`w`$ themselves (left) plus the immediately following context window (right):
+
+$$
+\Delta \widehat{\mathcal{L}}_n^{\mathrm{del}}\big(w \to (a_0, \dots, a_{k-1})\big) = -\big(\Delta_{\mathrm{left}}(w) + \Delta_{\mathrm{right}}(w)\big)
+$$
+
+`score_delete_words` returns per-candidate `(left_gain, right_gain, counts)`: smaller (or negative) deletion loss means splitting $`w`$ is more favorable for lowering $`n`$-gram LOO cross-entropy. Both baseline and perturbed scores apply the exact same Section 5 LOO deduction for document $`e`$, eliminating systematic bias between baseline and perturbation.
+
+### 6.2 Left Side: $`k`$-Step Conditional Prediction & Probability Conservation
+
+At an occurrence $`e`$ of $`w`$ in document $`d`$ with history $`h = A_{d, < e}`$ and baseline loss $`b_d(e) = -\log_2 \hat{P}_n^{(-d)}(w \mid h)`$, the split predicts $`a_0, a_1, \dots, a_{k-1}`$ sequentially:
+
+$$
+\Delta_{\mathrm{left}}\big|_{(d,e)} = b_d(e) - \sum_{j=0}^{k-1} \Big(-\log_2 \widetilde{P}_n^{(-d)}\big(a_j \mid h \cdot p_j\big)\Big), \qquad p_j = a_0 \cdots a_{j-1}
+$$
+
+- **$`n = 1`$ or document start ($`j = 0`$ and $`e = 0`$)** uses exact empirical unigram probabilities:
+
+$$
+\widetilde{P}_{\mathrm{emp}}(a_j) = \frac{c(a_j) + m_j c(w) + \varepsilon}{N_1 + (k - 1)\,c(w) + \varepsilon V}, \qquad m_j = \sum_{i=0}^{k-1} \mathbb{1}[a_i = a_j]
+$$
+
+- **Finite-order raw-count top layer (context length $`m = n - 1`$)** with LOO effective count, target count, and top discount sum $`(C, c_{\mathrm{tgt}}, \mathrm{sd})`$ (any state reached via `walk_seq` along $`p_j`$ is clamped along suffix links to satisfy $`L_{\min}(u) < m \le L_{\max}(u)`$ via `clamp_len`, avoiding over-long merged equivalence classes):
+  - **$`j = 0`$ (context $`s`$, length $`n - 1`$)** — occurrences of $`s \cdot a_0`$ and $`s \cdot w`$ are disjoint and $`w`$ converts to $`a_0`$, conserving the denominator exactly: $`C'(s) = C(s)`$, $`c'(s, a_0) = c(s, a_0) + c(s, w)`$, and $`\mathrm{sd}'(s) = \mathrm{sd}(s) - D_n(c(s, a_0)) - D_n(c(s, w)) + D_n(c'(s, a_0))`$;
+  - **$`j \ge 1`$ (context $`s \cdot p_j`$, length $`n - 1`$**, including $`n - 1 < j`$ falling inside $`p_j`$) — each $`s \cdot w`$ creates a new $`s \cdot p_j`$ followed by $`a_j`$: $`C'(s \cdot p_j) = C(s \cdot p_j) + c(s, w)`$, $`c'(s \cdot p_j, a_j) = c(s \cdot p_j, a_j) + c(s, w)`$, and $`\mathrm{sd}' = \mathrm{sd} - D_n(c(s \cdot p_j, a_j)) + D_n(c'(s \cdot p_j, a_j))`$.
+
+- **Continuation layers & hypergeometric overlap estimation**: When merging two left-neighbor sets of sizes $`c_1, c_2`$ inside a parent context with left-neighbor bound $`L_{\mathrm{par}}`$ ($`c^\ast(s)`$ for non-empty $`s`$, or active vocabulary size $`V_{\mathrm{active}}`$ for $`s = \varepsilon`$), overlap is estimated by
+
+$$
+c_{\cap} = \mathrm{round}\!\left(\frac{c_1 c_2}{\max(L_{\mathrm{par}},\, c_1,\, c_2,\, 1)}\right) \in [0,\, \min(c_1, c_2)]
+$$
+
+  - **$`j = 0`$ (merging outgoing edges $`a_0`$ and $`w`$)** — $`c^{\ast\prime}(s\cdot a_0) = c_a + c_w - c_{\cap}`$, $`T'(s) = T(s) - c_{\cap}`$, and $`\mathrm{sd}' = \mathrm{sd} - D(c_a) - D(c_w) + D(c^{\ast\prime})`$, preserving exact local normalization; on non-maximal telescoping intervals ($`L_{\mathrm{par}} = 1`$), effective degree decrements by $`1`$ when both $`a_0`$ and $`w`$ are alive;
+  - **$`j \ge 1`$ (adding continuation $`a_j`$ to $`s \cdot p_j`$)** — $`c^{\ast\prime}(s\cdot p_j\cdot a_j) = c_{pa} + c_w - c_{\cap}`$, $`T'(s\cdot p_j) = T(s\cdot p_j) + c_w - c_{\cap}`$, and $`\mathrm{sd}' = \mathrm{sd} - D(c_{pa}) + D(c^{\ast\prime})`$; for proper suffixes $`a_{j-m}\cdots a_{j-1}`$ inside $`p_j`$ ($`1 \le m < j`$, present when $`k \ge 3`$), the left neighbor is fixed at $`a_{j-m-1}`$, so $`c_w = 1`$ and $`c_{\cap} \in \{0, 1\}`$ is decided exactly by querying $`a_{j-m-1}\cdots a_j`$ in the SAM;
+  - **Continuation unigram base ($`m = 0`$)** — for $`j = 0`$, $`c_1' = c^\ast(a_0) + c^\ast(w) - c_{\cap,0}`$ and $`\mathrm{tc}_1' = \mathrm{tc}_1 - c_{\cap,0}`$; for $`j \ge 1`$, $`c_1' = c^\ast(a_j) + 1`$ and $`\mathrm{tc}_1' = \mathrm{tc}_1 + 1`$ whenever bigram $`(a_{j-1}, a_j)`$ is unseen in the original stream.
+
+### 6.3 Right Side: Strictly Ordered $`(k - 1)`$-Layer Backoff-Bridge Restoration
+
+For the $`t`$-th token $`z_t = A_{d, e+1+t}`$ after $`w`$ (intervening tokens $`R_t = r_0 \cdots r_{t-1}`$; horizon $`t < n - 1`$ for finite $`n`$, $`t < 8`$ for $`\infty`$), the context changes from $`h \cdot w \cdot R_t`$ to $`h \cdot a_0 \cdots a_{k-1} \cdot R_t`$ with shift $`\mathrm{shift} = k - 1`$. To compose backoff operators in strictly decreasing context length, the walk splits into three segments:
+
+1. **Upper segment (pre-deletion length $`l \ge t + 1`$, containing $`w`$)** — shifted to length $`l + \mathrm{shift}`$ with discounts $`\hat{D}_{l+1+\mathrm{shift}}`$. Any state straddling $`t`$ ($`L_{\min}(v) < t < l`$) processes only $`[t + 1,\, l]`$ and pauses at $`l = t`$, preserving state $`v`$ for the lower segment;
+2. **Middle segment ($`k - 1`$ restored bridge layers, lengths $`m = t + \mathrm{shift}`$ down to $`t + 1`$)** — for each suffix $`a_{k-j}\cdots a_{k-1} \cdot R_t`$ ($`j = \mathrm{shift}, \dots, 1`$), native LOO cursor `Cursor::advance<Compact, LOO>` locates the bridge context in the SAM and injects the LOO surviving follower degree `wdeg` of $`w \cdot R_t`$ (each follower gains fixed left neighbor $`a_{k-j-1}`$, adding `wdeg` to the denominator and $`+1`$ to the numerator if $`w \cdot R_t \cdot z_t`$ survives; when $`m = n - 1`$ is the finite-order top layer, raw counts and top discount sums are merged instead);
+3. **Lower segment (pre-deletion length $`l \le t`$, excluding $`w`$)** — resumes from $`(v, l)`$ down through $`[1,\, t]`$ to the continuation unigram base with unchanged lengths and discounts.
+
+Lookahead stops only when the pre-deletion cursor no longer contains $`w`$ (`ct.l <= t`) **and** all $`k - 1`$ bridge cursors have mismatched, ensuring rare or single-document words still receive accurate bridge restoration. For finite orders where a non-standard top layer lands on a high-degree node (degree $`\ge 16`$, e.g., bigrams at $`n = 4`$ or root states for $`k = 5`$ at $`n = 6`$), each worker lazily caches the global raw discount sum and applies $`O(\deg_e)`$ incremental LOO deduction via `ExclTable`.

@@ -12,7 +12,7 @@ any-gram 是一个统一的**任意阶 Modified Kneser-Ney（MKN）语言模型*
 
 - [与主流实现的区别](https://github.com/bojone/any-gram/blob/main/docs/distinction.md)（[English](https://github.com/bojone/any-gram/blob/main/docs/distinction_en.md)）：设计初衷（为何不是重复造轮子），以及与 KenLM、官方 infini-gram 在精度、训练、推理速度、体积与易用性上的同场对比。
 - [使用指南与 API 速查](https://github.com/bojone/any-gram/blob/main/docs/guide.md)（[English](https://github.com/bojone/any-gram/blob/main/docs/guide_en.md)）：参数说明、零拷贝大规模语料训练、多阶查询、留一法与模型存取。
-- [算法数学原理](https://github.com/bojone/any-gram/blob/main/docs/algorithm.md)（[English](https://github.com/bojone/any-gram/blob/main/docs/algorithm_en.md)）：收缩 MKN 的统一极限、后缀树对偶精确 $`c^\ast`$、并行虚树 Weiner 链接、非最长后缀引理、望远镜跳跃与零重训留一法。
+- [算法数学原理](https://github.com/bojone/any-gram/blob/main/docs/algorithm.md)（[English](https://github.com/bojone/any-gram/blob/main/docs/algorithm_en.md)）：收缩 MKN 的统一极限、后缀树对偶精确 $`c^\ast`$、并行虚树 Weiner 链接、非最长后缀引理、望远镜跳跃、零重训留一法与删除微扰。
 - [代码实现解析](https://github.com/bojone/any-gram/blob/main/docs/implementation.md)（[English](https://github.com/bojone/any-gram/blob/main/docs/implementation_en.md)）：`_core.cpp` 的数据结构、构建、流式打分与 `mmap` 加载流程。
 - [性能数据与可复现基准](https://github.com/bojone/any-gram/blob/main/docs/benchmarks.md)（[English](https://github.com/bojone/any-gram/blob/main/docs/benchmarks_en.md)）：`any-gram` 在开源语料上的构建开销、吞吐与不同分词器的全阶 BPB 评测。
 - [更新日志](https://github.com/bojone/any-gram/blob/main/docs/CHANGELOG.md)（[English](https://github.com/bojone/any-gram/blob/main/docs/CHANGELOG_en.md)）：自 `0.1.0` 起的版本变更记录。
@@ -107,7 +107,7 @@ print('BPB-inf:', lm.bpb(encode_flat(tok, eval_texts), byte_lens))
 - **精度**：`any-gram` 的 6 阶 BPB 与 KenLM-6 差距仅 0.01%～0.11%（两者在折扣收缩与句首处理上不同）；而在**同一个模型**上，$`n=\infty`$ 在全部 6 组对比中都比 KenLM-6 更低（混合 BPB 低 **0.25%～1.31%**，代码 BPB 低 **0.8%～4.4%**）。
 - **效率与体积**：一次训练即可支持 $`1 \le n \le \infty`$ 全阶数查询；`ANYGRAM1` 无损重复状态紧凑格式仅 **12～17 B/token**（96M/900M 体积接近甚至媲美 8-bit 有损量化的 KenLM-6 trie），支持 `mmap` 零拷贝毫秒级冷加载，内存充裕时用 `unpack=True` 进一步提升吞吐。完整对照见下方链接。
 - **全阶评测**：更长上下文通常降低 BPB，但不保证任意语料上逐阶单调；900M 下 BytePiece 8k 词表的 BPB-inf 达 **`1.6262`**（代码 **`1.2200`**）。
-- **大规模语料支持**：自动切换 32 / 64 位索引；**10 GB** 中英代码混合语料（20.6 亿 tokens，BytePiece 50k，64 线程）仅需 **2.1 分钟构建 / 118.5 GB 内存**，`ANYGRAM1` 模型 **28.4 GB**（13.8 B/token），BPB-6 / BPB-inf 为 **`1.1820` / `1.1535`**；**30 GB** 悟道中文（69.4 亿 tokens，BytePiece 20k，64 线程）仅需 **7.6 分钟构建 / 390.6 GB 内存**，模型 **109.8 GB**（15.8 B/token），BPB-6 / BPB-inf 为 **`1.3247` / `1.2786`**。与主流实现的完整对比及选型建议见 [与主流实现的区别](https://github.com/bojone/any-gram/blob/main/docs/distinction.md)，自身完整性能数据与复现脚本见 [性能数据与可复现基准](https://github.com/bojone/any-gram/blob/main/docs/benchmarks.md)。
+- **大规模语料支持**：自动切换 32 / 64 位索引；**10 GB** 中英代码混合语料（20.6 亿 tokens，BytePiece 50k，64 线程，32 位索引）仅需 **1.6 分钟构建 / 77.4 GB 内存**，`ANYGRAM1` 模型 **28.4 GB**（13.8 B/token），BPB-6 / BPB-inf 为 **`1.1820` / `1.1535`**；**30 GB** 悟道中文（69.4 亿 tokens，BytePiece 20k，64 线程，64 位索引）仅需 **7.6 分钟构建 / 390.6 GB 内存**，模型 **109.8 GB**（15.8 B/token），BPB-6 / BPB-inf 为 **`1.3247` / `1.2786`**。与主流实现的完整对比及选型建议见 [与主流实现的区别](https://github.com/bojone/any-gram/blob/main/docs/distinction.md)，自身完整性能数据与复现脚本见 [性能数据与可复现基准](https://github.com/bojone/any-gram/blob/main/docs/benchmarks.md)。
 
 ## 引用
 

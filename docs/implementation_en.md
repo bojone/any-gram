@@ -2,7 +2,7 @@
 
 # Implementation Walkthrough
 
-This document maps each subsystem of `any-gram` directly to the source code (`any_gram/_core.cpp`, 2,882 lines; `any_gram/core.py`, 311 lines; `any_gram/_binding.py`, 121 lines), covering key engineering details and edge cases. For mathematical derivations, see [Algorithm & Mathematical Principles](algorithm_en.md).
+This document maps each subsystem of `any-gram` directly to the source code (`any_gram/_core.cpp`, 4,243 lines; `any_gram/core.py`, 362 lines; `any_gram/_binding.py`, 143 lines), covering key engineering details and edge cases. For mathematical derivations, see [Algorithm & Mathematical Principles](algorithm_en.md).
 
 ---
 
@@ -31,7 +31,7 @@ Core reusable building blocks inside `_core.cpp`:
 
 ## 2. Index Representation (`SAM<IdxT>` & `AnyGramModel<IdxT>`)
 
-- **Automatic 32/64-bit indexing**: `ag_fit` inspects stream length $`M = N + D + 1`$: when $`3M < 2^{32} - 32`$ (up to ~5 GB of text, guaranteeing `S_rep < 2^31`, `S_rep + M < 2^32`, and `E_rep < 2^32`), `IdxT = uint32_t`; larger corpora switch automatically to `IdxT = uint64_t`. Header `flags` bit 0 records index width for `ag_load`.
+- **Automatic 32/64-bit indexing**: `fit_dispatch` inspects stream length $`M = N + D + 1`$: because the repeat-only suffix tree strictly satisfies $`S_{\mathrm{rep}} < M`$ and every target ID satisfies $`\mathrm{dst} < S_{\mathrm{rep}} + M < 2M`$, any corpus with $`M < 2^{31} - 64`$ (~2.14B tokens / ~10 GB of text) starts in `IdxT = uint32_t` and validates $`E_{\mathrm{rep}} \le 2^{32} - 1`$ inside `build_weiner_links` (automatically falling back to `IdxT = uint64_t` on rare edge-count overflow); larger corpora dispatch straight to `IdxT = uint64_t`. Header `flags` bit 0 records index width for `ag_load`.
 - **Packed edges & vocab cap $`V < 2^{23}`$**: `SAM<IdxT>` packs each edge as `(uint64_t(w) << TOK_SHIFT) | uint64_t(dst)` with `TOK_SHIFT = 32` (32-bit) or `40` (64-bit, supporting up to $`2^{40}`$ states and leaving 24 high bits for token IDs + `SEP = V`, hence $`V < 2^{23}`$ ≈ 8.38M). Sorting `uint64_t` orders edges by token directly; lookups scan linearly for out-degree $`\le 8`$ and binary-search above.
 - **Repeat-only sub-automaton (`S_rep`) + raw stream (`corpus`)**: ~77% of full SAM states are `occ == 1` unique prefixes. `AnyGramModel` **never materializes unique-prefix states**, keeping only root `0` and repeated states `1..S_rep-1` (~23% of states, ~53% of edges). Edges targeting a unique prefix at position `pos` encode target `S_rep + pos`, paired with the raw stream `corpus = SEP doc_0 SEP ... SEP` (`uint16_t` when $`V < 65535`$, `uint32_t` otherwise).
 - **Per-state stats & closed-form backoff weights**: `len`, `occ`, `cstar`, and `tot_cs` live only on `S_rep` as `SparseU8`; `deg_non_sep(v)` and `eff_count(v) = occ(v) - occ_any(sep_dst(v))` are computed inline in $`O(1)`$ (since `SEP = V` is the largest ID, any `SEP` edge is always the last edge `ee - 1`). ~84% of `gamma_cont` values match the exact closed form `closed_gamma(tot, deg, D)` ($`D_{L+1,1}`$ when `tot == deg`, or $`D_{L+1}(\mathrm{tot})/\mathrm{tot}`$ when `deg == 1`); `compact()` checks bit-equality and stores only the ~16% exceptions via `RankBits gamma_idx` + `gamma_vals`.
@@ -46,8 +46,8 @@ Core reusable building blocks inside `_core.cpp`:
 `fit_impl<IdxT>` validates all `tokens[i] < vocab_size` in parallel. For `order == 1` or empty corpora (`N + n_docs == 0`), `init_trivial()` creates a single-root placeholder and runs `compact()` so persistence stays uniform. Otherwise five stages run:
 
 1. **Reversed stream & parallel SA + Kasai LCP (`parallel_sa_lcp`)**:
-   - Build reversed stream $`T^R`$ (values shifted by `+1`, padded with eight `0` sentinels; stored as `uint16_t` when $`V < 65535`$ to halve memory, else `uint32_t`).
-   - Run `parallel_bucket_sort` for 1-gram buckets, then refine buckets largest-first via lock-free work stealing with **5-token** (`uint16_t`: 4 tokens packed into `uint64_t`) or **3-token** (`uint32_t`: 2 tokens) sorting, resolving ties $`\le 64`$ up to depth 32 via `cmp32`.
+   - Build reversed stream $`T^R`$ in parallel across documents (values shifted by `+1`, padded with eight `0` sentinels; stored as `uint16_t` when $`V < 65535`$ to halve memory, else `uint32_t`).
+   - Run `parallel_bucket_sort` for 1-gram buckets, split oversized 1-gram buckets ($`> \max(2^{18}, M / P)`$) in parallel by their 2nd token to eliminate many-core stragglers, then refine tasks largest-first via lock-free work stealing with **5-token** (`uint16_t`: 4 tokens packed into `uint64_t`) or **3-token** (`uint32_t`: 2 tokens) sorting, resolving ties $`\le 64`$ up to depth 32 via `cmp32`.
    - Split residual ties into `large` (`> 64`, single-block stealing) and `small` (`<= 64`, 512-batched stealing to eliminate atomic contention) for $`O(M \log M)`$ parallel prefix doubling: 2-item direct compare, stack insertion sort for $`\le 16`$, and `isa` updates only on split sub-blocks. Record `rank_of_last = isa[M - 1]`, compute `lcp` in parallel via Kasai in $`O(M / P)`$, and release `isa`.
 2. **Zero-coupling parallel reversed suffix tree (`build_suffix_tree`)**:
    - Every 1-gram bucket boundary `b_off[b]` strictly has `lcp[b_off[b]] == 0`, decomposing $`\mathrm{ST}(T^R)`$ below root `0` into disjoint subtrees. Consecutive 1-gram buckets are greedily grouped into ~`2 * nt` balanced ranges; worker threads run independent monotonic stacks (reserving `(hi - lo) / 3 + 16`, tracking exact tree `max_depth`), release `lcp`, and copy results with global ID offsets into `st_link / st_len / st_occ / st_cstar` and `leaf_parent` while freeing local chunks.
@@ -56,8 +56,8 @@ Core reusable building blocks inside `_core.cpp`:
    - Natural corpora have average $`\mathrm{ST}(T^R)`$ depth ~3.5–4.5 (max ~150–220). Whenever `max_depth <= 512`, HLD is skipped in favor of a zero-memory 3-line direct-climb `lca(u, v)`; pathological deep trees (`max_depth > 512`) automatically invoke `build_hld` (`group_by_key` + BFS + heavy chains) for strict $`O(\log S_{\mathrm{rep}})`$ worst-case bounds.
    - Process non-empty token buckets largest-first in two lock-free passes: Pass 1 (`need_dst = false`) counts degrees skipping all `lf_of` and target `lca` calls; after prefix-summing `edge_head`, Pass 2 (`need_dst = true`) scatters packed edges via `ISA`-free LF mapping and releases `bwt_pos`. `parallel_dynamic` sorts per-state edges (`<= 32` insertion sort, else `std::sort`), and `b_off` populates `root_trans`.
 4. **Full-order discounts, raw corpus, backoff weights & unigrams (`estimate_discounts`)**:
-   - `estimate_discounts` accumulates full-order $`c^\ast`$ histograms in parallel over `S_rep` and `(sa, leaf_parent)`: orders `< hot` (`hot = 256`) use thread-local counters while longer orders use shared atomics; suffix differences recover singleton counts `n[0]`, followed by `D_glob`, shrinkage + suffix-minimum `D_cont`, interval-product caches, and releasing `sa` / `leaf_parent`.
-   - Write `corpus16` / `corpus32`; compute `tot_cs` and `gamma_cont` in one parallel pass over `S_rep`; build `p_emp` and `p1` from `root_trans`.
+   - `estimate_discounts` accumulates full-order $`c^\ast`$ histograms in parallel over `S_rep` and `(sa, leaf_parent)`: orders `< hot` (`hot = 256`) use thread-local counters while longer orders use shared atomics; suffix differences recover singleton counts `n[0]`, followed by `D_glob`, shrinkage + suffix-minimum `D_cont`, interval-product caches, and **immediate release of `sa` and `leaf_parent`** (reclaiming peak memory before allocating `corpus` or `FlatNode`).
+   - Write `corpus16` / `corpus32` in parallel across documents; build `p_emp` and `p1` from `root_trans`; then compute `tot_cs` and `gamma_cont` in one parallel pass over `S_rep` (when `compact=False`, fuse directly into `FlatNode` writes and immediately release `link/len/occ/edge_head/cstar`, eliminating `tot_cs / gamma_cont` allocation and the second copy pass).
 5. **In-place compaction (`compact()`)**:
    - Build `gamma_idx / gamma_vals`, adaptive 32-bit `link32` / `root32` (`build_slim32`), four `SparseU8` tables, and `CompactCSR`. When $`V < 65535`$ and $`S_{\mathrm{rep}} + M \le 2^{32}`$, `pack_edges6` packs 6-byte edges forward in place within the 8-byte `edge_td` buffer (reclaiming tail pages via `madvise(MADV_DONTNEED)` on Linux), releasing all wide build arrays.
 
@@ -113,7 +113,8 @@ An `.agm` file consists of a **64-byte fixed header** followed by **27 length-pr
 
 - **Parallel I/O (`write_blobs_parallel`)**: On POSIX, pre-sizes via `ftruncate` and writes 32 MiB chunks across up to 16 `pwrite` threads; on Linux, pipelines 128 MiB writeback windows via `sync_file_range` + `posix_fadvise(POSIX_FADV_DONTNEED)` to bound dirty pages on 100 GB+ files.
 - **Load validation (`load()`)**: Strictly verifies magic `ANYGRAM1`, header parameter bounds, exact blob lengths, exact EOF, valid per-row discount bounds in `D_cont`, and exact match between the tail row of `D_cont` and `D_glob`.
-- **`unpack=True` & re-save**: `unpack()` expands `S_rep` in parallel into cache-line-aligned `FlatNode` structs + 8-byte edges + owned `corpus / p_emp / p1 / D_cont`, releasing all compact containers and closing `mmap`. A subsequent `save()` compacts directly from `FlatNode` in place with zero full-table copy.
+- **`unpack=True`, `fit(..., compact=False)` & re-save**: `unpack()` expands `S_rep` in parallel into cache-line-aligned `FlatNode` structs + 8-byte edges + owned `corpus / p_emp / p1 / D_cont`, releasing all compact containers and closing `mmap`; `fit(..., compact=False)` (C API `ag_fit_trainer`) fuses `FlatNode` population directly into the backoff pass and immediately frees build-time arrays, skipping `tot_cs / gamma_cont` and compact/unpack roundtrips. A subsequent `save()` compacts directly from `FlatNode` in place into the standard `ANYGRAM1` layout with zero full-table copy.
+- **General $`k \ge 2`$ deletion perturbation (`score_delete_words_impl`)**: Reuses shared `detect_own_corpus` (parallel first-token bucketing + neighbor-LCP `doc_leaf_from`), compile-time-gated `score_step<Compact, LOO, RecordTail>` exact tail folding `tail_p` and shift-1 right-side upper-segment cache `Up1Slot` (zero instructions in standard scoring when `RecordTail=false`; covers `order='inf'` and `2..9`, sparsely populated via `up_lim` to eliminate repeated downstream upper walks), and precomputed candidate suffix states `suf_dst`. Left $`k`$-step conditional predictions (`del_score_step`, with cross-step `AncCache` caching `cw / par_cs`, precomputed `pair_dst`, `clamp_len`, exact finite-order raw-count top layers, and overlap estimation `est_cap`) run inline in the forward pass, followed by $`(k - 1)`$-layer right backoff-bridge restoration (`del_bridge_layer` advances bridge cursors in place from the same transition lookup, eliminating duplicate `extend_exact` calls); non-standard finite-order top nodes with degree $`\ge 16`$ cache raw discount sums lazily per worker (bounded) with exact LOO deduction.
 
 ---
 
@@ -148,7 +149,7 @@ Almost all of the remaining ~28% overhead pays for **byte-aligned zero-decompres
 
 ### 7.2 Peak Build RSS Breakdown (900M / 100k, 166.7M tokens)
 
-- **32-bit peak**: **6.69 GB (40.1 B/token)** (900M / 16k: **9.13 GB = 38.2 B/token**); **64-bit measured**: forced 64-bit 900M is **10.13 GB (60.8 B/token)**, while 10 GB and 30 GB measure **118.5 GB (57.4 B/token)** and **390.6 GB (56.3 B/token)**.
+- **32-bit peak**: **6.69 GB (40.1 B/token)** (900M / 16k: **9.13 GB = 38.2 B/token**; 10 GB / 50k: **77.4 GB = 37.6 B/token**); **64-bit measured**: forced 64-bit 900M is **10.13 GB (60.8 B/token)**, and 30 GB measures **390.6 GB (56.3 B/token)**.
 - **Peak live working set** occurs during `build_weiner_links`: `sa` + `leaf_parent` + `bwt_pos` + `st_link/len/occ/cstar` + `edge_td` + `edge_head/deg_a` + input `tokens` (~32.9 B/token in 32-bit mode, plus allocator arena overhead ≈ 38–40 B/token).
 - **Lower bounds**: An absolute in-memory 32-bit parallel floor is ~**16–20 B/token**; without slow Wavelet Trees, the practical floor is ~**24–28 B/token** (~1.4–1.6× below current). Scaling beyond ~150 GB single-node RAM to TB-scale corpora requires external-memory sharded construction (external-sort SA followed by streaming per-`lcp == 0`-bucket ST/Weiner builds).
 
@@ -178,7 +179,7 @@ On 900M (100k, 2.8 GB model ≫ LLC), single-thread `unpack=True` reaches **16.9
 | 900M / 100k (32-bit) | `85.5 s` → **7.2 s** (11.8×) | `16.04 GB` → **6.69 GB** (-58%) | `0.000e+00` |
 | 900M / 16k (32-bit) | `120.7 s` → **13.9 s** (8.7×) | `23.24 GB` → **9.13 GB** (-61%) | `0.000e+00` |
 | 900M / 100k (forced 64-bit fit) | `99.5 s` (w/ save) → **6.4 s** | `19.76 GB` → **10.13 GB** (-49%) | `0.000e+00` |
-| 10 GB / 50k (64-bit fit, 64T) | `47.0 min` → **2.1 min** (22.3×) | `389.9 GB` → **118.5 GB** (-70%) | — (1-doc boundary fixed) |
+| 10 GB / 50k (32-bit fit, 64T) | `47.0 min` → **1.6 min** (30.0×) | `389.9 GB` → **77.4 GB** (-80%) | — (1-doc boundary fixed) |
 | 30 GB / 20k (64-bit fit, 64T) | `251.7 min` → **7.6 min** (32.9×) | `1,255.5 GB` → **390.6 GB** (-69%) | — (1-doc boundary fixed) |
 
-The entire single-file C++17 core is **2,882 lines**, compiling to a **707 KB** `_core*.so`.
+The single-file C++17 core totals **4,243 lines** (~3,400 lines for the core build/scoring/LOO engine plus ~840 lines for the perturbation engine).

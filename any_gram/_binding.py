@@ -74,6 +74,28 @@ def load_lib() -> ctypes.CDLL:
         ctypes.c_double, ctypes.c_int, ctypes.c_int
     ]
     lib.ag_fit.restype = ctypes.c_void_p
+    lib.ag_fit_trainer.argtypes = [
+        U32P, U32P, ctypes.c_size_t, ctypes.c_uint32, ctypes.c_int32, ctypes.c_double,
+        ctypes.c_double, ctypes.c_int, ctypes.c_int
+    ]
+    lib.ag_fit_trainer.restype = ctypes.c_void_p
+    lib.ag_score_delete_words.argtypes = [
+        ctypes.c_void_p,
+        U32P,
+        U32P,
+        ctypes.c_size_t,
+        U32P,
+        U32P,
+        U32P,
+        ctypes.c_size_t,
+        ctypes.c_int32,
+        ctypes.c_int,
+        ctypes.c_int,
+        np.ctypeslib.ndpointer(dtype=np.float64, flags='C_CONTIGUOUS'),
+        np.ctypeslib.ndpointer(dtype=np.float64, flags='C_CONTIGUOUS'),
+        np.ctypeslib.ndpointer(dtype=np.uint64, flags='C_CONTIGUOUS'),
+    ]
+    lib.ag_score_delete_words.restype = ctypes.c_int
     lib.ag_free.argtypes = [ctypes.c_void_p]
     lib.ag_save.argtypes = [ctypes.c_void_p, ctypes.c_char_p]
     lib.ag_save.restype = ctypes.c_int

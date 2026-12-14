@@ -8,8 +8,21 @@
 
 ## [0.1.2] - 开发中
 
+### 新增功能
+- **内存直建平铺视图（`AnyGram.fit(..., compact=False)` / C API `ag_fit_trainer`）**：在回退权重计算同一趟内直接融合写入 32/64 字节对齐的 `FlatNode` 查询视图并立即释放构建期数组，省去 `tot_cs / gamma_cont` 分配及紧凑/解包往返（300 MB 语料拟合 32 线程约 1.5 s、64 线程约 1.3 s）；若后续调用 `save()`，仍自动从 `FlatNode` 原地压缩写出标准 `ANYGRAM1` 文件，零格式变更。
+- **任意 $`k \ge 2`$ 段替换的 LOO 删除微扰引擎（`AnyGram.score_delete_words(docs, splits, order=None, loo=True)` / C API `ag_score_delete_words`；推导见 [algorithm.md](algorithm.md) 第 6 节）**：
+  - 支持对每个候选 token $`w`$ 指定任意长度 $`k \ge 2`$ 的替代序列 $`(a_0, \dots, a_{k-1})`$，在单遍文档级 LOO 扫描中基于后缀自动机一阶微扰同时算出左端 $`k`$ 步条件预测变化（含有限阶原始频次顶层与非顶层超几何左邻交集守恒）与右端 $`k - 1`$ 层回退桥恢复，零重训评估删词对任意阶（$`1 \le n \le \infty`$）NLL 的影响；
+  - 兼容紧凑视图与平铺视图、32/64 位索引；内部抽取共享 `detect_own_corpus`（首词分桶按桶大小降序并行排序 + 邻居 LCP 推导 `doc_leaf_from`）、`Cursor::advance<Compact, LOO>` 原生 LOO 游标、`score_step` 自底向上精确尾部折叠 `tail_p` 与位移 1 右端上段缓存 `Up1Slot`（覆及 `order='inf'` 与 `2..9`，按 `up_lim` 稀疏写入免下游重复重走上段）、预计算候选后缀状态 `suf_dst`、`del_bridge_layer` 原地复用查边推进桥游标（消除重复 `extend_exact`）、跨段祖先缓存 `AncCache`（缓存 `cw / par_cs`）、候选首对预查 `pair_dst` 与高出度非标准顶层节点（$`\ge 16`$）线程局部有界惰性 `aux_sd` 缓存；300 MB 语料删除微扰吞吐达 **96～108 MB/s（32 线程）**、**161～166 MB/s（64 线程）**。
+
 ### 性能优化
-- **文档级 LOO 引擎全面提速（逐位等价，最大相对误差 $`2.1 \times 10^{-16}`$；不改公开 API、C ABI 与 `ANYGRAM1` 格式）**：
+- **大语料 32 位索引上限扩展、峰值内存腰斩与多核构建优化（逐位等价，不改公开 API 与 `ANYGRAM1` 格式）**：
+  - **32 位索引上限翻倍 + 溢出自动回退**：利用重复后缀树严格满足 $`S_{\mathrm{rep}} < M`$ 与 $`\mathrm{dst} < 2M`$，将 32 位阈值由 $`3M < 2^{32}`$（约 14.3 亿 token / 5 GB）放宽至 $`M < 2^{31} - 64`$（约 21.4 亿 token / 10 GB，并在 `build_weiner_links` 内校验 $`E_{\mathrm{rep}} \le 2^{32} - 1`$、极端溢出自动回退 64 位）；并在 `estimate_discounts()` 后立即释放 `sa` 与 `leaf_parent`。10 GB（20.6 亿 tokens，BytePiece 50k，64 线程）独立 `fit(compact=True)` 实测纯构建由 **2.1 min / 118.5 GB（57.4 B/token）降至 1.6 min（93.8 s）/ 77.4 GB（37.6 B/token，内存直降 34.7%）**；联动 10 GB / 50k 高阶分词端到端实测峰值内存由 **133.4 GB 降至 65.6 GB（-50.8%）**、总耗时由 **483.6 s 降至 372.2 s（-23.0%）**；
+  - **多核建树与 LOO 热路径细化**：并行化反转流 `fill_rev` 与原始流 `fill_corpus`；`parallel_sa_lcp` 对超均值巨型 1-gram 桶（$`> \max(2^{18}, M / P)`$）按第 2 token 并行二次分桶，消除 64 核单桶排序拖尾；`Cursor::advance` 预取后缀链，`ensure_cont_cache` 与 `build_excl_table` 合并重复 `alive_dst` 哈希查找（300 MB / 64 线程训练集 `loo=1` 达 **406.9 MB/s**）。
+- **测试集 LOO / 防污染单遍融合与整体 LOO 引擎再加速（逐位等价，不改公开 API 与 `ANYGRAM1` 格式）**：
+  - **无界防污染单遍融合与全局并集上界早拒**：非精确匹配文档在 `order='inf'` 且 `loo > 0` 下将普通打分与唯一叶子收集融为单遍，用 2 个整数实时维护跨文档唯一叶子并集覆盖上界 $`U(d)`$；凡 $`U(d) < \tau`$ 的干净文档直接零重扫、零 `SEP` 查找结束；命中上界时改用复用 `FlatMap`（零 `malloc`）+ 惰性并行 `doc_starts` 二分查找替代线性扫描；
+  - **`FlatMap` 稀疏清空与 L1 自动回缩 + `loo_root_cs` 缓存**：记录已用槽位使短文档 `clear()` 降至 $`O(L_e)`$ 并在巨型文档后自动回缩至 L1 常驻大小，`build_excl_table` 仅遍历活跃词，`score_step` 经 `ex->lost_c1` 门控与缓存 `loo_root_cs` 跳过绝大部分一元哈希与随机访存；`detect_own_corpus` 改用首 token 分桶并行排序消除百万文档单核瓶颈；
+  - **实测吞吐**（300 MB 开源语料，32 线程，`compact=False`）：干净测试集 `loo=1` 由 **236 MB/s 跃升至 580 MB/s（2.46×，与关闭 LOO 的 544 MB/s 基本等速）**，`loo=0.5` 由 **227 MB/s 跃升至 498 MB/s（2.19×）**；训练集 `loo=1` 达 **218 MB/s**（1.38 s 完成全量 300 MB 留一）。
+- **文档级 LOO 引擎基础重构（逐位等价，最大相对误差 $`2.1 \times 10^{-16}`$；不改公开 API、C ABI 与 `ANYGRAM1` 格式）**：
   - **诱导后缀链接树 Kahn 拓扑聚合**：构建排除表时每位置仅更新代表状态 $`r_i`$，再在诱导后缀链接树上按 Kahn 拓扑队列自底向上 $`O(|T|)`$ 一次合并频次与后继边（替代逐位置沿后缀链遍历全部祖先），并直接沿缓存的局部 `parent[vi]` 传播 `eff_e` 与 `d_cstar`；
   - **统一开放寻址表与内联首边**：用轻量模板 `FlatMap<K>` 替代每篇文档的 `std::unordered_map` 堆分配，并在 `ExclNode` 中内联首条后继边 `tok0 / cnt0`；
   - **训练流快速定位与邻居 LCP**：当待评集合经并行切片校验完全匹配内部训练流时，跳过逐文档匹配并由全部文档字典序邻居 LCP 一次给出句首唯一位置 `leaf_from`；

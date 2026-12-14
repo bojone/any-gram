@@ -122,7 +122,7 @@ class AnyGram:
         if not self._handle:
             raise RuntimeError('AnyGram model is not fitted yet. Call fit() or AnyGram.load().')
 
-    def fit(self, docs, vocab_size: int | None = None) -> 'AnyGram':
+    def fit(self, docs, vocab_size: int | None = None, compact: bool = True) -> 'AnyGram':
         flat, lens = _pack_docs(docs)
         if vocab_size is None:
             if len(flat) == 0:
@@ -134,8 +134,9 @@ class AnyGram:
         if len(flat) and int(flat.max()) >= vocab_size:
             raise ValueError('token ID exceeds vocab_size - 1')
         self.free()
-        self._handle = self._lib.ag_fit(flat, lens, len(lens), vocab_size, self._order_code,
-                                        self.m_prior, self.eps, self.n_threads, int(self.verbose))
+        fn = self._lib.ag_fit if compact else self._lib.ag_fit_trainer
+        self._handle = fn(flat, lens, len(lens), vocab_size, self._order_code, self.m_prior,
+                          self.eps, self.n_threads, int(self.verbose))
         if not self._handle:
             raise RuntimeError('ag_fit failed (invalid arguments or token IDs out of range).')
         self.vocab_size = vocab_size
@@ -259,6 +260,56 @@ class AnyGram:
         """Bits per byte: total_bits / sum(byte_lens), where byte_lens[i] is doc i's UTF-8 byte length."""
         bits, _ = self.score(docs, order=order, loo=loo)
         return float(bits / max(float(np.sum(byte_lens)), 1.0))
+
+    def score_delete_words(self, docs, splits, order=None, loo: bool = True):
+        """First-order perturbation of LOO n-gram NLL when replacing w -> (a_0, ..., a_{k-1}).
+
+        ``splits`` is either an (M, 3) array of ``(w, u, v)`` triples or a sequence of
+        ``(w, (a_0, ..., a_{k-1}))`` pairs with ``k >= 2``.
+        Returns (left_gain, right_gain, counts); total deletion loss is -(left_gain + right_gain).
+        """
+        flat, lens = _pack_docs(docs)
+        q_order = self._resolve_query_order(order)
+        if self._order_code == 1:
+            raise ValueError("score_delete_words requires a model fitted with order >= 2 or 'inf'.")
+        if isinstance(splits, np.ndarray):
+            if splits.ndim != 2 or splits.shape[1] != 3:
+                raise ValueError('2D array splits must have shape (M, 3) of (w, u, v) token IDs.')
+            arr = _to_u32(splits, 'splits').reshape(-1, 3)
+            n = len(arr)
+            cw = np.ascontiguousarray(arr[:, 0])
+            stoks = np.ascontiguousarray(arr[:, 1:].ravel())
+            soffs = np.arange(0, 2 * n + 1, 2, dtype=np.uint32)
+        else:
+            cw_list, toks_list, offs_list = [], [], [0]
+            for item in splits:
+                if len(item) == 3 and not hasattr(item[1], '__len__'):
+                    w, seq = int(item[0]), (int(item[1]), int(item[2]))
+                elif len(item) == 2 and hasattr(item[1], '__len__'):
+                    w, seq = int(item[0]), tuple(int(x) for x in item[1])
+                else:
+                    raise ValueError('each split must be (w, u, v) or (w, (a_0, ..., a_{k-1})).')
+                if w < 0 or any(x < 0 for x in seq):
+                    raise ValueError('split token IDs must be non-negative integers.')
+                if len(seq) < 2:
+                    raise ValueError('each replacement split must have at least 2 tokens.')
+                cw_list.append(w)
+                toks_list.extend(seq)
+                offs_list.append(len(toks_list))
+            n = len(cw_list)
+            cw = np.asarray(cw_list, dtype=np.uint32)
+            stoks = np.asarray(toks_list, dtype=np.uint32)
+            soffs = np.asarray(offs_list, dtype=np.uint32)
+        lg = np.zeros(n, dtype=np.float64)
+        rg = np.zeros(n, dtype=np.float64)
+        cc = np.zeros(n, dtype=np.uint64)
+        if n == 0:
+            return lg, rg, cc
+        rc = self._lib.ag_score_delete_words(self._handle, flat, lens, len(lens), cw, stoks, soffs,
+                                             n, q_order, int(bool(loo)), self.n_threads, lg, rg, cc)
+        if rc != 0:
+            raise ValueError('ag_score_delete_words failed.')
+        return lg, rg, cc
 
     def save(self, path: str | Path):
         self._check_fitted()

@@ -2,7 +2,7 @@
 
 # 代码实现解析
 
-本文对照源码（`any_gram/_core.cpp` 2,882 行、`any_gram/core.py` 311 行、`any_gram/_binding.py` 121 行）逐模块拆解 `any-gram` 的工程实现与关键边界细节。数学推导请参阅[算法与数学原理](algorithm.md)。
+本文对照源码（`any_gram/_core.cpp` 4,243 行、`any_gram/core.py` 362 行、`any_gram/_binding.py` 143 行）逐模块拆解 `any-gram` 的工程实现与关键边界细节。数学推导请参阅[算法与数学原理](algorithm.md)。
 
 ---
 
@@ -31,7 +31,7 @@
 
 ## 2. 索引结构与内存布局（`SAM<IdxT>` 与 `AnyGramModel<IdxT>`）
 
-- **32 / 64 位自动切换**：`ag_fit` 按语料流总长 $`M = N + D + 1`$ 判断：当 $`3M < 2^{32} - 32`$（约 5 GB 文本以内，确保 `S_rep < 2^31` 且 `S_rep + M < 2^32`、`E_rep < 2^32`）时实例化 `IdxT = uint32_t`；更大语料自动切换 `IdxT = uint64_t`。文件头 `flags` 第 0 位记录位宽，`ag_load` 自动分派。
+- **32 / 64 位自动切换**：`fit_dispatch` 按语料流总长 $`M = N + D + 1`$ 判断：因为重复后缀树严格满足 $`S_{\mathrm{rep}} < M`$ 且所有目标状态 $`\mathrm{dst} < S_{\mathrm{rep}} + M < 2M`$，只要 $`M < 2^{31} - 64`$（约 21.4 亿 token / 10 GB 文本）即先实例化 `IdxT = uint32_t`，并在 `build_weiner_links` 内校验总边数 $`E_{\mathrm{rep}} \le 2^{32} - 1`$（极端语料溢出时自动回退至 `IdxT = uint64_t`）；更大语料直接走 `IdxT = uint64_t`。文件头 `flags` 第 0 位记录位宽，`ag_load` 自动分派。
 - **打包转移边与词表上限 $`V < 2^{23}`$**：`SAM<IdxT>` 将每条出边打包为单个 `uint64_t`：`pack_edge(w, dst) = (uint64_t(w) << TOK_SHIFT) | uint64_t(dst)`，其中 `TOK_SHIFT` 在 32 位模式下为 32、64 位模式下为 40（支持最高 $`2^{40}`$ 个状态，留给 token ID 高 24 位；扣除分隔符 `SEP = V` 与安全余量后，词表上限为 $`V < 2^{23}`$ ≈ 838 万）。因为 `tok` 在高位，直接按 `uint64_t` 升序排序即按 token 排序；边表内查询在出度 $`\le 8`$ 时线性扫描，更大出度二分查找。
 - **重复状态子自动机（`S_rep`）+ 原始语料流（`corpus`）**：完整正向 SAM 中约 77% 的状态是 `occ == 1` 的唯一语料前缀。`AnyGramModel` 从构建起就**从未物化过任何唯一前缀状态**，仅保存根 `0` 与全部重复状态 `1..S_rep-1`（约 23% 状态、53% 出边）。指向唯一前缀（原流下标 `pos`）的边直接编码为 `S_rep + pos`，并附带原始流 `corpus = SEP doc_0 SEP ... SEP`（词表 $`V < 65535`$ 用 `uint16_t`，否则 `uint32_t`）。
 - **每状态统计与闭式回退权重**：`len`、`occ`、`cstar`、`tot_cs` 全部只在 `S_rep` 上维护，压缩后均为 `SparseU8`；`deg_non_sep(v)` 与有效文档内频次 `eff_count(v) = occ(v) - occ_any(sep_dst(v))` 均内联现算（`SEP = V` 为最大 ID，若存在必在边表最末位 `ee - 1`，`sep_dst` 为 $`O(1)`$）。约 84% 重复状态的 `gamma_cont` 精确等于闭式 `closed_gamma(tot, deg, D)`（`tot == deg` 时为 $`D_{L+1,1}`$，`deg == 1` 时为 $`D_{L+1}(\mathrm{tot})/\mathrm{tot}`$）；`compact()` 逐比特核对，仅将剩余约 16% 例外通过 `RankBits gamma_idx` 存入 `gamma_vals`。
@@ -46,8 +46,8 @@
 `fit_impl<IdxT>` 先并行校验全部 `tokens[i] < vocab_size`；若 `order == 1` 或语料为空（`N + n_docs == 0`），直接走 `init_trivial()` 建立单根占位模型后 `compact()` 返回，保证后续存取路径完全一致。一般情形下执行五个清晰阶段：
 
 1. **反转流与并行后缀数组 + Kasai LCP（`parallel_sa_lcp`）**：
-   - 将文档倒序写入反转流 $`T^R`$（所有值偏移 `+1`，末尾补 8 个 `0` 哨兵；词表 $`V < 65535`$ 用 `uint16_t` 省一半内存，否则用 `uint32_t`）。
-   - 先用 `parallel_bucket_sort` 并行完成 1-gram 桶排，按桶大小降序以无锁任务窃取并行执行 **5-token**（`uint16_t` 打包 4 词入 64 位键）或 **3-token**（`uint32_t` 打包 2 词）精排；对大小 $`\le 64`$ 的等价小块直接用 `cmp32` 比较到深度 32。
+   - 多线程并行将文档倒序写入反转流 $`T^R`$（所有值偏移 `+1`，末尾补 8 个 `0` 哨兵；词表 $`V < 65535`$ 用 `uint16_t` 省一半内存，否则用 `uint32_t`）。
+   - 先用 `parallel_bucket_sort` 并行完成 1-gram 桶排；对超均值的巨型 1-gram 桶（长度 $`> \max(2^{18}, M / P)`$）按第 2 个 token 并行二次分桶切块，消除多核单桶拖尾；随后按任务大小降序以无锁任务窃取并行执行 **5-token**（`uint16_t` 打包 4 词入 64 位键）或 **3-token**（`uint32_t` 打包 2 词）精排；对大小 $`\le 64`$ 的等价小块直接用 `cmp32` 比较到深度 32。
    - 残余等价块拆为 `large`（`> 64`，按大到小单块领取）与 `small`（`<= 64`，512 块批量领取彻底消除原子争用），执行严格 $`O(M \log M)`$ 并行前缀倍增：2-元素块直比、`<= 16` 块栈上插入排序，且仅对分裂子块写回 `isa`（省去 ~40% 更新）。结束后记录 `rank_of_last = isa[M - 1]`，以并行 Kasai 算法在 $`O(M / P)`$ 内算出 `lcp` 后立即释放 `isa`。
 2. **零耦合全并行反转后缀树（`build_suffix_tree`）**：
    - 每个 1-gram 桶边界 `b_off[b]` 恒有 `lcp[b_off[b]] == 0`，整棵 $`\mathrm{ST}(T^R)`$ 在根 `0` 下天然分裂为互不相交的子树。将连续 1-gram 桶贪心合为约 `2 * nt` 个均衡区间，各线程独立运行相同的单调栈（按 `(hi - lo) / 3 + 16` 预分配，同步统计全树最大拓扑深度 `max_depth`），释放 `lcp` 后并行带全局偏移拷入 `st_link / st_len / st_occ / st_cstar` 并修正 `leaf_parent`，同时逐块释放局部缓冲。
@@ -56,8 +56,8 @@
    - 真实语料上 $`\mathrm{ST}(T^R)`$ 平均深度仅 ~3.5～4.5、最大仅 ~150～220。当 `max_depth <= 512` 时直接跳过 HLD，采用零内存的 3 行直爬 `lca(u, v)`；仅当 `max_depth > 512`（极端病态重复串）时自动调用 `build_hld`（基于 `group_by_key` + BFS + 重儿子链）保证 $`O(\log S_{\mathrm{rep}})`$ 最坏界。
    - 按桶大小降序动态调度所有非空词桶，在 `build_weiner_links` 内跑两遍无锁并行虚树：Pass 1（`need_dst = false`）计度时完全跳过 `lf_of` 与目标 `lca`；前缀和得到 `edge_head` 后，Pass 2（`need_dst = true`）利用免 `ISA` 的保序 LF 映射将打包边散射至 `edge_td`，释放 `bwt_pos`；随后 `parallel_dynamic` 逐状态排序出边（`<= 32` 插入排序，更大 `std::sort`），并由 `b_off` 直接填充 `root_trans`。
 4. **全阶折扣、原始流、回退权重与一元分布（`estimate_discounts`）**：
-   - `estimate_discounts` 在 `S_rep` 与 `(sa, leaf_parent)` 上并行累加全阶 $`c^\ast`$ 直方图：为避免高并发原子争用，前 `hot = 256` 阶使用线程私有累加数组，更高长尾阶使用共享原子数组；再做后缀差分恢复单例计数 `n[0]`，池化估计 `D_glob`，收缩并取后缀最小值裁剪冗余尾部得到 `D_cont`，重建区间乘积缓存后立即释放 `sa` 与 `leaf_parent`。
-   - 顺序写出紧凑原始流 `corpus16` / `corpus32`；在 `S_rep` 上单趟并行计算 `tot_cs` 与 `gamma_cont`；由 `root_trans` 一次扫出经验一元 `p_emp` 与 KN 续接一元 `p1`。
+   - `estimate_discounts` 在 `S_rep` 与 `(sa, leaf_parent)` 上并行累加全阶 $`c^\ast`$ 直方图：为避免高并发原子争用，前 `hot = 256` 阶使用线程私有累加数组，更高长尾阶使用共享原子数组；再做后缀差分恢复单例计数 `n[0]`，池化估计 `D_glob`，收缩并取后缀最小值裁剪冗余尾部得到 `D_cont`，重建区间乘积缓存后**立即释放 `sa` 与 `leaf_parent`**（在写 `corpus` 与 `FlatNode` 之前释放峰值内存）。
+   - 多线程并行写出紧凑原始流 `corpus16` / `corpus32`；由 `root_trans` 一次扫出经验一元 `p_emp` 与 KN 续接一元 `p1`；随后在 `S_rep` 上单趟并行计算 `tot_cs` 与 `gamma_cont`（`compact=False` 训练视图模式直接融合写入 `FlatNode` 并立即释放 `link/len/occ/edge_head/cstar`，省去 `tot_cs / gamma_cont` 分配与二次拷贝）。
 5. **原地紧凑化（`compact()`）**：
    - 并行构建 `gamma_idx / gamma_vals`、`link32` / `root32`（`build_slim32` 检查最大值是否落入 32 位）、4 张 `SparseU8`、`CompactCSR`；若满足 $`V < 65535`$ 且 $`S_{\mathrm{rep}} + M \le 2^{32}`$，`pack_edges6` 在原 8 字节 `edge_td` 缓冲区内顺序前向压成 6 字节边（Linux 下对尾部空闲页调用 `madvise(MADV_DONTNEED)` 及时归还物理页），最后释放全部构建期宽数组。
 
@@ -113,7 +113,8 @@
 
 - **写盘（`write_blobs_parallel`）**：POSIX 下先 `ftruncate` 预置文件大小，将全部块切为 32 MiB 分片，最多 16 线程并行 `pwrite`；Linux 下每 128 MiB 双窗口流水线调用 `sync_file_range` + `posix_fadvise(POSIX_FADV_DONTNEED)` 及时异步刷盘并回收脏页，防止百 GB 写盘触发内核脏页比例卡顿。
 - **加载校验（`load()`）**：严格检查魔数 `ANYGRAM1`、参数范围、每块长度一致性、文件末尾无多余字节、每一行 `D_cont` 处于合法区间且末行精确等于 `D_glob`，任何损坏或非本格式文件立即拒绝返回。
-- **`unpack=True` 与再保存**：`unpack()` 并行把紧凑结构展开为缓存行对齐的 `FlatNode` 数组 + 8 字节边表 + 拥有内存的 `corpus / p_emp / p1 / D_cont`，随即释放全部紧凑数组并关闭 `mmap`。若对已展开句柄再次 `save()`，`save()` 自动从 `FlatNode` 原地重新 `compact()` 后写出，零多余整表拷贝。
+- **`unpack=True`、`fit(..., compact=False)` 与再保存**：`unpack()` 并行把紧凑结构展开为缓存行对齐的 `FlatNode` 数组 + 8 字节边表 + 拥有内存的 `corpus / p_emp / p1 / D_cont`，随即释放全部紧凑数组并关闭 `mmap`；`fit(..., compact=False)`（C API `ag_fit_trainer`）则在回退权重计算同一趟内直接融合写入 `FlatNode` 并立即释放构建期宽数组，省去 `tot_cs / gamma_cont` 中间数组与紧凑/解包往返。若对平铺句柄调用 `save()`，`save()` 自动从 `FlatNode` 原地重新 `compact()` 后写出标准 `ANYGRAM1`，零多余整表拷贝。
+- **任意 $`k \ge 2`$ 删除微扰（`score_delete_words_impl`）**：复用 `detect_own_corpus`（首词分桶并行排序与邻居 LCP 推导 `doc_leaf_from`）、`score_step<Compact, LOO, RecordTail>` 零开销模板化精确尾部折叠 `tail_p` 与位移 1 右端上段缓存 `Up1Slot`（`RecordTail=false` 时对常规打分零指令开销；覆及 `order='inf'` 与 `2..9`，按 `up_lim` 稀疏写入免除下游每词重复重走上段）及预计算候选后缀状态 `suf_dst`，在基线扫描同一趟内紧接计算左端 $`k`$ 步替换预测（`del_score_step`，含 `AncCache` 跨段祖先缓存 `cw / par_cs`、预计算 `pair_dst`、`clamp_len` 对齐、有限阶原始频次顶层与超几何交集估计 `est_cap`），再完成右端 $`k - 1`$ 层回退桥恢复（`del_bridge_layer` 原地复用当步查边推进桥游标，消除重复 `extend_exact`）；有限阶非标准顶层高出度节点（出度 $`\ge 16`$）按线程有界惰性缓存原始折扣和并做 LOO 增量扣减。
 
 ---
 
@@ -148,7 +149,7 @@
 
 ### 7.2 训练峰值内存拆解（900M / 100k，166.7M tokens）
 
-- **32 位峰值**：**6.69 GB（40.1 B/token）**（900M / 16k 为 **9.13 GB = 38.2 B/token**）；**64 位实测**：强制 64 位 900M 为 **10.13 GB（60.8 B/token）**，10 GB / 30 GB 分别为 **118.5 GB（57.4 B/token）** 与 **390.6 GB（56.3 B/token）**。
+- **32 位峰值**：**6.69 GB（40.1 B/token）**（900M / 16k 为 **9.13 GB = 38.2 B/token**，10 GB / 50k 为 **77.4 GB = 37.6 B/token**）；**64 位实测**：强制 64 位 900M 为 **10.13 GB（60.8 B/token）**，30 GB 为 **390.6 GB（56.3 B/token）**。
 - **峰值瞬时工作集**出现在 `build_weiner_links` 阶段：同时驻留 `sa` + `leaf_parent` + `bwt_pos` + `st_link/len/occ/cstar` + `edge_td` + `edge_head/deg_a` + 输入流 `tokens`（32 位合计 ~32.9 B/token，叠加多线程分配器缓存约 38–40 B/token）。
 - **理论与工程下界**：全内存并行构建的绝对下界约 **16–20 B/token**（32 位）；在不引入慢速 Wavelet Tree 的前提下，工程实用下界约 **24–28 B/token**（距当前约 1.4–1.6×）。要突破单机内存走向 TB 级语料，需转向外存分片构建（如外排后缀数组后按 `lcp == 0` 桶流式构建）。
 
@@ -178,7 +179,7 @@
 | 900M / 100k（32 位） | `85.5 s` → **7.2 s**（11.8×） | `16.04 GB` → **6.69 GB**（-58%） | `0.000e+00` |
 | 900M / 16k（32 位） | `120.7 s` → **13.9 s**（8.7×） | `23.24 GB` → **9.13 GB**（-61%） | `0.000e+00` |
 | 900M / 100k（强制 64 位纯构建） | `99.5 s`（含保存）→ **6.4 s** | `19.76 GB` → **10.13 GB**（-49%） | `0.000e+00` |
-| 10 GB / 50k（64 位纯构建，64 线程） | `47.0 min` → **2.1 min**（22.3×） | `389.9 GB` → **118.5 GB**（-70%） | —（修复旧 1-doc 边界） |
+| 10 GB / 50k（32 位纯构建，64 线程） | `47.0 min` → **1.6 min**（30.0×） | `389.9 GB` → **77.4 GB**（-80%） | —（修复旧 1-doc 边界） |
 | 30 GB / 20k（64 位纯构建，64 线程） | `251.7 min` → **7.6 min**（32.9×） | `1,255.5 GB` → **390.6 GB**（-69%） | —（修复旧 1-doc 边界） |
 
-整个 C++17 单文件核心仅 **2,882 行**，编译产物 `_core*.so` 仅 **707 KB**。
+整个 C++17 单文件核心共 **4,243 行**（其中核心构建/打分/LOO 引擎约 3,400 行，微扰引擎约 840 行）。

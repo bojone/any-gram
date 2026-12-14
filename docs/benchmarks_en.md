@@ -54,14 +54,14 @@ The 96M / 300M / 900M experiments use **publicly available open corpora** (Chine
 | HF Tokenizers BPE | 100,000 | 4.075 | 3.0062 | 2.0980 | 1.8190 | 1.7372 | 1.6985 | 1.6851 | 1.6747 | 1.6697 | 1.6585 |
 | tiktoken o200k_base | 200,019 | 3.773 | 3.2654 | 2.1491 | 1.8269 | 1.7305 | 1.6946 | 1.6803 | 1.6708 | 1.6666 | 1.6565 |
 
-## 4. Large-scale Corpora (`order='inf'`, 64-bit index)
+## 4. Large-scale Corpora (`order='inf'`)
 
 | Corpus / Tokenizer | Tokens | Fit (min) | Peak RSS (GB) | Model (GB) | BPB-1 | BPB-3 | BPB-6 | BPB-12 | BPB-inf |
 | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| ZH/EN/code 1:1:1 (9.92 GB) / BytePiece 0.8.2 (50k) | 2.06B | 2.1 | 118.5 | 28.4 | 2.8657 | 1.4084 | 1.1820 | 1.1675 | **1.1535** |
-| WuDao (30.0 GB) / BytePiece 0.9.2 (L2R, 20k) | 6.94B | 7.6 | 390.6 | 109.8 | 2.6890 | 1.7245 | 1.3247 | 1.3016 | **1.2786** |
+| ZH/EN/code 1:1:1 (9.92 GB) / BytePiece 0.8.2 (50k, 32-bit) | 2.06B | 1.6 | 77.4 | 28.4 | 2.8657 | 1.4084 | 1.1820 | 1.1675 | **1.1535** |
+| WuDao (30.0 GB) / BytePiece 0.9.2 (L2R, 20k, 64-bit) | 6.94B | 7.6 | 390.6 | 109.8 | 2.6890 | 1.7245 | 1.3247 | 1.3016 | **1.2786** |
 
-Both large-scale runs were freshly measured end-to-end on the current parallel 64-bit engine (`ANYGRAM1`, 64 threads; table shows pure fit time; saving to disk takes 28.6 s for 10 GB and 254.3 s for 30 GB). Compared with the earlier serial bidirectional-SAM engine (47.0 min / 389.9 GB on 10 GB; 251.7 min / 1,255.5 GB on 30 GB), pure build time drops by **22–33×** and peak RSS drops by **~69%** (56–57 B/token in 64-bit mode), while repeat-only `ANYGRAM1` shrinks file size by 58–67% vs the earlier full-state compact format. The 10 GB result uses the original 8 MB/domain slices immediately before training; nearby GitHub files share boilerplate and Wikipedia shards cluster topics. The 30 GB WuDao result uses 206 MB of disjoint heldout articles. WuDao is private and serves only as a scaling test, not an openly reproducible cross-engine benchmark.
+Both large-scale runs were freshly measured end-to-end on the current parallel engine (`ANYGRAM1`, 64 threads; 10 GB uses 32-bit indices since $`M < 2^{31} - 64`$, 30 GB uses 64-bit; table shows pure fit time; saving to disk takes 28.6 s for 10 GB and 254.3 s for 30 GB). Compared with the earlier serial bidirectional-SAM engine (47.0 min / 389.9 GB on 10 GB; 251.7 min / 1,255.5 GB on 30 GB), pure build time drops by **30–33×** and peak RSS drops by **69–80%** (37.6 B/token in 32-bit mode, 56.3 B/token in 64-bit mode), while repeat-only `ANYGRAM1` shrinks file size by 58–67% vs the earlier full-state compact format. The 10 GB result uses the original 8 MB/domain slices immediately before training; nearby GitHub files share boilerplate and Wikipedia shards cluster topics. The 30 GB WuDao result uses 206 MB of disjoint heldout articles. WuDao is private and serves only as a scaling test, not an openly reproducible cross-engine benchmark.
 
 On post-train 16 MB SHA256-disjoint slices, the 10 GB model has BPB-3/6/inf of **1.1762 / 0.8087 / 0.7506** on code and **1.6903 / 1.6008 / 1.5971** on English. Chinese retains the original heldout slice because the full Chinese Wikipedia pool was used.
 
