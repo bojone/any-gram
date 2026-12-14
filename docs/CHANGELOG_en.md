@@ -6,6 +6,18 @@ This file records any-gram releases starting from the initial release **`0.1.0`*
 
 ---
 
+## [0.1.2] - Unreleased
+
+### Performance
+- **Accelerated document-level LOO scoring engine (bit-equivalent within $`2.1 \times 10^{-16}`$ max rel diff; zero public API, C ABI, or `ANYGRAM1` format changes)**:
+  - **Kahn topological aggregation on the induced suffix-link tree**: `build_excl_table` records only each position's representative state $`r_i`$ and merges counts and outgoing edges bottom-up in $`O(|T|)`$ via a Kahn queue (replacing per-position full ancestor walks), then propagates `eff_e` and `d_cstar` directly along cached local `parent[vi]` indices;
+  - **Unified open-addressing map & inlined first edge**: Replaces per-document `std::unordered_map` allocations with a compact `FlatMap<K>` template and inlines each `ExclNode`'s first outgoing edge (`tok0 / cnt0`);
+  - **Training-stream fast path & neighbor LCPs**: Parallel slice verification detects when the queried batch matches the stored training stream, bypassing per-document searches and computing document-start uniqueness (`leaf_from`) once from lexicographically adjacent document LCPs;
+  - **Shared `score_step` & many-core scaling**: Extracts `score_step<Compact, LOO>` and reduces per-ancestor exclusion lookups from 5 to 2 (with lazy backoff-cache updates); raises the internal thread cap from `64` to `256`;
+  - **Measured throughput**: On the 300 MB open corpus (32 threads, `unpack=True`), `loo=1` rises from **85–106 MB/s to 160–167 MB/s** on training documents (~1.8 s for a full 300 MB LOO pass) and **183–186 MB/s** on eval, while `loo=0.5` reaches **162–163 MB/s** on training and **174–176 MB/s** on eval; scaling the same corpus to 64 / 92 threads cuts the full 300 MB training LOO pass to **1.10 s (271.5 MB/s)** and **0.95 s (315.9 MB/s)** respectively. Adds adversarial same-length non-training and long duplicate/empty document regression tests (ASan + UBSan clean).
+
+---
+
 ## [0.1.1] - 2026-12-13
 
 ### Added

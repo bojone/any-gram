@@ -440,6 +440,24 @@ class TestAnyGram(unittest.TestCase):
             self.assertGreater(b_mut_09, b_mut_std * 2.5)
             self.assertAlmostEqual(b_mut_10, b_mut_std, places=9)
 
+            # Same doc count & total length as training stream, but different content/splits:
+            # must NOT trigger own-corpus fast path and must match per-doc scoring exactly.
+            fake_own = [rng.integers(0, 500, size=100, dtype=np.uint32).tolist() for _ in range(60)]
+            fake_own[0] = long_docs[0][:]
+            fake_own[1] = mut[1][:]
+            for thr in (0.5, 1.0):
+                b_batch = lm.score(fake_own, order='inf', loo=thr)[0]
+                b_single = sum(lm.score([d], order='inf', loo=thr)[0] for d in fake_own)
+                self.assertAlmostEqual(b_batch, b_single, places=9)
+
+        # Long duplicate and empty documents exercise Kahn suffix-link tree aggregation.
+        long_rep = rng.integers(0, 16, size=4500, dtype=np.uint32).tolist()
+        rep_corpus = [long_rep, long_rep[:], long_rep[100:4300], []]
+        with AnyGram(order='inf', n_threads=4).fit(rep_corpus, vocab_size=16) as lm_long:
+            b_all = lm_long.score(rep_corpus, order='inf', loo=1.0)[0]
+            b_rev = lm_long.score(rep_corpus[::-1], order='inf', loo=1.0)[0]
+            self.assertAlmostEqual(b_all, b_rev, places=9)
+
     def test_save_load_and_metrics(self):
         with tempfile.TemporaryDirectory() as td:
             test_save_load_threads_and_metrics(Path(td))

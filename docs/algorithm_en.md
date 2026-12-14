@@ -369,7 +369,7 @@ $$
 \mathrm{Endpos}_e(s_1) = \mathrm{Endpos}_{\mathcal{D}}(s_1) \cap P_e = \mathrm{Endpos}_{\mathcal{D}}(s_2) \cap P_e = \mathrm{Endpos}_e(s_2)
 $$
 
-Hence every substring inside state $`v`$ also shares a single document-local occurrence count `occ_e[v]`. A single $`O(L_e \cdot \bar{l}_{\mathrm{rep}})`$ scan over $`e`$ suffices to record per visited repeated state $`v`$:
+Hence every substring inside state $`v`$ also shares a single document-local occurrence count `occ_e[v]`. Moreover, because the repeated states occurring at position $`i`$ are exactly the suffix-link ancestors of its representative state $`r_i`$, a single $`O(L_e)`$ scan recording only each position's representative $`r_i`$ followed by one $`O(|T_e|)`$ bottom-up topological merge on the induced suffix-link tree suffices to compute per visited repeated state $`v`$:
 
 - `occ_e[v]`: occurrences of $`v`$ in $`e`$ (if `occ_e[v] == occ[v]`, state $`v`$ vanishes and is skipped during matching/backoff);
 - `eff_e[v]` and sparse continuation edges `next_e[v]`: non-separator continuations following $`v`$ inside $`e`$ (typically 1–2 edges per state);
@@ -381,7 +381,7 @@ For any surviving repeated state $`v`$ (longest string $`s`$, length $`L_v = \ma
 
 1. **Vanishing repeated left extensions**: In $`\mathrm{ST}(T^R)`$, each child $`u \in S_{\mathrm{rep}}`$ with $`\mathrm{link}[u] = v`$ corresponds bijectively to one distinct in-document left neighbor occurring $`\ge 2`$ times; if `occ_e[u] == occ[u]`, add $`+1`$;
 2. **Vanishing unique in-document left extensions**: At position $`i \ge L_v`$ in $`e`$, if the longest repeated match is $`v`$ (`l_rep == L_v`) and extending one token left enters a unique leaf belonging to $`e`$, that left neighbor occurs only once corpus-wide—add $`+1`$;
-3. **Vanishing document-start left neighbor $`\mathrm{SEP}`$**: Advancing a parallel cursor from `root[SEP]` over $`e[0 \dots i]`$, if $`\mathrm{SEP} \cdot e[0 \dots i]`$ lands in a unique leaf while $`e[0 \dots i]`$ is the maximal string of $`v`$ ($`\mathrm{len}[v] = i + 1`$), add $`+1`$.
+3. **Vanishing document-start left neighbor $`\mathrm{SEP}`$**: Whenever the document prefix $`\mathrm{SEP} \cdot e[0 \dots i]`$ is corpus-unique (equivalently, no other training document starts with $`e[0 \dots i]`$, so the first unique index equals the longest common prefix of $`e`$ with all other training documents) while $`e[0 \dots i]`$ is the maximal string of $`v`$ ($`\mathrm{len}[v] = i + 1`$), add $`+1`$.
 
 For any surviving transition $`u = \mathrm{trans}_F(v, w)`$ at context length $`k \ge 1`$, the LOO continuation count $`c^{\ast\prime}(h_k w)`$ is therefore $`\mathrm{cstar}[u] - \delta_e(u)`$ when $`u \in S_{\mathrm{rep}}`$ and $`\mathrm{len}[u] = k + 1`$, $`1`$ for non-maximal or other-document leaf transitions, and $`0`$ if $`u`$ vanishes. At $`k = 0`$, treating the root as the length-0 context with $`u = \mathrm{root}[w]`$ yields the LOO unigram continuation count $`c^{\ast\prime}(w)`$ by the exact same formula.
 
