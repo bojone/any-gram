@@ -6,7 +6,7 @@ This file records any-gram releases starting from the initial release **`0.1.0`*
 
 ---
 
-## [0.1.2] - Unreleased
+## [0.1.2] - 2026-12-15
 
 ### Added
 - **In-memory flat view fit (`AnyGram.fit(..., compact=False)` / C API `ag_fit_trainer`)**: Fuses 32/64-byte cache-line-aligned `FlatNode` population directly into the backoff pass and immediately frees build-time arrays, skipping `tot_cs / gamma_cont` allocation and compact/`unpack()` roundtrips (~1.5 s at 32T / ~1.3 s at 64T on 300 MB); calling `save()` later still compacts in place to the standard `ANYGRAM1` format with zero format changes.

@@ -860,12 +860,16 @@ class TestAnyGram(unittest.TestCase):
                 assert np.allclose(lg, lg2, rtol=1e-9, atol=1e-9)
                 assert np.allclose(rg, rg2, rtol=1e-9, atol=1e-9) and np.array_equal(cc, cc2)
 
-                # Compact model parity with unpacked fit(compact=False) view.
+                # Compact model parity with unpacked fit(compact=False) view across loo=1.0, -1.0, 0.5.
+                near = [merged_docs[0][:-1] + [(merged_docs[0][-1] + 1) % 16]]
                 with AnyGram(order='inf', m_prior=50.0, n_threads=4).fit(merged_docs,
                                                                          vocab_size=32) as lmc:
-                    lgc, rgc, ccc = lmc.score_delete_words(merged_docs, splits, order=order)
-                    assert np.allclose(lg, lgc, rtol=1e-9, atol=1e-9)
-                    assert np.allclose(rg, rgc, rtol=1e-9, atol=1e-9) and np.array_equal(cc, ccc)
+                    for test_d, l_thr in ((merged_docs, 1.0), (merged_docs, -1.0), (near, 0.5)):
+                        la, ra, ca = lm.score_delete_words(test_d, splits, order=order, loo=l_thr)
+                        lb, rb, cb = lmc.score_delete_words(test_d, splits, order=order, loo=l_thr)
+                        assert np.allclose(la, lb, rtol=1e-9, atol=1e-9)
+                        assert np.allclose(ra, rb, rtol=1e-9, atol=1e-9)
+                        assert np.array_equal(ca, cb)
 
                 # General k >= 3 variable-length splits.
                 klg, krg, kcc = lm.score_delete_words(merged_docs, k_splits, order=order)
@@ -877,11 +881,6 @@ class TestAnyGram(unittest.TestCase):
                                                       order=order,
                                                       loo=-1.0)
                 assert np.all(np.isfinite(lg0)) and np.array_equal(cc0, cc[:6])
-                # Near-duplicate document at loo=0.5 should deduct while clean loo=1.0 skips.
-                near = [merged_docs[0][:-1] + [(merged_docs[0][-1] + 1) % 16]]
-                lg_nd, rg_nd, cc_nd = lm.score_delete_words(near, splits[:6], order=order, loo=0.5)
-                assert np.all(np.isfinite(lg_nd)) and np.all(np.isfinite(rg_nd))
-                assert np.all(cc_nd >= 0)
 
                 for bad_loo in (True, False, 1.5, float('nan'), '1.0'):
                     with self.assertRaises(ValueError):
@@ -921,6 +920,9 @@ class TestAnyGram(unittest.TestCase):
         with AnyGram(order=1, n_threads=4).fit(merged_docs, vocab_size=32) as lm1:
             with self.assertRaises(ValueError):
                 lm1.score_delete_words(merged_docs, splits[:2], order=1)
+        for bad_docs in ([[1.5, 2.0]], [[True, False]], [[1 << 32]]):
+            with self.assertRaises(ValueError):
+                AnyGram(order='inf', n_threads=2).fit(bad_docs, vocab_size=16)
 
 
 def test_32_vs_64_bit_parity():

@@ -2310,15 +2310,12 @@ struct AnyGramModel : ModelBase {
                         if constexpr (RecordTail) {
                             if (k < max_tail) { tail_R[k] = Rk; tail_b[k] = gam; }
                             if (out_up) {
-                                const double* D1 = discounts_at(size_t(k) + 2);
-                                double R1k = discounted(static_cast<uint64_t>(csw), D1) / double(tot_u);
-                                double gam1 = (LOO && nd_cur) ? gam : vw.gamma(cur, tot_u, D1);
                                 if (k >= max_tail) {
-                                    p1_hi += prod1_hi * R1k;
-                                    prod1_hi *= gam1;
+                                    p1_hi += prod1_hi * Rk;
+                                    prod1_hi *= gam;
                                 } else {
-                                    u1_R[k] = R1k;
-                                    u1_b[k] = gam1;
+                                    u1_R[k] = Rk;
+                                    u1_b[k] = gam;
                                 }
                             }
                         }
@@ -3249,7 +3246,7 @@ struct AnyGramModel : ModelBase {
             uint32_t cs = z_al ? static_cast<uint32_t>(cstar_at<LOO>(vw, static_cast<LinkT>(k), dst_z, nd_z)) : 0u;
             uint32_t deg = 0;
             if (vw.len(cur) == static_cast<LinkT>(k)) {
-                const double* D = discounts_at(size_t(k) + 1 + shift);
+                const double* D = discounts_at(size_t(k) + 1);
                 auto ci = node_cont<Compact, LOO>(vw, ex, cur, k, D);
                 deg = ci.deg;
                 if (ci.tot > 0) {
@@ -4182,14 +4179,9 @@ ModelBase* fit_dispatch(const uint32_t* tokens, const uint32_t* lens, size_t n_d
         if (!overflow) return nullptr;
     }
     if (M < (1ULL << 32) - 64) {
-        bool overflow = false;
-        if (auto* m = fit_impl<uint64_t, uint32_t, uint32_t>(
-                tokens, lens, n_docs, vocab_size, order, m_prior, eps, n_threads, verbose,
-                trainer_mode, &overflow))
-            return m;
-        if (!overflow) return nullptr;
-        return fit_impl<uint64_t, U40, U40>(tokens, lens, n_docs, vocab_size, order, m_prior, eps,
-                                            n_threads, verbose, trainer_mode);
+        return fit_impl<uint64_t, uint32_t, uint32_t>(
+            tokens, lens, n_docs, vocab_size, order, m_prior, eps, n_threads, verbose,
+            trainer_mode);
     }
     if (M < 11000000000ULL) {  // ~55 GB: S_rep ~ 0.30-0.35M almost always fits in uint32_t (< 2^32 - 1)
         bool overflow = false;
@@ -4235,7 +4227,8 @@ AG_API int ag_score_delete_words(void* handle, const uint32_t* tokens, const uin
                                  double* out_right, uint64_t* out_counts) {
     auto* m = static_cast<ModelBase*>(handle);
     int32_t order = resolve_query_order(m, query_order, n_threads);
-    if (order < 0 || !std::isfinite(loo_threshold) || loo_threshold > 1.0) return -1;
+    if (!m || m->order == 1 || order < 0 || !std::isfinite(loo_threshold) || loo_threshold > 1.0)
+        return -1;
     if (n_cands == 0) return 0;
     return m->score_delete_words(tokens, lens, n_docs, cand_w, split_toks, split_offs, n_cands,
                                  order, loo_threshold, clamp_threads(n_threads), out_left,
@@ -4323,7 +4316,9 @@ AG_API double ag_score_loo(void* handle, const uint32_t* tokens, const uint32_t*
                            double* out_bits) {
     auto* m = static_cast<ModelBase*>(handle);
     int32_t order = resolve_query_order(m, query_order, n_threads);
-    if (order < 0 || !std::isfinite(loo_threshold) || loo_threshold > 1.0) return -1.0;
+    if (!m || (loo_threshold >= 0.0 && m->order == 1) || order < 0 ||
+        !std::isfinite(loo_threshold) || loo_threshold > 1.0)
+        return -1.0;
     return m->score_tokens(tokens, lens, n_docs, order, loo_threshold, clamp_threads(n_threads),
                            out_bits);
 }

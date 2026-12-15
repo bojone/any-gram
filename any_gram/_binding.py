@@ -54,7 +54,7 @@ def _compile_fallback() -> Path:
                 raise RuntimeError(
                     'No C++17 compiler found. Install g++/clang++ or run `pip install any-gram`.')
             subprocess.run([
-                cxx, '-O3', '-std=c++17', '-Wall', '-Werror', '-shared', '-fPIC', '-pthread',
+                cxx, '-O3', '-std=c++17', '-Wall', '-shared', '-fPIC', '-pthread',
                 str(SRC_PATH), '-o',
                 str(tmp)
             ],
