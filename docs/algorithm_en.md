@@ -178,7 +178,7 @@ Dividing by the maximum avoids floating-point overflow while keeping real-valued
 Index the three discount bins by $`r \in \{1, 2, 3\}`$ ($`D_{k,3} \equiv D_{k,3+}`$), whose effective sample size in Chen & Goodman is $`n_{k, r+1} \in \{n_{k,2}, n_{k,3}, n_{k,4}\}`$. For every backoff order $`k \ge 2`$:
 
 $$
-D_{k,r}^{\mathrm{shr}} = \Pi_{[0,\,r]}\!\left( \frac{n_{k,r+1}}{n_{k,r+1} + m}\, D_{k,r}^{\mathrm{CG}} + \frac{m}{n_{k,r+1} + m}\, \bar{D}_r \right) \qquad (r \in \{1, 2, 3\})
+D_{k,r}^{\mathrm{shr}} = \Pi_{[0,\,r]}\left( \frac{n_{k,r+1}}{n_{k,r+1} + m}\, D_{k,r}^{\mathrm{CG}} + \frac{m}{n_{k,r+1} + m}\, \bar{D}_r \right) \qquad (r \in \{1, 2, 3\})
 $$
 
 where $`\Pi_{[0,r]}(x) = \min(r, \max(0, x))`$ clips to $`[0, r]`$ and $`m > 0`$ is the prior strength (default $`m = 10^5`$).
@@ -198,7 +198,7 @@ With zero extra hyperparameters, this simultaneously guarantees:
 3. When querying a finite order $`n \ge 2`$, the top-level raw-count ($`c`$) histogram undergoes the exact same shrinkage formula to produce $`D_{n,r}^{\mathrm{raw,shr}}`$ and is likewise capped at the global prior:
 
 $$
-\hat{D}_{n,r}^{\mathrm{raw}} = \min\!\left(\bar{D}_r,\; D_{n,r}^{\mathrm{raw,shr}}\right) \qquad (r \in \{1, 2, 3\})
+\hat{D}_{n,r}^{\mathrm{raw}} = \min\left(\bar{D}_r,\; D_{n,r}^{\mathrm{raw,shr}}\right) \qquad (r \in \{1, 2, 3\})
 $$
 
 **Key properties**:
@@ -286,7 +286,7 @@ $$
    - If $`a < b`$ ($`\ge 2`$ leaves), order-preservation of $`\mathrm{LF}(w, \cdot)`$ implies that the leftmost and rightmost leaves of the target subtree are $`\mathrm{LF}(w, a)`$ and $`\mathrm{LF}(w, b)`$, whose **lowest common ancestor (LCA)** equals the LCA of the entire leaf set:
 
 $$
-\mathrm{dst} = \mathrm{LCA}_{\mathrm{ST}(T^R)}\!\Big(\mathrm{parent}\big(\mathrm{LF}(w, a)\big),\; \mathrm{parent}\big(\mathrm{LF}(w, b)\big)\Big)
+\mathrm{dst} = \mathrm{LCA}_{\mathrm{ST}(T^R)}\Big(\mathrm{parent}\big(\mathrm{LF}(w, a)\big),\; \mathrm{parent}\big(\mathrm{LF}(w, b)\big)\Big)
 $$
 
 Since each token $`w`$ has an independent virtual tree and natural corpora have average $`\mathrm{ST}(T^R)`$ depth ~3.5–4.5 (max ~150–220), a zero-memory 3-line direct-climb LCA generates all $`E_{\mathrm{rep}}`$ edges lock-free across all CPU cores; only pathological deep trees (depth exceeding $`512`$) fall back to **Heavy-Light Decomposition (HLD)** for strict $`O(\log S_{\mathrm{rep}})`$ worst-case bounds.
@@ -335,7 +335,7 @@ $$
 To prevent floating-point underflow on very long products, the implementation caches both 32-entry block-local prefix products and high-precision log-prefix sums $`A(t) = \sum_{j=1}^{t} \log d_j`$: intra-block intervals divide two cached products, while cross-block or tiny products use
 
 $$
-\prod_{j=a}^{b} d_j = \exp\!\big(A(b) - A(a - 1)\big)
+\prod_{j=a}^{b} d_j = \exp\big(A(b) - A(a - 1)\big)
 $$
 
 extending linearly with slope $`\log \bar{D}_1`$ beyond $`J`$.
@@ -472,7 +472,7 @@ $$
 - **Continuation layers & hypergeometric overlap estimation**: When merging two left-neighbor sets of sizes $`c_1, c_2`$ inside a parent context with left-neighbor bound $`L_{\mathrm{par}}`$ ($`c^\ast(s)`$ for non-empty $`s`$, or active vocabulary size $`V_{\mathrm{active}}`$ for $`s = \varepsilon`$), overlap is estimated by
 
 $$
-c_{\cap} = \mathrm{round}\!\left(\frac{c_1 c_2}{\max(L_{\mathrm{par}},\, c_1,\, c_2,\, 1)}\right) \in [0,\, \min(c_1, c_2)]
+c_{\cap} = \mathrm{round}\left(\frac{c_1 c_2}{\max(L_{\mathrm{par}},\, c_1,\, c_2,\, 1)}\right) \in [0,\, \min(c_1, c_2)]
 $$
 
   - **$`j = 0`$ (merging outgoing edges $`a_0`$ and $`w`$)** — $`c^{\ast\prime}(s\cdot a_0) = c_a + c_w - c_{\cap}`$, $`T'(s) = T(s) - c_{\cap}`$, and $`\mathrm{sd}' = \mathrm{sd} - D(c_a) - D(c_w) + D(c^{\ast\prime})`$, preserving exact local normalization; on non-maximal telescoping intervals ($`L_{\mathrm{par}} = 1`$), effective degree decrements by $`1`$ when both $`a_0`$ and $`w`$ are alive;

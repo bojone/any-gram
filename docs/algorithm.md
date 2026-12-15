@@ -180,7 +180,7 @@ $$
 统一用整数 $`r \in \{1, 2, 3\}`$ 索引三个折扣档（约定 $`r = 3`$ 对应 $`3+`$ 档，即 $`D_{k,3} \equiv D_{k,3+}`$）。注意在 Chen & Goodman 公式中，决定第 $`r`$ 档折扣可靠性的关键分母/样本量是 $`n_{k, r+1} \in \{n_{k,2}, n_{k,3}, n_{k,4}\}`$。对任意回退阶数 $`k \ge 2`$，定义经验贝叶斯收缩折扣为
 
 $$
-D_{k,r}^{\mathrm{shr}} = \Pi_{[0,\,r]}\!\left( \frac{n_{k,r+1}}{n_{k,r+1} + m}\, D_{k,r}^{\mathrm{CG}} + \frac{m}{n_{k,r+1} + m}\, \bar{D}_r \right) \qquad (r \in \{1, 2, 3\})
+D_{k,r}^{\mathrm{shr}} = \Pi_{[0,\,r]}\left( \frac{n_{k,r+1}}{n_{k,r+1} + m}\, D_{k,r}^{\mathrm{CG}} + \frac{m}{n_{k,r+1} + m}\, \bar{D}_r \right) \qquad (r \in \{1, 2, 3\})
 $$
 
 其中 $`\Pi_{[0,r]}(x) = \min(r, \max(0, x))`$ 将结果截断在合法区间 $`[0, r]`$ 内，$`m > 0`$ 为先验强度超参数（默认 $`m = 10^5`$）。样本充足（$`n_{k,r+1} \gg m`$）时权重接近 $`1`$、保留本阶估计；样本枯竭（$`n_{k,r+1} \to 0`$）时平滑退回全局先验 $`\bar{D}_r`$。
@@ -200,7 +200,7 @@ $$
 3. 查询有限阶 $`n \ge 2`$ 的顶层时，对第 $`n`$ 阶原始频次 $`c`$ 的直方图套用完全相同的收缩公式得到 $`D_{n,r}^{\mathrm{raw,shr}}`$，并同样以全局先验为上界，得到顶层折扣：
 
 $$
-\hat{D}_{n,r}^{\mathrm{raw}} = \min\!\left(\bar{D}_r,\; D_{n,r}^{\mathrm{raw,shr}}\right) \qquad (r \in \{1, 2, 3\})
+\hat{D}_{n,r}^{\mathrm{raw}} = \min\left(\bar{D}_r,\; D_{n,r}^{\mathrm{raw,shr}}\right) \qquad (r \in \{1, 2, 3\})
 $$
 
 **核心理论性质总结**：
@@ -295,7 +295,7 @@ $$
    - 若 $`a < b`$（$`\ge 2`$ 片叶子）：由于 $`\mathrm{LF}(w, \cdot)`$ 严格保序，目标子树覆盖的全部叶子在 $`\mathrm{SA}_R`$ 中的最小与最大排名恰好是 $`\mathrm{LF}(w, a)`$ 与 $`\mathrm{LF}(w, b)`$。在任何有序树中，一组叶子的**最近公共祖先（LCA）**恒等于最左和最右两片叶子的 LCA：
 
 $$
-\mathrm{dst} = \mathrm{LCA}_{\mathrm{ST}(T^R)}\!\Big(\mathrm{parent}\big(\mathrm{LF}(w, a)\big),\; \mathrm{parent}\big(\mathrm{LF}(w, b)\big)\Big)
+\mathrm{dst} = \mathrm{LCA}_{\mathrm{ST}(T^R)}\Big(\mathrm{parent}\big(\mathrm{LF}(w, a)\big),\; \mathrm{parent}\big(\mathrm{LF}(w, b)\big)\Big)
 $$
 
 因为每个词 $`w`$ 的虚树完全独立，多线程可以无锁并行处理全部词桶。在真实自然语料中，$`\mathrm{ST}(T^R)`$ 的平均深度仅 ~3.5～4.5（最大 ~150～220），所以算 `LCA` 默认只需 3 行沿父节点直爬的代码（零额外内存）；仅当遇到极端人工重复串（树深超过 $`512`$）时，才自动启用**重链剖分（HLD）**保证 $`O(\log S_{\mathrm{rep}})`$ 的最坏查询复杂度。
@@ -348,7 +348,7 @@ $$
 为了防止长连乘在浮点数下溢为 $`0`$，实现上同时缓存每 32 项重置一次的分块前缀积与高精度对数前缀和 $`A(t) = \sum_{j=1}^{t} \log d_j`$：同一 32 项块内直接做一次除法；跨块或乘积极小时用
 
 $$
-\prod_{j=a}^{b} d_j = \exp\!\big(A(b) - A(a - 1)\big)
+\prod_{j=a}^{b} d_j = \exp\big(A(b) - A(a - 1)\big)
 $$
 
 超出证据边界 $`J`$ 的部分按常数斜率 $`\log \bar{D}_1`$ 线性延伸，无需存储无限长数组，查询严格为 $`O(1)`$。
@@ -485,7 +485,7 @@ $$
 - **非顶层延续计数层与超几何交集估计**：合并两支左邻集合（大小分别为 $`c_1, c_2`$，父上下文左邻上界为 $`L_{\mathrm{par}}`$：非空 $`s`$ 取 $`c^\ast(s)`$，$`s = \varepsilon`$ 取活跃词表大小 $`V_{\mathrm{active}}`$）时，用超几何交集期望估计重合左邻数
 
 $$
-c_{\cap} = \mathrm{round}\!\left(\frac{c_1 c_2}{\max(L_{\mathrm{par}},\, c_1,\, c_2,\, 1)}\right) \in [0,\, \min(c_1, c_2)]
+c_{\cap} = \mathrm{round}\left(\frac{c_1 c_2}{\max(L_{\mathrm{par}},\, c_1,\, c_2,\, 1)}\right) \in [0,\, \min(c_1, c_2)]
 $$
 
   - **$`j = 0`$（合并出边 $`a_0`$ 与 $`w`$）**：$`c^{\ast\prime}(s\cdot a_0) = c_a + c_w - c_{\cap}`$，总分母同步扣减重叠 $`T'(s) = T(s) - c_{\cap}`$，折扣和同步变为 $`\mathrm{sd}' = \mathrm{sd} - D(c_a) - D(c_w) + D(c^{\ast\prime})`$，严格保持局部概率和为 $`1`$；在非最长望远镜区间内（$`L_{\mathrm{par}} = 1`$），若 $`a_0`$ 与 $`w`$ 均存活则有效出度减 $`1`$；
