@@ -12,7 +12,7 @@ AnyGram(order='inf', m_prior=1e5, eps=1e-4, n_threads=32, verbose=False)
 | :--- | :--- | :--- |
 | `order` | `'inf'` | 模型阶数 $`n \ge 1`$；`'inf'`（默认，亦兼容 `math.inf` 或 `None`）表示无界模型（$`n \to \infty`$）。训练 `'inf'` 模型后可在任意有限阶 $`n`$ 上直接打分。 |
 | `m_prior` | `1e5` | 经验贝叶斯先验强度：控制各阶 Chen & Goodman 折扣向全语料共享先验 $`\bar{D}`$ 收缩的力度。 |
-| `eps` | `1e-4` | 底层一元分布对未登录 token 的加性平滑系数。 |
+| `eps` | `1e-4` | 底层 1 阶分布对未登录 token 的加性平滑系数。 |
 | `n_threads` | `32` | 构建与打分的 C++ 工作线程数（结果与线程数严格无关）。 |
 | `verbose` | `False` | 训练时向标准错误输出各构建阶段的完成耗时。 |
 
@@ -20,7 +20,7 @@ AnyGram(order='inf', m_prior=1e5, eps=1e-4, n_threads=32, verbose=False)
 
 | 接口 | 说明 |
 | :--- | :--- |
-| `fit(docs, vocab_size=None, compact=True)` | 在语料上训练模型并返回 `self`。`docs` 支持嵌套列表、二维 NumPy 数组或零拷贝 `(flat_uint32, lens_uint32)`；`compact=False` 跳过紧凑编码直建内存平铺 `FlatNode` 视图（可随时再 `save()`）。 |
+| `fit(docs, vocab_size=None, compact=True)` | 在语料上训练模型并返回 `self`。`docs` 支持嵌套列表、二维 NumPy 数组或零拷贝 `(flat_uint32, lens_uint32)`；`compact=False` 跳过紧凑编码直建内存平铺视图（可随时再 `save()`）。 |
 | `score(docs, order=None, loo=-1.0)` | 返回 `(total_bits, total_tokens)`，即 $`-\sum \log_2 P(w_i \mid w_{ < i })`$ 与总 token 数；`order=None` 沿用训练阶，`loo < 0` 关闭，`[0, 1]` 为留一重叠率阈值。 |
 | `scores(docs, order=None, loo=-1.0)` | 返回 `list[np.ndarray]`，每篇文档一个 `float64` 逐 token 比特数（$`-\log_2 P`$）数组，求和严格等于 `score()` 的总比特数。 |
 | `ppl(docs, order=None, loo=-1.0)` | 返回逐 token 困惑度 $`2^{\text{total\_bits} / \text{total\_tokens}}`$。 |
@@ -28,7 +28,7 @@ AnyGram(order='inf', m_prior=1e5, eps=1e-4, n_threads=32, verbose=False)
 | `score_delete_words(docs, splits, order=None, loo=1.0)` | 一阶微扰评估将每个候选词 $`w`$ 全局替换为 $`(a_0, \dots, a_{k-1})`$（$`k \ge 2`$）的 $`n`$ 阶 NLL 变化，`loo` 口径与 `score()` 统一（默认 `1.0`，负数关闭，`[0, 1]` 为重叠率阈值），返回 `(left_gain, right_gain, counts)`（删除损失为 `-(left_gain + right_gain)`）。 |
 | `next_probs(prefix=(), order=None)` | 返回给定 `prefix`（可为空）的精确下一词分布 `float64[V]`（归一化，浮点求和与 `1` 的误差约 $`10^{-16}`$）。 |
 | `generate(prefix=(), max_tokens=64, order=None, temperature=1.0, eos_token=None, seed=None)` | 自回归采样最多 `max_tokens` 个新 token ID（`temperature=0` 为贪心）。 |
-| `save(path)` / `AnyGram.load(path, n_threads=32, unpack=False)` | 保存或零拷贝 `mmap` 加载 `.agm`（`ANYGRAM1`）；`unpack=True` 展开为平铺 `FlatNode`。 |
+| `save(path)` / `AnyGram.load(path, n_threads=32, unpack=False)` | 保存或零拷贝 `mmap` 加载 `.agm`（`ANYGRAM1`）；`unpack=True` 展开为内存平铺视图以获得更高打分吞吐。 |
 | `free()` / `with AnyGram.load(...) as lm:` | 显式释放底层 C++ 内存与 `mmap` 句柄（也支持上下文管理器自动释放）。 |
 | `order` / `vocab_size` / `global_discount` | 只读属性：训练阶数（`'inf'` 或整数）、词表大小、全局先验折扣三元组 $`(\bar{D}_1, \bar{D}_2, \bar{D}_3)`$。 |
 
@@ -86,7 +86,7 @@ eval_closest_bpb = lm.bpb(test_docs, test_byte_lens, order='inf', loo=0)
 | $`0 < \tau < 1`$（如 `0.5`） | 来源未知、可能混有近重复的测试集 | 计算待测文档 $`d`$ 与各训练文档 $`d'`$ 的**唯一匹配区间并集覆盖率** $`\mathrm{overlap}(d, d') \in [0, 1]`$；当最大覆盖率 $`\ge \tau`$ 时动态扣减最相近的训练文档 $`d^\ast`$，干净文档自动走标准打分。 |
 | `0` / `0.0` | 最严防污染探针 | 只要存在任意唯一叶子命中（$`\mathrm{overlap} > 0`$），**总是**扣减最相近的那篇训练文档 $`d^\ast`$。 |
 
-300 MB 开源语料（32 线程，`unpack=True`）上，`loo=1` 在训练集上吞吐约 **85～106 MB/s**（全量 300 MB 留一约 3～3.5 秒）、在干净测试集上约 **141～171 MB/s**（干净中文/英文 BPB 变动均为 `0.0000`）；`loo=0.5` 在训练集上约 **82～95 MB/s**、在测试集上约 **121～151 MB/s**，可将 90%～100% 近重复污染样本拉回正常留出水平（98% 重合从 `0.3631` 恢复至 `1.6229`），干净中文 / 英文变动仅 `+0.002`～`+0.005`。
+300 MB 开源语料（32 线程，内存平铺视图 `compact=False`）上，`loo=1` 在训练集上吞吐达 **218 MB/s**（全量 300 MB 留一仅 1.38 s；64 线程达 **407 MB/s**）、在干净测试集上达 **580 MB/s**（基本追平关闭 LOO，干净中文/英文 BPB 变动均为 `0.0000`）；`loo=0.5` 在干净测试集上达 **498 MB/s**，可将 90%～100% 近重复污染样本拉回正常留出水平（98% 重合从 `0.3631` 恢复至 `1.6229`），干净中文 / 英文变动仅 `+0.002`～`+0.005`。
 
 两点边界说明：(1) 所有频次、$`c^\ast`$ 与回退权重均精确动态扣减，仅全局折扣 $`\hat{D}_k`$ 固定为全语料估计值（若连折扣一起重估，差异为单篇文档长度占比 $`O(L_d / N)`$）；(2) 防污染模式每次至多扣减重合度最高的一篇训练文档，且依赖全语料唯一匹配（`occ == 1`）定位重合片段，数学细节见[算法文档 §5](algorithm.md#5-单模型零重训文档级留一法loo与防污染打分)。
 
@@ -133,7 +133,7 @@ lm3 = AnyGram.load('model.agm', n_threads=32, unpack=True)  # 内存充裕时展
 
 ### 内存占用与大规模语料
 
-无界模型（`order='inf'`）的索引与语料 token 数 $`N`$ 成正比。记拼接分隔符后的语料流总长为 $`M = N + D + 1`$（$`D`$ 为文档数），构建引擎按字段实际值域自动分四档平滑升宽（位置 `PosT`、状态 `StateT`、边偏移 `EdgeT` 独立选用 4 B `uint32_t` 或 5 B 字节对齐 `U40`，消除 32→64 位陡跳）：0～10 GB（$`M < 2^{31}`$）约 **37～40 B/token**、10～20 GB（$`M < 2^{32}`$）约 **38.2 B/token**、20～60 GB（$`S_{\mathrm{rep}} < 2^{32} - 1`$）约 **38.5～39.7 B/token**、60 GB～5 TB（$`M < 2^{40}`$）约 **40.3～41.6 B/token**；无损紧凑 `ANYGRAM1` 模型体积仅 **12.4～16.9 B/token**，单机可轻松支持数十～上百 GB 级语料：
+无界模型（`order='inf'`）的索引与语料 token 数 $`N`$ 近似线性增长。构建引擎按语料规模自适应分档选择索引位宽，0 GB～5 TB 全程峰值内存平稳保持在 **37～42 B/token**；无损紧凑 `ANYGRAM1` 模型体积仅 **12.4～16.9 B/token**，单机可轻松支持数十～上百 GB 级语料：
 
 | 语料规模 | Token 数 | 峰值内存 | 模型体积 | 耗时 |
 | :--- | ---: | ---: | ---: | ---: |
@@ -151,4 +151,4 @@ lm3 = AnyGram.load('model.agm', n_threads=32, unpack=True)  # 内存充裕时展
 
 - **文档边界与 EOS**：每篇文档独立建模（句首视为 `<s>`，上文不跨文档），打分不计句尾 `</s>`。若希望建模自然停机 EOS（用于完整 $`\mathcal{V}^\ast`$ 分布或生成停机），只需由分词器/数据层将 `<eos>` 作为词表内普通 token 追加到每篇文档末尾，采样时传入 `eos_token=eos_id` 即可。
 - **Token ID 范围**：必须为非负整数且 `< vocab_size`（支持最大词表 $`V < 2^{23}`$，约 838 万）；建议传入连续编号的词表 ID。使用 `(flat, lens)` 零拷贝接口时须满足 `lens.sum() == len(flat)`。
-- **线程安全**：单个模型句柄**不是线程安全的**——有限阶查询会按需重建该句柄的顶层回退权重缓存 `top_vals`，请勿在多线程中并发调用同一对象（尤其在不同 `order` 下）。多进程评测建议每个进程独立 `load()`（默认 `mmap` 模式下物理页由操作系统自动共享），单进程多阶评测建议按同一 `order` 批量打分。
+- **线程安全**：单个模型句柄**不是线程安全的**——有限阶查询会按需重建该句柄的顶层回退权重缓存，请勿在多线程中并发调用同一对象（尤其在不同 `order` 下）。多进程评测建议每个进程独立 `load()`（默认 `mmap` 模式下物理页由操作系统自动共享），单进程多阶评测建议按同一 `order` 批量打分。

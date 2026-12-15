@@ -7,7 +7,7 @@
 The 96M / 300M / 900M experiments use **publicly available open corpora** (Chinese Wikipedia, English Wikipedia, and permissively licensed GitHub code), mixed 1:1:1 by bytes at **96 MB / 300 MB / 900 MB**. Heldout test sets have **zero document-level SHA256 overlap** with training and match the training size per domain (32 / 100 / 300 MB each).
 
 - **Hardware**: Intel Xeon Platinum 8575C (192 vCPU), Python 3.12, Linux x86_64.
-- **Model**: any-gram uses the sole full-order Shrinkage-MKN algorithm (with the global prior as an upper bound on continuation discounts) and `ANYGRAM1` repeat-only storage. The other engines retain their recorded versions/configurations. Memory is in decimal GB; kernel KiB values are converted using 1024 bytes per KiB.
+- **Model**: `any-gram` uses the Shrinkage-MKN model with the `ANYGRAM1` succinct index format. Memory is reported in decimal GB (kernel KiB converted using 1024 bytes per KiB).
 - **Protocol**: Training runs in an isolated subprocess with kernel-tracked peak RSS. All engines consume the **exact same tokenized stream** (one document per line, `<s>` at start, `</s>` never charged during scoring).
 - **BPB (bits per byte, lower is better)**: $`-\frac{1}{N_{\mathrm{bytes}}} \sum_i \log_2 P(w_i \mid w_{ < i })`$, where $`w_i`$ is the $`i`$-th test token, $`w_{ < i }`$ its within-document prefix, and $`N_{\mathrm{bytes}}`$ the total UTF-8 byte length of the test set.
 
@@ -15,7 +15,7 @@ The 96M / 300M / 900M experiments use **publicly available open corpora** (Chine
 
 ## 2. Build Cost, Model Size & Scoring Throughput (single `order='inf'` fit per tokenizer)
 
-| Scale / Tokenizer | Fit + Save (s) ↓ | Peak RSS (GB) ↓ | Model Size (MB) ↓ | Load (ms) ↓ | 1T (MB/s) ↑ | 32T $`n=6`$ (MB/s) ↑ | 32T $`n=\infty`$ (MB/s) ↑ |
+| Scale / Tokenizer | Fit + Save (s) ↓ | Peak RSS (GB) ↓ | Model Size (MB) ↓ | Load (ms) ↓ | 1T (MB/s) ↑ | 32T $`n = 6`$ (MB/s) ↑ | 32T $`n = \infty`$ (MB/s) ↑ |
 | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
 | 96M / BytePiece 0.9.3 (L2R, 16k) | 1.4 | 1.08 | 320 | 3.2 | 16.9 | 281.9 | 284.9 |
 | 96M / BytePiece 0.9.3 (L2R, 50k) | 0.9 | 0.82 | 243 | 3.5 | 25.9 | 446.5 | 415.5 |
@@ -58,10 +58,10 @@ The 96M / 300M / 900M experiments use **publicly available open corpora** (Chine
 
 | Corpus / Tokenizer | Tokens | Fit (min) | Peak RSS (GB) | Model (GB) | BPB-1 | BPB-3 | BPB-6 | BPB-12 | BPB-inf |
 | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| ZH/EN/code 1:1:1 (9.92 GB) / BytePiece 0.8.2 (50k, Tier 0) | 2.06B | 1.4 | 76.2 | 28.4 | 2.8657 | 1.4084 | 1.1820 | 1.1675 | **1.1535** |
-| WuDao (30.0 GB) / BytePiece 0.9.2 (L2R, 20k, Tier 2) | 6.94B | 5.3 | 267.3 | 109.8 | 2.6890 | 1.7245 | 1.3247 | 1.3016 | **1.2786** |
+| ZH/EN/code 1:1:1 (9.92 GB) / BytePiece 0.8.2 (50k) | 2.06B | 1.4 | 76.2 | 28.4 | 2.8657 | 1.4084 | 1.1820 | 1.1675 | **1.1535** |
+| WuDao (30.0 GB) / BytePiece 0.9.2 (L2R, 20k) | 6.94B | 5.3 | 267.3 | 109.8 | 2.6890 | 1.7245 | 1.3247 | 1.3016 | **1.2786** |
 
-Both large-scale runs were freshly measured end-to-end on the current parallel engine (`ANYGRAM1`, 64 threads, `mmap` input; 10 GB runs in Tier 0 since $`M < 2^{31} - 64`$, 30 GB runs in Tier 2 with `PosT/EdgeT = U40, StateT = u32`; table shows pure fit time; saving to disk takes 28.6 s for 10 GB and 254.3 s for 30 GB, with `rel_err = 0.000e+00` against the saved reference models). Compared with the earlier serial bidirectional-SAM engine (47.0 min / 389.9 GB on 10 GB; 251.7 min / 1,255.5 GB on 30 GB), pure build time drops by **34–47×** and peak RSS drops by **79–80%** (holding virtually flat at **37.0–38.5 B/token** across 10 GB → 30 GB), while repeat-only `ANYGRAM1` shrinks file size by 58–67% vs the earlier full-state compact format. The 10 GB result uses the original 8 MB/domain slices immediately before training; nearby GitHub files share boilerplate and Wikipedia shards cluster topics. The 30 GB WuDao result uses 206 MB of disjoint heldout articles. WuDao is private and serves only as a scaling test, not an openly reproducible cross-engine benchmark.
+Both large-scale runs are end-to-end 64-thread measurements with `mmap` input (the table reports pure fit time; saving to disk takes 28.6 s for 10 GB and 254.3 s for 30 GB, with peak build memory holding flat at **37.0–38.5 B/token**). The 10 GB result uses the original 8 MB/domain slices immediately before training; nearby GitHub files share boilerplate and Wikipedia shards cluster topics. The 30 GB WuDao result uses 206 MB of disjoint heldout articles. WuDao is private and serves only as a scaling test, not an openly reproducible cross-engine benchmark.
 
 On post-train 16 MB SHA256-disjoint slices, the 10 GB model has BPB-3/6/inf of **1.1762 / 0.8087 / 0.7506** on code and **1.6903 / 1.6008 / 1.5971** on English. Chinese retains the original heldout slice because the full Chinese Wikipedia pool was used.
 

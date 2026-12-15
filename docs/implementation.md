@@ -60,9 +60,9 @@
    - 调用 `parallel_bucket_sort` 按右扩展词 $`w = T^R[\mathrm{SA}_R[i] - 1] - 1`$ 分桶得到 `bwt_off / bwt_pos`，随后立即释放反转流 $`T^R`$。
    - 真实语料上 $`\mathrm{ST}(T^R)`$ 平均深度仅 ~3.5～4.5、最大仅 ~150～220。当 `max_depth <= 512` 时直接跳过 HLD，采用零内存的 3 行直爬 `lca(u, v)`；仅当 `max_depth > 512`（极端病态重复串）时自动调用 `build_hld`（基于 `group_by_key` + BFS + 重儿子链）保证 $`O(\log S_{\mathrm{rep}})`$ 最坏界。
    - 按桶大小降序动态调度所有非空词桶，在 `build_weiner_links` 内跑两遍无锁并行虚树：Pass 1（`need_dst = false`）计度时完全跳过 `lf_of` 与目标 `lca`；前缀和得到 `edge_head` 后，Pass 2（`need_dst = true`）利用免 `ISA` 的保序 LF 映射将打包边散射至 `edge_td`，释放 `bwt_pos`；随后 `parallel_dynamic` 逐状态排序出边（`<= 32` 插入排序，更大 `std::sort`），并由 `b_off` 直接填充 `root_trans`。
-4. **全阶折扣、原始流、回退权重与一元分布（`estimate_discounts`）**：
+4. **全阶折扣、原始流、回退权重与 1 阶分布（`estimate_discounts`）**：
    - `estimate_discounts` 在 `S_rep` 与 `(sa, leaf_parent)` 上并行累加全阶 $`c^\ast`$ 直方图：为避免高并发原子争用，前 `hot = 256` 阶使用线程私有累加数组，更高长尾阶使用共享原子数组；再做后缀差分恢复单例计数 `n[0]`，池化估计 `D_glob`，收缩并取后缀最小值裁剪冗余尾部得到 `D_cont`，重建区间乘积缓存后**立即释放 `sa` 与 `leaf_parent`**（在写 `corpus` 与 `FlatNode` 之前释放峰值内存）。
-   - 多线程并行写出紧凑原始流 `corpus16` / `corpus32`；由 `root_trans` 一次扫出经验一元 `p_emp` 与 KN 续接一元 `p1`；随后在 `S_rep` 上单趟并行计算 `tot_cs` 与 `gamma_cont`（`compact=False` 训练视图模式直接融合写入 `FlatNode` 并立即释放 `link/len/occ/edge_head/cstar`，省去 `tot_cs / gamma_cont` 分配与二次拷贝）。
+   - 多线程并行写出紧凑原始流 `corpus16` / `corpus32`；由 `root_trans` 一次扫出经验 1 阶分布 `p_emp` 与 KN 续接 1 阶分布 `p1`；随后在 `S_rep` 上单趟并行计算 `tot_cs` 与 `gamma_cont`（`compact=False` 训练视图模式直接融合写入 `FlatNode` 并立即释放 `link/len/occ/edge_head/cstar`，省去 `tot_cs / gamma_cont` 分配与二次拷贝）。
 5. **原地紧凑化（`compact()`）**：
    - 并行构建 `gamma_idx / gamma_vals`、`link32` / `root32`（`build_slim32` 检查最大值是否落入 32 位）、4 张 `SparseU8`、`CompactCSR`；若满足 $`V < 65535`$ 且 $`S_{\mathrm{rep}} + M \le 2^{32}`$，`pack_edges6` 在原 8 字节 `edge_td` 缓冲区内顺序前向压成 6 字节边（Linux 下对尾部空闲页调用 `madvise(MADV_DONTNEED)` 及时归还物理页），最后释放全部构建期宽数组。
 
@@ -73,7 +73,7 @@
 - **共用状态机 `Cursor`**：维护 `(v_rep, l_rep, in_leaf, leaf_pos, l)`，提供 `leaf_next`、`apply_hits` 与 `advance`，被 `score_impl`、`fill_next_probs` 与 `sample_impl` 三者共用。处于唯一后缀时，匹配下一个词只需比对 `corpus[leaf_pos + 1] == w` 并递增游标；失配则直接回退到影子状态 `v_rep`。
 - **批量打分（`ag_score` → `score_impl`）**：文档按长度降序，由 `parallel_dynamic`（普通模式每块 8 篇、LOO 每块 4 篇）并行打分后按文档顺序归约（跨线程数逐比特一致）。在 `S_rep` 上沿后缀链下行时，**每个祖先状态全程仅调用一次 `trans(cur, w)`**（同时完成最长串层 `cstar` 计算、非最长区间 `interval_product`、以及将首次命中的任意边与重复边记录到 `Hit{dst, rep, len, rep_len}`），并预取下一祖先的 `FlatNode`；打分循环结束直接调用 `st.apply_hits(...)` 推进状态，零重复查边。
 - **有限阶按需准备（`prepare_top_impl`）**：`resolve_query_order` 统一检查查询阶合法性并触发 `prepare_top(order)`。该函数仅扫 `S_rep` 统计覆盖长度 `order` 的频次直方图，用精确恒等式 $`n_1^{\mathrm{raw}}(n) = (M - n + 1) - \sum \mathrm{occ}[v]`$ 恢复单例数得到 `D_top`，再用 `RankBits top_idx` 稀疏构建覆盖长度 `order - 1` 的状态顶层回退权重 `top_vals`。
-- **单模型零重训文档级 LOO 与防污染打分（`ag_score_loo` → `score_impl` → `score_doc<Compact, LOO>` / `score_step<Compact, LOO>`）**：普通打分与 LOO 共用同一单步模板 `score_step<Compact, LOO>` 与 `Cursor::apply_hits<Compact, LOO>`，`LOO=false` 经 `if constexpr` 编译期裁剪为零额外分支的原生热循环。首次启用 LOO 时惰性一次统计 `loo_total_tokens` 与 `loo_tot_c1`（不改 `.agm` 格式）。每个工作线程跨文档复用 `ExclTable`（统一开放寻址表 `FlatMap<K>` 替代每文档 `std::unordered_map` 堆分配，POD `ExclNode` 内联首条后继边 `tok0 / cnt0` 并配扁平边池 `std::vector<ExclEdge>`）：若待评集合经并行切片校验完全匹配训练流 `SEP · d_0 · SEP · ... · SEP`，则跳过逐文档匹配并由全部文档字典序邻居 LCP 一次给出句首唯一位置 `leaf_from`；否则先调 `find_exact_doc` 检查 `SEP · d · SEP`（顺带记录 `leaf_from`），未命中再调 `find_matched_doc` 维护每候选文档 `last_end` 在 $`O(1)`$/步内累加唯一匹配区间 `[i - st.l + 1, i]` 的并集覆盖长度，当 `best.cnt > 0 && best.cnt >= threshold * L` 时定位对应训练文档。随后 `build_excl_table` 仅在每个位置记录代表状态 `st.v_rep`，再在诱导后缀链接树上按 Kahn 拓扑队列自底向上 $`O(|T|)`$ 聚合得到全部祖先状态的 `occ_e / eff_e / next_e / d_cstar`（同时直接沿缓存的局部 `parent[vi]` 传播 `eff_e` 与 `d_cstar`）。打分主循环对每个祖先状态仅查一次排除表，通过 `alive_dst` / `cstar_at` 过滤失效态并由 `ensure_cont_cache` / `top_gamma_loo` 惰性差分更新回退权重（`disc_of(0) = 0`）。300 MB 语料 32 线程 `unpack=True` 实测吞吐：`loo=1` 训练集 **160～167 MB/s**（全量留一约 1.8 秒）、测试集 **183～186 MB/s**；`loo=0.5` 训练集 **162～163 MB/s**、测试集 **174～176 MB/s**。越界 token 通过独立的 `std::atomic<int> bad_tok` 上报（不复用 `doc_bits` 负值哨兵），逐 token 比特数钳制下界 `0.0`，避免 $`V = 1`$ 等退化词表下 `p = 1 + 1 ulp` 产生负比特。
+- **单模型零重训文档级 LOO 与防污染打分（`ag_score_loo` → `score_impl` → `score_doc<Compact, LOO>` / `score_step<Compact, LOO>`）**：普通打分与 LOO 共用同一单步模板 `score_step<Compact, LOO>` 与 `Cursor::apply_hits<Compact, LOO>`，`LOO=false` 经 `if constexpr` 编译期裁剪为零额外分支的原生热循环。首次启用 LOO 时惰性一次统计 `loo_total_tokens` 与 `loo_tot_c1`（不改 `.agm` 格式）。每个工作线程跨文档复用 `ExclTable`（统一开放寻址表 `FlatMap<K>` 替代每文档 `std::unordered_map` 堆分配，POD `ExclNode` 内联首条后继边 `tok0 / cnt0` 并配扁平边池 `std::vector<ExclEdge>`）：若待评集合经并行切片校验完全匹配训练流 `SEP · d_0 · SEP · ... · SEP`，则跳过逐文档匹配并由全部文档字典序邻居 LCP 一次给出句首唯一位置 `leaf_from`；否则先调 `find_exact_doc` 检查 `SEP · d · SEP`（顺带记录 `leaf_from`），未命中再调 `find_matched_doc` 维护每候选文档 `last_end` 在 $`O(1)`$/步内累加唯一匹配区间 `[i - st.l + 1, i]` 的并集覆盖长度，当 `best.cnt > 0 && best.cnt >= threshold * L` 时定位对应训练文档。随后 `build_excl_table` 仅在每个位置记录代表状态 `st.v_rep`，再在诱导后缀链接树上按 Kahn 拓扑队列自底向上 $`O(|T|)`$ 聚合得到全部祖先状态的 `occ_e / eff_e / next_e / d_cstar`（同时直接沿缓存的局部 `parent[vi]` 传播 `eff_e` 与 `d_cstar`）。打分主循环对每个祖先状态仅查一次排除表，通过 `alive_dst` / `cstar_at` 过滤失效态并由 `ensure_cont_cache` / `top_gamma_loo` 惰性差分更新回退权重（`disc_of(0) = 0`）。300 MB 语料 32 线程 `compact=False` 实测吞吐：`loo=1` 训练集 **218 MB/s**（1.38 s 完成全量留一；64 线程 **407 MB/s**）、干净测试集 **580 MB/s**（追平关闭 LOO），`loo=0.5` 干净测试集 **498 MB/s**。越界 token 通过独立的 `std::atomic<int> bad_tok` 上报（不复用 `doc_bits` 负值哨兵），逐 token 比特数钳制下界 `0.0`，避免 $`V = 1`$ 等退化词表下 `p = 1 + 1 ulp` 产生负比特。
 - **精确分布与自回归采样（`ag_next_probs` / `ag_generate` → `sample_impl`）**：合并为单一虚接口 `ModelBase::sample` 与单一 `sample_impl`：推进 `prefix` 后，若 `out_probs != nullptr` 则调用 `fill_next_probs`（沿后缀链稀疏累加全部非 `SEP` 出边并叠加 `prod * p1[w]`）输出归一化的 `float64[V]`（浮点求和与 1 的误差约 $`10^{-16}`$）；否则循环 `max_tokens` 步，支持贪心（`temperature=0`）、原分布（`temperature=1`）或按 `pow(p / pmax, 1/T)` 数值稳定温度缩放后以 `SplitMix64` PRNG 确定性采样，命中 `eos_token` 提前返回。
 
 ---
@@ -90,7 +90,7 @@
 | `8..11` | `uint32_t` | `V` | 词表大小（$`1 \le V < 2^{23}`$） |
 | `12..15` | `int32_t` | `order` | 训练阶数（`0` 表示 `'inf'`，$`\ge 1`$ 表示有限阶） |
 | `16..23` | `double` | `m_prior` | 经验贝叶斯先验强度 |
-| `24..31` | `double` | `eps` | 一元基分布平滑系数 |
+| `24..31` | `double` | `eps` | 1 阶基分布平滑系数 |
 | `32..55` | `double[3]` | `D_glob` | 全局共享先验折扣 $`(\bar{D}_1, \bar{D}_2, \bar{D}_3)`$ |
 | `56..59` | `uint32_t` | `flags` | 位 0：`0` = 32 位索引（`uint32_t`），`1` = 64 位索引（`uint64_t`） |
 | `60..63` | `uint32_t` | `reserved` | 保留字段（固定为 `0`） |
@@ -101,17 +101,17 @@
 | ---: | :--- | :--- | :--- |
 | 0 | `layout` | `uint8_t[8]` | 4 个自适应宽度字节：`[link_w, root_w, edge_w, corpus_w, 0, 0, 0, 0]`（取值为 `4/8`, `4/8`, `6/8`, `2/4`） |
 | 1 | `link` | `link_w` | `link_w == 4` 时存 `uint32_t(link[v] + 1)`，否则存 `LinkT`（长度 $`S_{\mathrm{rep}}`$） |
-| 2–4 | `len_c.{main, ov_idx, ov_val}` | `1 / 8 / sizeof(LinkT)` | `SparseU8` 编码的状态长度 |
+| 2～4 | `len_c.{main, ov_idx, ov_val}` | `1 / 8 / sizeof(LinkT)` | `SparseU8` 编码的状态长度 |
 | 5 | `root_trans` | `root_w` | 根转移表（长度 $`V + 1`$） |
-| 6–8 | `occ_c.{main, ov_idx, ov_val}` | `1 / 8 / sizeof(IdxT)` | `SparseU8` 编码的原始出现次数 |
-| 9–12 | `csr.{blk_off, local, heavy_blk, heavy_off}` | `8 / 2 / 8 / 8` | `CompactCSR` 出边偏移表 |
+| 6～8 | `occ_c.{main, ov_idx, ov_val}` | `1 / 8 / sizeof(IdxT)` | `SparseU8` 编码的原始出现次数 |
+| 9～12 | `csr.{blk_off, local, heavy_blk, heavy_off}` | `8 / 2 / 8 / 8` | `CompactCSR` 出边偏移表 |
 | 13 | `edge` | `6`（按字节）或 `8` | 6 字节 `(uint16_t tok, uint32_t dst)` 或 8 字节打包 `uint64_t` |
-| 14–16 | `cstar_c.{main, ov_idx, ov_val}` | `1 / 8 / 4` | `SparseU8` 编码的左扩展种类数 $`c^\ast`$ |
-| 17–19 | `tot_cs_c.{main, ov_idx, ov_val}` | `1 / 8 / sizeof(IdxT)` | `SparseU8` 编码的文档内续接总和 $`\sum c^\ast`$ |
-| 20–22 | `gamma_idx.{bits, rb}`, `gamma_vals` | `8 / 24 / 8` | 约 16% 非闭式 `gamma_cont` 的 `RankBits` + 显式 `double` |
+| 14～16 | `cstar_c.{main, ov_idx, ov_val}` | `1 / 8 / 4` | `SparseU8` 编码的左扩展种类数 $`c^\ast`$ |
+| 17～19 | `tot_cs_c.{main, ov_idx, ov_val}` | `1 / 8 / sizeof(IdxT)` | `SparseU8` 编码的文档内续接总和 $`\sum c^\ast`$ |
+| 20～22 | `gamma_idx.{bits, rb}`, `gamma_vals` | `8 / 24 / 8` | 约 16% 非闭式 `gamma_cont` 的 `RankBits` + 显式 `double` |
 | 23 | `corpus` | `corpus_w` (`2` 或 `4`) | 原始拼接流 `SEP doc_0 SEP ... SEP`（长度 $`M`$） |
-| 24 | `p_emp` | `8` (`double`) | 经验一元分布（长度 $`V`$） |
-| 25 | `p1` | `8` (`double`) | KN 续接一元分布（长度 $`V`$） |
+| 24 | `p_emp` | `8` (`double`) | 经验 1 阶分布（长度 $`V`$） |
+| 25 | `p1` | `8` (`double`) | KN 续接 1 阶分布（长度 $`V`$） |
 | 26 | `D_cont` | `24` (`double[3]`) | 裁剪后的变长连续折扣表，末行必须等于头部 `D_glob` |
 
 ### 5.3 落盘流水线、加载校验与 `unpack`
@@ -143,20 +143,20 @@
 | 组件 | 当前大小 | 经验香农熵下界 | 冗余来源 |
 | :--- | ---: | ---: | :--- |
 | `edge6`（6 B/边，66.6M 边） | 399.5 MB | ~328 MB | 16b `tok`（实需 ~12.5b）+ 32b `dst`（实需 ~27b） |
-| `corpus16`（2 B/token） | 119.2 MB | ~94.8 MB | 16b 固定宽 vs unigram 熵 ~12.7b/token |
+| `corpus16`（2 B/token） | 119.2 MB | ~94.8 MB | 16b 固定宽 vs 1 阶熵 ~12.7b/token |
 | `link32`（4 B/状态，18.9M 状态） | 75.8 MB | ~57.3 MB | 32b 固定宽 vs 24.2b 信息量 |
 | 4 张 `SparseU8`（`len/occ/cstar/tot_cs`） | 85.3 MB | ~26.4 MB | 按字节对齐（8b）vs 小整数 1～3 分布（2～3b） |
 | `CompactCSR`（2.03 B/状态） | 38.6 MB | ~5.7 MB | 16b 块内偏移 vs 出度分布熵 ~2.4b/状态 |
 | `gamma_vals + RankBits` | 27.8 MB | ~25 MB | 仅存 ~16% 非闭式 `double`，几乎无冗余 |
-| **合计** | **747.2 MB (12.54 B/tok)** | **~510–537 MB (8.5–9.0 B/tok)** | **已达绝对熵下界的 ~1.39×** |
+| **合计** | **747.2 MB (12.54 B/tok)** | **~510～537 MB (8.5～9.0 B/tok)** | **已达绝对熵下界的 ~1.39×** |
 
-剩余约 28% 空间几乎全来自**字节对齐以换取零解压 `mmap` 随机访问**。若改用 bit-packed 位流或 Elias-Fano 编码，工程极限约 10.0–10.5 B/token，但会拖慢 `mmap` 查询并大幅增加代码复杂度；冷归档直接叠加 `zstd` 即可吸收这部分冗余。
+剩余约 28% 空间几乎全来自**字节对齐以换取零解压 `mmap` 随机访问**。若改用 bit-packed 位流或 Elias-Fano 编码，工程极限约 10.0～10.5 B/token，但会拖慢 `mmap` 查询并大幅增加代码复杂度；冷归档直接叠加 `zstd` 即可吸收这部分冗余。
 
 ### 7.2 训练峰值内存拆解（900M / 100k，166.7M tokens）
 
 - **分档平滑峰值**：**900M / 100k 为 6.69 GB（40.1 B/token）**（900M / 16k 为 **9.13 GB = 38.2 B/token**）；**10 GB / 50k（Tier 0）为 76.2 GB（37.0 B/token）**；**30 GB / 20k（Tier 2）实测为 267.3 GB（38.5 B/token）**（Tier 3 全 `U40` 亦仅 279.4 GB = 40.3 B/token）。
-- **峰值瞬时工作集**出现在 `build_weiner_links` 阶段：同时驻留 `sa` + `leaf_parent` + `bwt_pos` + `st_link/len/occ/cstar` + `edge_td` + `edge_head/deg_a` + 输入流 `tokens`（32 位合计 ~32.9 B/token，叠加多线程分配器缓存约 38–40 B/token）。
-- **理论与工程下界**：全内存并行构建的绝对下界约 **16–20 B/token**（32 位）；在不引入慢速 Wavelet Tree 的前提下，工程实用下界约 **24–28 B/token**（距当前约 1.4–1.6×）。要突破单机内存走向 TB 级语料，需转向外存分片构建（如外排后缀数组后按 `lcp == 0` 桶流式构建）。
+- **峰值瞬时工作集**出现在 `build_weiner_links` 阶段：同时驻留 `sa` + `leaf_parent` + `bwt_pos` + `st_link/len/occ/cstar` + `edge_td` + `edge_head/deg_a` + 输入流 `tokens`（32 位合计 ~32.9 B/token，叠加多线程分配器缓存约 38～40 B/token）。
+- **理论与工程下界**：全内存并行构建的绝对下界约 **16～20 B/token**（32 位）；在不引入慢速 Wavelet Tree 的前提下，工程实用下界约 **24～28 B/token**（距当前约 1.4～1.6×）。要突破单机内存走向 TB 级语料，需转向外存分片构建（如外排后缀数组后按 `lcp == 0` 桶流式构建）。
 
 ### 7.3 构建耗时五阶段实测（48 线程）
 
@@ -171,7 +171,7 @@
 
 ### 7.4 推理延迟的硬件物理下界
 
-900M（100k，模型 2.8 GB 远超 L3 缓存）下 `unpack=True` 单核吞吐 **16.9 MB/s（~3.15M tok/s ≈ 317 ns/tok）**，96M 下为 **~180 ns/tok**。每个 token 平均沿后缀链回退约 2.3–2.8 步，每步至少触发 1 次 `FlatNode`（32 B 单缓存行）与 1 次 `edge_td` 访存，在 GB 级工作集下约产生 2–3 次串行依赖的 L3 cache miss。对照 Xeon 8575C 单核随机 DRAM 延迟（~80–100 ns/miss），无损查表的物理下界约 **120–200 ns/tok**——当前推理速度已处于物理下界的 **1.15–1.5×** 以内，32 线程吞吐达 **273–447 MB/s**（51–93M tok/s）。
+900M（100k，模型 2.8 GB 远超 L3 缓存）下 `unpack=True` 单核吞吐 **16.9 MB/s（~3.15M tok/s ≈ 317 ns/tok）**，96M 下为 **~180 ns/tok**。每个 token 平均沿后缀链回退约 2.3～2.8 步，每步至少触发 1 次 `FlatNode`（32 B 单缓存行）与 1 次 `edge_td` 访存，在 GB 级工作集下约产生 2～3 次串行依赖的 L3 cache miss。对照 Xeon 8575C 单核随机 DRAM 延迟（~80～100 ns/miss），无损查表的物理下界约 **120～200 ns/tok**——当前推理速度已处于物理下界的 **1.15～1.5×** 以内，32 线程吞吐达 **273～447 MB/s**（51～93M tok/s）。
 
 ### 7.5 架构重构前后实测对照（串行双向 SAM → 全并行 SA + ST + 直爬 Weiner）
 
