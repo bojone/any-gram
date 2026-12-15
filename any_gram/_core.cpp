@@ -374,20 +374,46 @@ void shrink_discounts(const Counts1to4& counts, const double* prior, double stre
     }
 }
 
+// 5-byte unsigned 40-bit integer (range 0..2^40-1, ~1.1T) for smooth build-time memory above 2^32.
+// Byte-aligned (alignof == 1, sizeof == 5) so concurrent writes to adjacent array elements never race.
+struct U40 {
+    uint8_t b[5];
+    constexpr U40() : b{0, 0, 0, 0, 0} {}
+    inline U40(uint64_t v) {
+        uint32_t lo = static_cast<uint32_t>(v);
+        std::memcpy(b, &lo, 4);
+        b[4] = static_cast<uint8_t>(v >> 32);
+    }
+    inline operator uint64_t() const {
+        uint32_t lo;
+        std::memcpy(&lo, b, 4);
+        return uint64_t(lo) | (uint64_t(b[4]) << 32);
+    }
+    inline U40& operator+=(uint64_t d) { return *this = uint64_t(*this) + d; }
+    inline U40& operator++() { return *this = uint64_t(*this) + 1; }
+    inline U40 operator++(int) { U40 t = *this; ++*this; return t; }
+    inline U40& operator--() { return *this = uint64_t(*this) - 1; }
+    inline bool operator==(const U40& o) const { return uint64_t(*this) == uint64_t(o); }
+    inline bool operator!=(const U40& o) const { return uint64_t(*this) != uint64_t(o); }
+    inline bool operator<(const U40& o) const { return uint64_t(*this) < uint64_t(o); }
+    inline bool operator>(const U40& o) const { return uint64_t(*this) > uint64_t(o); }
+    inline bool operator<=(const U40& o) const { return uint64_t(*this) <= uint64_t(o); }
+    inline bool operator>=(const U40& o) const { return uint64_t(*this) >= uint64_t(o); }
+};
+static_assert(sizeof(U40) == 5 && alignof(U40) == 1 && std::is_trivially_copyable_v<U40>);
+
 // IdxT is uint32_t for corpora with M < 2^31 - 64 (up to ~2.1B tokens / ~10 GB text, with automatic
-// 64-bit fallback if E_rep > 2^32 - 1) and uint64_t beyond, so state IDs, edge offsets, and
-// occurrence counts never overflow on tens/hundreds of GB. Every outgoing edge is packed into a
-// single uint64_t as (tok << TOK_SHIFT) | dst (TOK_SHIFT = 32 or 40, supporting vocab_size < 2^23
-// and up to 2^40 states); lexicographic uint64_t sorting orders edges by token.
+// wider fallback if E_rep > 2^32 - 1) and uint64_t beyond; build-time arrays independently pick
+// uint32_t vs 5-byte U40 per field (PosT, StateT, EdgeT) so peak RSS grows smoothly up to 2^40.
+// Every outgoing edge packs into uint64_t as (tok << TOK_SHIFT) | dst (TOK_SHIFT = 32 or 40).
 template <typename IdxT>
 struct SAM {
     using LinkT = std::make_signed_t<IdxT>;
     static constexpr int TOK_SHIFT = sizeof(IdxT) == 4 ? 32 : 40;
     static constexpr uint64_t DST_MASK = (1ULL << TOK_SHIFT) - 1;
 
-    Vec<LinkT> link, len;
-    Vec<IdxT> occ;
-    Vec<IdxT> root_trans, edge_head;
+    Vec<LinkT> link;
+    Vec<IdxT> root_trans;
     Vec<uint64_t> edge_td;
 
     static inline uint32_t tok_of(uint64_t td) { return static_cast<uint32_t>(td >> TOK_SHIFT); }
@@ -626,12 +652,12 @@ void group_by_key(size_t n, size_t n_buckets, KeyFn key_of, std::vector<IdxT>& h
         int64_t k = key_of(v);
         if (k >= 0) ++head[static_cast<size_t>(k) + 1];
     }
-    for (size_t b = 1; b <= n_buckets; ++b) head[b] += head[b - 1];
+    for (size_t b = 1; b <= n_buckets; ++b) head[b] += static_cast<uint64_t>(head[b - 1]);
     arr.resize(static_cast<size_t>(head[n_buckets]));
     std::vector<IdxT> cur(head.begin(), head.end() - 1);
     for (size_t v = 1; v <= n; ++v) {
         int64_t k = key_of(v);
-        if (k >= 0) arr[cur[static_cast<size_t>(k)]++] = static_cast<IdxT>(v);
+        if (k >= 0) arr[static_cast<size_t>(cur[static_cast<size_t>(k)]++)] = static_cast<IdxT>(v);
     }
 }
 
@@ -650,22 +676,24 @@ void parallel_bucket_sort(size_t n, size_t n_buckets, int n_threads, KeyFn key_o
         }
     });
     off.assign(n_buckets + 1, 0);
-    IdxT acc = 0;
+    size_t acc = 0;
     for (size_t b = 0; b < n_buckets; ++b) {
-        off[b] = acc;
+        off[b] = static_cast<IdxT>(acc);
         for (int t = 0; t < nt; ++t) {
             IdxT& cell = cnt[size_t(t) * n_buckets + b];
-            IdxT v = cell; cell = acc; acc += v;
+            size_t v = static_cast<size_t>(cell);
+            cell = static_cast<IdxT>(acc);
+            acc += v;
         }
     }
-    off[n_buckets] = acc;
-    out.resize(static_cast<size_t>(acc));
+    off[n_buckets] = static_cast<IdxT>(acc);
+    out.resize(acc);
     IdxT* op = out.data();
     parallel_for(n, nt, [&](size_t lo, size_t hi, int t) {
         IdxT* c = cnt.data() + size_t(t) * n_buckets;
         for (size_t i = lo; i < hi; ++i) {
             int64_t k = key_of(i);
-            if (k >= 0) op[c[static_cast<size_t>(k)]++] = static_cast<IdxT>(i);
+            if (k >= 0) op[static_cast<size_t>(c[static_cast<size_t>(k)]++)] = static_cast<IdxT>(i);
         }
     });
 }
@@ -674,10 +702,10 @@ void parallel_bucket_sort(size_t n, size_t n_buckets, int n_threads, KeyFn key_o
 // [1..alpha], with T[M..M+7] = 0 sentinels). Resolves most suffixes in one parallel 5-token
 // (uint16_t) or 3-token (uint32_t) bucket pass + depth-32 tie-breaker, then runs O(M log M)
 // parallel prefix doubling only on residual ties.
-template <typename IdxT, typename TokT>
+template <typename PosT, typename TokT>
 void parallel_sa_lcp(const std::vector<TokT>& T, size_t M, uint32_t alpha, int n_threads,
-                     std::vector<IdxT>& sa, std::vector<IdxT>& b_off, IdxT& rank_of_last,
-                     std::vector<IdxT>& lcp) {
+                     std::vector<PosT>& sa, std::vector<PosT>& b_off, size_t& rank_of_last,
+                     std::vector<PosT>& lcp) {
     const TokT* tp = T.data();
     const size_t NB = size_t(alpha) + 1;
     const int nt = worker_count(M, n_threads);
@@ -685,49 +713,49 @@ void parallel_sa_lcp(const std::vector<TokT>& T, size_t M, uint32_t alpha, int n
 
     // 1. Parallel 1-gram counting sort
     parallel_bucket_sort(M, NB, n_threads, [&](size_t i) -> int64_t { return tp[i]; }, b_off, sa);
-    IdxT* sap = sa.data();
+    PosT* sap = sa.data();
 
     // 2. Parallel per-bucket 5/3-token refinement + depth-32 quick compare for small ties
-    std::vector<IdxT> isa(M);
-    IdxT* isap = isa.data();
-    struct Unres { IdxT lo, hi; };
+    std::vector<PosT> isa(M);
+    PosT* isap = isa.data();
+    struct Unres { PosT lo, hi; };
     std::vector<std::vector<Unres>> unres_t(nt);
     std::vector<Unres> tasks;
     tasks.reserve(NB);
     const size_t split_thresh = std::max<size_t>(262144, M / std::max<size_t>(1, size_t(nt)));
     {
-        std::vector<IdxT> sub_off, sub_idx, tmp;
+        std::vector<PosT> sub_off, sub_idx, tmp;
         for (size_t b = 0; b < NB; ++b) {
-            IdxT lo = b_off[b], hi = b_off[b + 1], len = hi - lo;
+            size_t lo = static_cast<size_t>(b_off[b]), hi = static_cast<size_t>(b_off[b + 1]), len = hi - lo;
             if (len == 0) continue;
-            if (len == 1) { isap[sap[lo]] = lo; continue; }
-            if (len <= split_thresh) { tasks.push_back({lo, hi}); continue; }
+            if (len == 1) { isap[static_cast<size_t>(sap[lo])] = static_cast<PosT>(lo); continue; }
+            if (len <= split_thresh) { tasks.push_back({static_cast<PosT>(lo), static_cast<PosT>(hi)}); continue; }
             // Split oversized 1-gram buckets in parallel by 2nd token so no single bucket stalls many cores.
             parallel_bucket_sort(len, NB, n_threads,
-                                 [&](size_t i) -> int64_t { return tp[size_t(sap[lo + i]) + 1]; },
+                                 [&](size_t i) -> int64_t { return tp[static_cast<size_t>(sap[lo + i]) + 1]; },
                                  sub_off, sub_idx);
             tmp.resize(len);
             parallel_for(len, nt, [&](size_t s0, size_t s1, int) {
-                for (size_t i = s0; i < s1; ++i) tmp[i] = sap[lo + sub_idx[i]];
+                for (size_t i = s0; i < s1; ++i) tmp[i] = sap[lo + static_cast<size_t>(sub_idx[i])];
             });
             parallel_for(len, nt, [&](size_t s0, size_t s1, int) {
-                std::memcpy(sap + lo + s0, tmp.data() + s0, (s1 - s0) * sizeof(IdxT));
+                std::memcpy(sap + lo + s0, tmp.data() + s0, (s1 - s0) * sizeof(PosT));
             });
             const size_t sub_target = std::max<size_t>(16384, split_thresh / 4);
-            IdxT cur_lo = lo;
+            size_t cur_lo = lo;
             for (size_t s = 0; s < NB; ++s) {
-                IdxT end_s = lo + sub_off[s + 1];
-                if (end_s > cur_lo && (size_t(end_s - cur_lo) >= sub_target || s + 1 == NB)) {
-                    tasks.push_back({cur_lo, end_s});
+                size_t end_s = lo + static_cast<size_t>(sub_off[s + 1]);
+                if (end_s > cur_lo && (end_s - cur_lo >= sub_target || s + 1 == NB)) {
+                    tasks.push_back({static_cast<PosT>(cur_lo), static_cast<PosT>(end_s)});
                     cur_lo = end_s;
                 }
             }
         }
     }
     std::sort(tasks.begin(), tasks.end(), [](const Unres& a, const Unres& b) {
-        return (a.hi - a.lo) > (b.hi - b.lo);
+        return (uint64_t(a.hi) - uint64_t(a.lo)) > (uint64_t(b.hi) - uint64_t(b.lo));
     });
-    auto key_next = [&](IdxT p) -> uint64_t {
+    auto key_next = [&](size_t p) -> uint64_t {
         if constexpr (sizeof(TokT) == 2) {
             return (uint64_t(tp[p + 1]) << 48) | (uint64_t(tp[p + 2]) << 32) |
                    (uint64_t(tp[p + 3]) << 16) | uint64_t(tp[p + 4]);
@@ -737,28 +765,29 @@ void parallel_sa_lcp(const std::vector<TokT>& T, size_t M, uint32_t alpha, int n
     };
     std::atomic<size_t> next_b{0};
     parallel_for(nt, nt, [&](size_t, size_t, int tid) {
-        std::vector<std::pair<uint64_t, IdxT>> buf;
+        std::vector<std::pair<uint64_t, PosT>> buf;
         auto& uq = unres_t[tid];
         while (true) {
             size_t bi = next_b.fetch_add(1, std::memory_order_relaxed);
             if (bi >= tasks.size()) break;
-            IdxT lo = tasks[bi].lo, hi = tasks[bi].hi, len = hi - lo;
-            if (len == 1) { isap[sap[lo]] = lo; continue; }
+            size_t lo = static_cast<size_t>(tasks[bi].lo), hi = static_cast<size_t>(tasks[bi].hi), len = hi - lo;
+            if (len == 1) { isap[static_cast<size_t>(sap[lo])] = static_cast<PosT>(lo); continue; }
             buf.resize(len);
-            for (IdxT i = 0; i < len; ++i) { IdxT p = sap[lo + i]; buf[i] = {key_next(p), p}; }
+            for (size_t i = 0; i < len; ++i) { PosT p = sap[lo + i]; buf[i] = {key_next(static_cast<size_t>(p)), p}; }
             std::sort(buf.begin(), buf.end());
-            IdxT i = 0;
+            size_t i = 0;
             while (i < len) {
-                IdxT j = i + 1;
+                size_t j = i + 1;
                 while (j < len && buf[j].first == buf[i].first) ++j;
                 if (j - i == 1) {
-                    IdxT p = buf[i].second;
+                    PosT p = buf[i].second;
                     sap[lo + i] = p;
-                    isap[p] = lo + i;
+                    isap[static_cast<size_t>(p)] = static_cast<PosT>(lo + i);
                 } else {
-                    for (IdxT k = i; k < j; ++k) sap[lo + k] = buf[k].second;
+                    for (size_t k = i; k < j; ++k) sap[lo + k] = buf[k].second;
                     if (j - i <= 64) {
-                        auto cmp32 = [&](IdxT a, IdxT b_) -> int {
+                        auto cmp32 = [&](PosT pa, PosT pb) -> int {
+                            size_t a = static_cast<size_t>(pa), b_ = static_cast<size_t>(pb);
                             for (uint32_t d = H0; d < 32; ++d) {
                                 if (tp[a + d] != tp[b_ + d]) return tp[a + d] < tp[b_ + d] ? -1 : 1;
                                 if (tp[a + d] == 0) return 0;
@@ -766,21 +795,23 @@ void parallel_sa_lcp(const std::vector<TokT>& T, size_t M, uint32_t alpha, int n
                             return 0;
                         };
                         std::sort(sap + lo + i, sap + lo + j,
-                                  [&](IdxT a, IdxT b_) { return cmp32(a, b_) < 0; });
-                        IdxT x = lo + i;
+                                  [&](PosT a, PosT b_) { return cmp32(a, b_) < 0; });
+                        size_t x = lo + i;
                         while (x < lo + j) {
-                            IdxT y = x + 1;
+                            size_t y = x + 1;
                             while (y < lo + j && cmp32(sap[x], sap[y]) == 0) ++y;
-                            if (y - x == 1) isap[sap[x]] = x;
+                            if (y - x == 1) isap[static_cast<size_t>(sap[x])] = static_cast<PosT>(x);
                             else {
-                                for (IdxT k = x; k < y; ++k) isap[sap[k]] = y - 1;
-                                uq.push_back({x, y});
+                                PosT rk = static_cast<PosT>(y - 1);
+                                for (size_t k = x; k < y; ++k) isap[static_cast<size_t>(sap[k])] = rk;
+                                uq.push_back({static_cast<PosT>(x), static_cast<PosT>(y)});
                             }
                             x = y;
                         }
                     } else {
-                        for (IdxT k = i; k < j; ++k) isap[sap[lo + k]] = lo + j - 1;
-                        uq.push_back({lo + i, lo + j});
+                        PosT rk = static_cast<PosT>(lo + j - 1);
+                        for (size_t k = i; k < j; ++k) isap[static_cast<size_t>(sap[lo + k])] = rk;
+                        uq.push_back({static_cast<PosT>(lo + i), static_cast<PosT>(lo + j)});
                     }
                 }
                 i = j;
@@ -790,7 +821,7 @@ void parallel_sa_lcp(const std::vector<TokT>& T, size_t M, uint32_t alpha, int n
     std::vector<Unres> large, small;
     for (auto& v : unres_t) {
         for (const auto& u : v) {
-            if (u.hi - u.lo > 64) large.push_back(u);
+            if (uint64_t(u.hi) - uint64_t(u.lo) > 64) large.push_back(u);
             else small.push_back(u);
         }
     }
@@ -800,69 +831,69 @@ void parallel_sa_lcp(const std::vector<TokT>& T, size_t M, uint32_t alpha, int n
     size_t h = H0;
     while (!large.empty() || !small.empty()) {
         std::vector<std::vector<Unres>> next_l(nt), next_s(nt);
-        std::vector<std::vector<std::pair<IdxT, IdxT>>> upd_t(nt);
+        std::vector<std::vector<std::pair<PosT, PosT>>> upd_t(nt);
         if (large.size() > 1) {
             std::sort(large.begin(), large.end(), [](const Unres& a, const Unres& b) {
-                return (a.hi - a.lo) > (b.hi - b.lo);
+                return (uint64_t(a.hi) - uint64_t(a.lo)) > (uint64_t(b.hi) - uint64_t(b.lo));
             });
         }
-        auto process_block = [&](const Unres& blk, std::vector<std::pair<IdxT, IdxT>>& buf,
+        auto process_block = [&](const Unres& blk, std::vector<std::pair<uint64_t, PosT>>& buf,
                                  std::vector<Unres>& nl, std::vector<Unres>& ns,
-                                 std::vector<std::pair<IdxT, IdxT>>& up) {
-            IdxT lo = blk.lo, hi = blk.hi, len = hi - lo;
+                                 std::vector<std::pair<PosT, PosT>>& up) {
+            size_t lo = static_cast<size_t>(blk.lo), hi = static_cast<size_t>(blk.hi), len = hi - lo;
             if (len == 2) {
-                IdxT p0 = sap[lo], p1 = sap[lo + 1];
-                IdxT r0 = (size_t(p0) + h < M) ? (isap[size_t(p0) + h] + 1) : 0;
-                IdxT r1 = (size_t(p1) + h < M) ? (isap[size_t(p1) + h] + 1) : 0;
+                PosT p0 = sap[lo], p1 = sap[lo + 1];
+                uint64_t r0 = (static_cast<size_t>(p0) + h < M) ? (uint64_t(isap[static_cast<size_t>(p0) + h]) + 1) : 0;
+                uint64_t r1 = (static_cast<size_t>(p1) + h < M) ? (uint64_t(isap[static_cast<size_t>(p1) + h]) + 1) : 0;
                 if (r0 != r1) {
                     if (r0 > r1) { sap[lo] = p1; sap[lo + 1] = p0; }
-                    up.push_back({sap[lo], lo});
+                    up.push_back({sap[lo], static_cast<PosT>(lo)});
                 } else {
-                    ns.push_back({lo, hi});
+                    ns.push_back(blk);
                 }
                 return;
             }
-            std::pair<IdxT, IdxT> sbuf[16];
-            std::pair<IdxT, IdxT>* bp;
+            std::pair<uint64_t, PosT> sbuf[16];
+            std::pair<uint64_t, PosT>* bp;
             if (len <= 16) {
                 bp = sbuf;
-                for (IdxT i = 0; i < len; ++i) {
-                    IdxT p = sap[lo + i];
-                    bp[i] = {(size_t(p) + h < M) ? (isap[size_t(p) + h] + 1) : 0, p};
+                for (size_t i = 0; i < len; ++i) {
+                    PosT p = sap[lo + i];
+                    bp[i] = {(static_cast<size_t>(p) + h < M) ? (uint64_t(isap[static_cast<size_t>(p) + h]) + 1) : 0, p};
                 }
-                for (IdxT i = 1; i < len; ++i) {
+                for (size_t i = 1; i < len; ++i) {
                     auto cur = bp[i];
-                    IdxT j = i;
+                    size_t j = i;
                     while (j > 0 && bp[j - 1] > cur) { bp[j] = bp[j - 1]; --j; }
                     bp[j] = cur;
                 }
             } else {
                 buf.resize(len);
                 bp = buf.data();
-                for (IdxT i = 0; i < len; ++i) {
-                    IdxT p = sap[lo + i];
-                    bp[i] = {(size_t(p) + h < M) ? (isap[size_t(p) + h] + 1) : 0, p};
+                for (size_t i = 0; i < len; ++i) {
+                    PosT p = sap[lo + i];
+                    bp[i] = {(static_cast<size_t>(p) + h < M) ? (uint64_t(isap[static_cast<size_t>(p) + h]) + 1) : 0, p};
                 }
                 std::sort(bp, bp + len);
             }
-            IdxT i = 0;
+            size_t i = 0;
             while (i < len) {
-                IdxT j = i + 1;
+                size_t j = i + 1;
                 while (j < len && bp[j].first == bp[i].first) ++j;
-                IdxT new_rk = lo + j - 1;
-                for (IdxT k = i; k < j; ++k) {
-                    IdxT p = bp[k].second;
+                PosT new_rk = static_cast<PosT>(lo + j - 1);
+                for (size_t k = i; k < j; ++k) {
+                    PosT p = bp[k].second;
                     sap[lo + k] = p;
                     if (j < len) up.push_back({p, new_rk});
                 }
-                if (j - i > 64) nl.push_back({lo + i, lo + j});
-                else if (j - i > 1) ns.push_back({lo + i, lo + j});
+                if (j - i > 64) nl.push_back({static_cast<PosT>(lo + i), static_cast<PosT>(lo + j)});
+                else if (j - i > 1) ns.push_back({static_cast<PosT>(lo + i), static_cast<PosT>(lo + j)});
                 i = j;
             }
         };
         std::atomic<size_t> nxt_l{0}, nxt_s{0};
         parallel_for(nt, nt, [&](size_t, size_t, int tid) {
-            std::vector<std::pair<IdxT, IdxT>> buf;
+            std::vector<std::pair<uint64_t, PosT>> buf;
             auto& nl = next_l[tid];
             auto& ns = next_s[tid];
             auto& up = upd_t[tid];
@@ -881,7 +912,7 @@ void parallel_sa_lcp(const std::vector<TokT>& T, size_t M, uint32_t alpha, int n
         });
         parallel_for(nt, nt, [&](size_t lo, size_t hi, int) {
             for (size_t t = lo; t < hi; ++t)
-                for (const auto& kv : upd_t[t]) isap[kv.first] = kv.second;
+                for (const auto& kv : upd_t[t]) isap[static_cast<size_t>(kv.first)] = kv.second;
         });
         large.clear();
         small.clear();
@@ -895,19 +926,19 @@ void parallel_sa_lcp(const std::vector<TokT>& T, size_t M, uint32_t alpha, int n
         }
         h *= 2;
     }
-    rank_of_last = isap[M - 1];
+    rank_of_last = static_cast<size_t>(isap[M - 1]);
 
     // 4. Parallel Kasai LCP in O(M / nt)
     lcp.assign(M, 0);
-    IdxT* lcpp = lcp.data();
+    PosT* lcpp = lcp.data();
     parallel_for(M, nt, [&](size_t lo, size_t hi, int) {
         size_t k = 0;
         for (size_t i = lo; i < hi; ++i) {
-            IdxT r = isap[i];
+            size_t r = static_cast<size_t>(isap[i]);
             if (r == 0) { k = 0; continue; }
-            size_t j = sap[r - 1];
+            size_t j = static_cast<size_t>(sap[r - 1]);
             while (tp[i + k] == tp[j + k] && tp[i + k] != 0) ++k;
-            lcpp[r] = static_cast<IdxT>(k);
+            lcpp[r] = static_cast<PosT>(k);
             if (k) --k;
         }
     });
@@ -939,6 +970,38 @@ struct ModelBase {
                                    bool loo, int n_threads, double* out_left, double* out_right,
                                    uint64_t* out_counts) = 0;
 };
+
+// Narrow a generated sequence into uint32_t (+ bias) when its max fits; otherwise materialize wide_out.
+template <typename WideT, typename GetFn>
+void build_slim32_fn(size_t n, GetFn get, Vec<WideT>& wide_out, Vec<uint32_t>& slim_out,
+                     uint64_t bias, int n_threads) {
+    int nt = worker_count(n, n_threads);
+    std::vector<uint64_t> tmax(nt, 0);
+    const int64_t b = static_cast<int64_t>(bias);
+    parallel_for(n, nt, [&](size_t lo, size_t hi, int t) {
+        uint64_t m = 0;
+        for (size_t i = lo; i < hi; ++i)
+            m = std::max(m, static_cast<uint64_t>(static_cast<int64_t>(get(i)) + b));
+        tmax[t] = m;
+    });
+    uint64_t mx = 0;
+    for (int t = 0; t < nt; ++t) mx = std::max(mx, tmax[t]);
+    if (mx < UINT32_MAX) {
+        slim_out.assign(n, 0);
+        uint32_t* op = slim_out.storage.data();
+        parallel_for(n, nt, [&](size_t lo, size_t hi, int) {
+            for (size_t i = lo; i < hi; ++i)
+                op[i] = static_cast<uint32_t>(static_cast<int64_t>(get(i)) + b);
+        });
+        wide_out.release();
+    } else {
+        wide_out.resize(n);
+        WideT* wp = wide_out.storage.data();
+        parallel_for(n, nt, [&](size_t lo, size_t hi, int) {
+            for (size_t i = lo; i < hi; ++i) wp[i] = static_cast<WideT>(get(i));
+        });
+    }
+}
 
 // Narrow a wide Vec to uint32_t (+ bias) when its maximum fits, releasing the source on success.
 template <typename WideT>
@@ -1002,9 +1065,6 @@ struct AnyGramModel : ModelBase {
     size_t n_states = 0;
     size_t corpus_len = 0;
 
-    Vec<uint32_t> cstar;
-    Vec<IdxT> tot_cs;
-    Vec<double> gamma_cont;
     Vec<FlatNode<IdxT>> flat_nodes;
     // Lazily built per queried finite order n on repeated states covering length n-1.
     RankBits top_idx;
@@ -1202,16 +1262,18 @@ struct AnyGramModel : ModelBase {
         }
     };
 
-    void estimate_discounts(const std::vector<IdxT>& sa, const std::vector<IdxT>& leaf_parent,
-                            int n_threads) {
-        const size_t S_rep = F.len.size(), M = sa.size();
+    template <typename PosT, typename StateT>
+    void estimate_discounts(const std::vector<PosT>& sa, const std::vector<StateT>& leaf_parent,
+                            const std::vector<StateT>& st_link, const std::vector<PosT>& st_len,
+                            const std::vector<uint32_t>& st_cstar, int n_threads) {
+        const size_t S_rep = st_len.size(), M = sa.size();
         const int nt = worker_count(M, n_threads);
         std::vector<size_t> maxima(nt, 1);
         parallel_for(S_rep - 1, nt, [&](size_t lo, size_t hi, int t) {
             size_t longest = 1;
             for (size_t v = lo + 1; v <= hi; ++v) {
-                uint32_t c = cstar[v];
-                if (c >= 2 && c <= 4) longest = std::max(longest, size_t(F.len[v]));
+                uint32_t c = st_cstar[v];
+                if (c >= 2 && c <= 4) longest = std::max(longest, static_cast<size_t>(st_len[v]));
             }
             maxima[t] = longest;
         });
@@ -1230,9 +1292,9 @@ struct AnyGramModel : ModelBase {
             parallel_for(S_rep - 1, nt, [&](size_t lo, size_t hi, int t) {
                 auto* part = local.data() + size_t(t) * hot;
                 for (size_t v = lo + 1; v <= hi; ++v) {
-                    size_t len = size_t(F.len[v]);
-                    uint32_t c = cstar[v];
-                    size_t a = std::max<size_t>(2, size_t(F.len[F.link[v]]) + 1);
+                    size_t len = static_cast<size_t>(st_len[v]);
+                    uint32_t c = st_cstar[v];
+                    size_t a = std::max<size_t>(2, static_cast<size_t>(st_len[static_cast<size_t>(st_link[v])]) + 1);
                     size_t b = std::min(last, len - (c > 1));
                     if (a <= b) {
                         add(part, a, 0, 1);
@@ -1244,8 +1306,8 @@ struct AnyGramModel : ModelBase {
             parallel_for(M, nt, [&](size_t lo, size_t hi, int t) {
                 auto* part = local.data() + size_t(t) * hot;
                 for (size_t i = lo; i < hi; ++i) {
-                    size_t a = std::max<size_t>(2, size_t(F.len[leaf_parent[i]]) + 1);
-                    size_t b = std::min(last, M - size_t(sa[i]));
+                    size_t a = std::max<size_t>(2, static_cast<size_t>(st_len[static_cast<size_t>(leaf_parent[i])]) + 1);
+                    size_t b = std::min(last, M - static_cast<size_t>(sa[i]));
                     if (a <= b) {
                         add(part, a, 0, 1);
                         if (b < last) add(part, b + 1, 0, -1);
@@ -1291,21 +1353,11 @@ struct AnyGramModel : ModelBase {
         top_vals.release();
     }
 
-    void compact(int n_threads) {
-        const FlatNode<IdxT>* fn = flat_nodes.active_ptr();
-        const size_t S = fn ? n_states : (n_states = F.len.size());
-        auto len_at = [&](size_t v) -> LinkT { return fn ? fn[v].len : F.len[v]; };
-        auto occ_at = [&](size_t v) -> IdxT { return fn ? fn[v].occ : F.occ[v]; };
-        auto cs_at = [&](size_t v) -> uint32_t { return fn ? fn[v].cstar : cstar[v]; };
-        auto tot_at = [&](size_t v) -> IdxT { return fn ? fn[v].tot_cs : tot_cs[v]; };
-        auto gam_at = [&](size_t v) -> double { return fn ? fn[v].gamma : gamma_cont[v]; };
-        auto head_at = [&](size_t v) -> IdxT { return fn ? fn[v].edge_begin : F.edge_head[v]; };
-        if (fn) {
-            F.link.resize(S);
-            parallel_for(S, n_threads, [&](size_t lo, size_t hi, int) {
-                for (size_t v = lo; v < hi; ++v) F.link.storage[v] = fn[v].link;
-            });
-        }
+    template <typename LinkFn, typename LenFn, typename OccFn, typename CsFn,
+              typename TotFn, typename GamFn, typename HeadFn>
+    void compact_from(size_t S, int n_threads, LinkFn link_at, LenFn len_at, OccFn occ_at,
+                      CsFn cs_at, TotFn tot_at, GamFn gam_at, HeadFn head_at) {
+        n_states = S;
         // ~84% of S_rep states have gamma_cont == D1 (all cs == 1) or disc(tot)/tot (deg_non_sep == 1);
         // store explicit doubles only for the remaining ~16% via RankBits.
         gamma_idx.build(S, [&](size_t v) {
@@ -1334,16 +1386,27 @@ struct AnyGramModel : ModelBase {
                 }
             }
         });
-        gamma_cont.release();
-        build_slim32(F.link, link32, 1, n_threads);
-        len_c.build(S, len_at, n_threads); F.len.release();
+        build_slim32_fn(S, link_at, F.link, link32, 1, n_threads);
+        len_c.build(S, len_at, n_threads);
         build_slim32(F.root_trans, root32, 0, n_threads);
-        occ_c.build(S, occ_at, n_threads); F.occ.release();
-        cstar_c.build(S, cs_at, n_threads); cstar.release();
-        tot_cs_c.build(S, tot_at, n_threads); tot_cs.release();
-        csr.build(S, head_at, n_threads); F.edge_head.release();
+        occ_c.build(S, occ_at, n_threads);
+        cstar_c.build(S, cs_at, n_threads);
+        tot_cs_c.build(S, tot_at, n_threads);
+        csr.build(S, head_at, n_threads);
         flat_nodes.release();
         pack_edges6<IdxT>(F.edge_td, edge6, V, n_states + corpus_len);
+    }
+
+    void compact(int n_threads) {
+        const FlatNode<IdxT>* fn = flat_nodes.active_ptr();
+        compact_from(n_states, n_threads,
+                     [&](size_t v) -> LinkT { return fn[v].link; },
+                     [&](size_t v) -> LinkT { return fn[v].len; },
+                     [&](size_t v) -> IdxT { return fn[v].occ; },
+                     [&](size_t v) -> uint32_t { return fn[v].cstar; },
+                     [&](size_t v) -> IdxT { return fn[v].tot_cs; },
+                     [&](size_t v) -> double { return fn[v].gamma; },
+                     [&](size_t v) -> IdxT { return fn[v].edge_begin; });
     }
 
     // Expand succinct arrays into cache-line-aligned AoS FlatNodes for maximum scoring throughput.
@@ -3496,16 +3559,15 @@ struct AnyGramModel : ModelBase {
 // Parallel Suffix Tree ST(T^R): 1-gram bucket boundaries b_off[b] all have lcp == 0, so
 // non-overlapping chunks of whole 1-gram buckets build independent subtrees below root 0.
 // Internal nodes == forward repeat-only SAM states S_rep (occ >= 2):
-// parent = link, string depth = len, leaf count = occ, non-EOS branch count = cstar.
-// Releases lcp once built and returns the exact maximum topological tree depth.
-template <typename IdxT>
-size_t build_suffix_tree(const std::vector<IdxT>& sa, const std::vector<IdxT>& b_off,
-                         std::vector<IdxT>& lcp, int n_threads,
-                         std::vector<std::make_signed_t<IdxT>>& st_link,
-                         std::vector<std::make_signed_t<IdxT>>& st_len,
-                         std::vector<IdxT>& st_occ, std::vector<uint32_t>& st_cstar,
-                         std::vector<IdxT>& leaf_parent) {
-    using LinkT = std::make_signed_t<IdxT>;
+// parent = link (unsigned StateT, st_link[0] = 0 placeholder), string depth = len,
+// leaf count = occ, non-EOS branch count = cstar. Releases lcp once built and returns
+// the exact maximum topological tree depth, or SIZE_MAX if S_rep overflows StateT.
+template <typename PosT, typename StateT, uint64_t MaxStates>
+size_t build_suffix_tree(const std::vector<PosT>& sa, const std::vector<PosT>& b_off,
+                         std::vector<PosT>& lcp, int n_threads,
+                         std::vector<StateT>& st_link, std::vector<PosT>& st_len,
+                         std::vector<PosT>& st_occ, std::vector<uint32_t>& st_cstar,
+                         std::vector<StateT>& leaf_parent) {
     const size_t M = sa.size();
     struct Range { size_t lo, hi; };
     const int st_nt = worker_count(M, n_threads);
@@ -3523,8 +3585,8 @@ size_t build_suffix_tree(const std::vector<IdxT>& sa, const std::vector<IdxT>& b
         if (cur_lo < M) st_chunks.push_back({cur_lo, M});
     }
     struct ChunkST {
-        std::vector<IdxT> link, occ;
-        std::vector<LinkT> len;
+        std::vector<StateT> link;
+        std::vector<PosT> len, occ;
         std::vector<uint32_t> cstar;
         size_t max_depth = 1;
     };
@@ -3536,17 +3598,18 @@ size_t build_suffix_tree(const std::vector<IdxT>& sa, const std::vector<IdxT>& b
         return (st_chunks[a].hi - st_chunks[a].lo) > (st_chunks[b].hi - st_chunks[b].lo);
     });
     leaf_parent.assign(M, 0);
+    std::atomic<int> state_ov{0};
     {
-        struct Frame { IdxT id, l; LinkT d; uint32_t deg; bool has_eos; };
+        struct Frame { size_t id, l, d; uint32_t deg; bool has_eos; };
         std::atomic<size_t> nxt_c{0};
-        const IdxT* sap = sa.data();
-        const IdxT* lcpp = lcp.data();
-        IdxT* lpp = leaf_parent.data();
+        const PosT* sap = sa.data();
+        const PosT* lcpp = lcp.data();
+        StateT* lpp = leaf_parent.data();
         const int c_nt = worker_count(n_chunks, n_threads);
         parallel_for(c_nt, c_nt, [&](size_t, size_t, int) {
             std::vector<Frame> stk;
             stk.reserve(4096);
-            while (true) {
+            while (!state_ov.load(std::memory_order_relaxed)) {
                 size_t ci = nxt_c.fetch_add(1, std::memory_order_relaxed);
                 if (ci >= n_chunks) break;
                 size_t c = chunk_order[ci];
@@ -3556,17 +3619,17 @@ size_t build_suffix_tree(const std::vector<IdxT>& sa, const std::vector<IdxT>& b
                 out.link.reserve(est); out.len.reserve(est);
                 out.occ.reserve(est); out.cstar.reserve(est);
                 stk.clear();
-                stk.push_back({0, static_cast<IdxT>(lo), 0, 0, false});
+                stk.push_back({0, lo, 0, 0, false});
                 size_t md = 1;
-                auto close_top = [&](size_t r_excl, LinkT next_d, IdxT& last_popped, IdxT& lb) {
+                auto close_top = [&](size_t r_excl, size_t next_d, size_t& last_popped, size_t& lb) {
                     Frame top = stk.back();
                     stk.pop_back();
-                    size_t idx = size_t(top.id) - 1;
-                    out.len[idx] = top.d;
-                    out.occ[idx] = static_cast<IdxT>(r_excl - top.l);
+                    size_t idx = top.id - 1;
+                    out.len[idx] = static_cast<PosT>(top.d);
+                    out.occ[idx] = static_cast<PosT>(r_excl - top.l);
                     out.cstar[idx] = top.deg - (top.has_eos ? 1U : 0U);
                     if (stk.back().d >= next_d) {
-                        out.link[idx] = stk.back().id;
+                        out.link[idx] = static_cast<StateT>(stk.back().id);
                         ++stk.back().deg;
                         last_popped = 0;
                     } else {
@@ -3575,37 +3638,38 @@ size_t build_suffix_tree(const std::vector<IdxT>& sa, const std::vector<IdxT>& b
                     }
                 };
                 for (size_t i = lo; i < hi; ++i) {
-                    LinkT lc = (i == lo) ? 0 : static_cast<LinkT>(lcpp[i]);
-                    IdxT lb = (i == lo) ? static_cast<IdxT>(lo) : static_cast<IdxT>(i - 1);
-                    IdxT last_popped = 0;
+                    size_t lc = (i == lo) ? 0 : static_cast<size_t>(lcpp[i]);
+                    size_t lb = (i == lo) ? lo : (i - 1);
+                    size_t last_popped = 0;
                     while (stk.back().d > lc) close_top(i, lc, last_popped, lb);
                     if (i > lo && stk.back().d < lc) {
-                        IdxT nid = static_cast<IdxT>(out.link.size() + 1);
-                        out.link.push_back(0); out.len.push_back(lc);
+                        size_t nid = out.link.size() + 1;
+                        if (nid >= MaxStates) { state_ov.store(1, std::memory_order_relaxed); break; }
+                        out.link.push_back(0); out.len.push_back(static_cast<PosT>(lc));
                         out.occ.push_back(0); out.cstar.push_back(0);
                         if (last_popped != 0) {
-                            out.link[size_t(last_popped) - 1] = nid;
+                            out.link[last_popped - 1] = static_cast<StateT>(nid);
                             stk.push_back({nid, lb, lc, 1, false});
                         } else {
-                            lpp[i - 1] = nid;
-                            stk.push_back({nid, lb, lc, 1, M - size_t(sap[i - 1]) == size_t(lc)});
+                            lpp[i - 1] = static_cast<StateT>(nid);
+                            stk.push_back({nid, lb, lc, 1, M - static_cast<size_t>(sap[i - 1]) == lc});
                         }
                         if (stk.size() > md) md = stk.size();
                     }
-                    LinkT nxt_lc = (i + 1 < hi) ? static_cast<LinkT>(lcpp[i + 1]) : 0;
+                    size_t nxt_lc = (i + 1 < hi) ? static_cast<size_t>(lcpp[i + 1]) : 0;
                     if (nxt_lc <= stk.back().d) {
-                        lpp[i] = stk.back().id;
+                        lpp[i] = static_cast<StateT>(stk.back().id);
                         ++stk.back().deg;
-                        if (M - size_t(sap[i]) == size_t(stk.back().d)) stk.back().has_eos = true;
+                        if (M - static_cast<size_t>(sap[i]) == stk.back().d) stk.back().has_eos = true;
                     }
                 }
-                IdxT lp = 0, lb = 0;
+                size_t lp = 0, lb = 0;
                 while (stk.size() > 1) close_top(hi, 0, lp, lb);
                 out.max_depth = md;
             }
         });
     }
-    std::vector<IdxT>().swap(lcp);
+    std::vector<PosT>().swap(lcp);
 
     std::vector<size_t> chunk_base(n_chunks + 1, 1);
     size_t max_depth = 1;
@@ -3614,16 +3678,17 @@ size_t build_suffix_tree(const std::vector<IdxT>& sa, const std::vector<IdxT>& b
         max_depth = std::max(max_depth, cst[c].max_depth);
     }
     const size_t S_rep = chunk_base[n_chunks];
+    if (state_ov.load(std::memory_order_relaxed) || S_rep >= MaxStates) return SIZE_MAX;
     st_link.resize(S_rep); st_len.resize(S_rep);
     st_occ.resize(S_rep); st_cstar.resize(S_rep);
-    st_link[0] = -1; st_len[0] = 0; st_occ[0] = static_cast<IdxT>(M); st_cstar[0] = 0;
+    st_link[0] = 0; st_len[0] = 0; st_occ[0] = static_cast<PosT>(M); st_cstar[0] = 0;
     {
         std::atomic<size_t> nxt_c{0};
-        LinkT* lkp = st_link.data();
-        LinkT* lnp = st_len.data();
-        IdxT* ocp = st_occ.data();
+        StateT* lkp = st_link.data();
+        PosT* lnp = st_len.data();
+        PosT* ocp = st_occ.data();
         uint32_t* csp = st_cstar.data();
-        IdxT* lpp = leaf_parent.data();
+        StateT* lpp = leaf_parent.data();
         const int c_nt = worker_count(n_chunks, n_threads);
         parallel_for(c_nt, c_nt, [&](size_t, size_t, int) {
             while (true) {
@@ -3633,19 +3698,19 @@ size_t build_suffix_tree(const std::vector<IdxT>& sa, const std::vector<IdxT>& b
                 size_t base = chunk_base[c], shift = base - 1, cnt = cst[c].link.size();
                 auto& src = cst[c];
                 for (size_t j = 0; j < cnt; ++j) {
-                    IdxT lk = src.link[j];
-                    lkp[base + j] = lk ? static_cast<LinkT>(lk + shift) : 0;
+                    size_t lk = static_cast<size_t>(src.link[j]);
+                    lkp[base + j] = lk ? static_cast<StateT>(lk + shift) : StateT(0);
                     lnp[base + j] = src.len[j];
                     ocp[base + j] = src.occ[j];
                     csp[base + j] = src.cstar[j];
                 }
-                std::vector<IdxT>().swap(src.link);
-                std::vector<LinkT>().swap(src.len);
-                std::vector<IdxT>().swap(src.occ);
+                std::vector<StateT>().swap(src.link);
+                std::vector<PosT>().swap(src.len);
+                std::vector<PosT>().swap(src.occ);
                 std::vector<uint32_t>().swap(src.cstar);
                 if (shift) {
                     for (size_t i = st_chunks[c].lo; i < st_chunks[c].hi; ++i)
-                        if (lpp[i]) lpp[i] = static_cast<IdxT>(lpp[i] + shift);
+                        if (size_t lp_i = static_cast<size_t>(lpp[i])) lpp[i] = static_cast<StateT>(lp_i + shift);
                 }
             }
         });
@@ -3654,31 +3719,35 @@ size_t build_suffix_tree(const std::vector<IdxT>& sa, const std::vector<IdxT>& b
 }
 
 // Heavy-Light Decomposition on ST(T^R), invoked only for pathological trees with depth > 512.
-template <typename IdxT>
-void build_hld(const std::vector<std::make_signed_t<IdxT>>& st_link, std::vector<IdxT>& hld_top) {
+template <typename StateT>
+void build_hld(const std::vector<StateT>& st_link, std::vector<StateT>& hld_top) {
     const size_t S_rep = st_link.size();
     hld_top.assign(S_rep, 0);
-    std::vector<IdxT> c_head, c_arr;
-    group_by_key(S_rep - 1, S_rep, [&](size_t v) -> int64_t { return static_cast<int64_t>(st_link[v]); },
+    std::vector<StateT> c_head, c_arr;
+    group_by_key(S_rep - 1, S_rep,
+                 [&](size_t v) -> int64_t { return static_cast<int64_t>(static_cast<uint64_t>(st_link[v])); },
                  c_head, c_arr);
-    std::vector<IdxT> bfs;
+    std::vector<StateT> bfs;
     bfs.reserve(S_rep);
     bfs.push_back(0);
     for (size_t qi = 0; qi < bfs.size(); ++qi) {
-        IdxT u = bfs[qi];
-        for (IdxT ei = c_head[u]; ei < c_head[u + 1]; ++ei) bfs.push_back(c_arr[ei]);
+        size_t u = static_cast<size_t>(bfs[qi]);
+        for (size_t ei = static_cast<size_t>(c_head[u]), ee = static_cast<size_t>(c_head[u + 1]); ei < ee; ++ei)
+            bfs.push_back(c_arr[ei]);
     }
-    std::vector<IdxT> sz(S_rep, 1), heavy(S_rep, 0);
+    std::vector<StateT> sz(S_rep, 1), heavy(S_rep, 0);
     for (size_t qi = S_rep; qi-- > 1;) {
-        IdxT v = bfs[qi], p = static_cast<IdxT>(st_link[v]);
-        sz[p] += sz[v];
-        if (!heavy[p] || sz[v] > sz[heavy[p]]) heavy[p] = v;
+        size_t v = static_cast<size_t>(bfs[qi]), p = static_cast<size_t>(st_link[v]);
+        sz[p] += static_cast<uint64_t>(sz[v]);
+        if (!static_cast<size_t>(heavy[p]) || sz[v] > sz[static_cast<size_t>(heavy[p])])
+            heavy[p] = static_cast<StateT>(v);
     }
     for (size_t qi = 0; qi < S_rep; ++qi) {
-        IdxT u = bfs[qi];
-        for (IdxT ei = c_head[u]; ei < c_head[u + 1]; ++ei) {
-            IdxT c = c_arr[ei];
-            hld_top[c] = (c == heavy[u]) ? hld_top[u] : c;
+        size_t u = static_cast<size_t>(bfs[qi]);
+        size_t hu = static_cast<size_t>(heavy[u]);
+        for (size_t ei = static_cast<size_t>(c_head[u]), ee = static_cast<size_t>(c_head[u + 1]); ei < ee; ++ei) {
+            size_t c = static_cast<size_t>(c_arr[ei]);
+            hld_top[c] = (c == hu) ? hld_top[u] : static_cast<StateT>(c);
         }
     }
 }
@@ -3686,26 +3755,24 @@ void build_hld(const std::vector<std::make_signed_t<IdxT>>& st_link, std::vector
 // Parallel Virtual-Tree Weiner Links: build exact sorted CSR edges and root transitions of S_rep
 // in O(E_rep / nt), releasing bwt_pos once scattered. Natural corpora have max depth ~150-220, so
 // 3-line direct-climb LCA needs zero auxiliary memory; pathological deep trees (>512) use HLD.
-template <typename IdxT>
-bool build_weiner_links(const std::vector<IdxT>& sa, const std::vector<IdxT>& b_off,
-                        IdxT rank_of_last, const std::vector<IdxT>& bwt_off,
-                        std::vector<IdxT>& bwt_pos,
-                        const std::vector<std::make_signed_t<IdxT>>& st_link,
-                        const std::vector<std::make_signed_t<IdxT>>& st_len,
-                        const std::vector<IdxT>& leaf_parent, uint32_t vocab_size,
-                        size_t max_depth, int n_threads, Vec<IdxT>& edge_head,
-                        Vec<uint64_t>& edge_td, Vec<IdxT>& root_trans) {
-    using LinkT = std::make_signed_t<IdxT>;
+template <typename PosT, typename StateT, typename EdgeT, typename IdxT>
+bool build_weiner_links(const std::vector<PosT>& sa, const std::vector<PosT>& b_off,
+                        size_t rank_of_last, const std::vector<PosT>& bwt_off,
+                        std::vector<PosT>& bwt_pos, const std::vector<StateT>& st_link,
+                        const std::vector<PosT>& st_len, const std::vector<StateT>& leaf_parent,
+                        uint32_t vocab_size, size_t max_depth, int n_threads,
+                        std::vector<EdgeT>& edge_head, Vec<uint64_t>& edge_td,
+                        Vec<IdxT>& root_trans) {
     const size_t M = sa.size(), S_rep = st_link.size(), NW = size_t(vocab_size) + 1;
     const uint32_t SEP = vocab_size;
-    const IdxT* sap = sa.data();
-    const IdxT* bp = bwt_pos.data();
-    const LinkT* lk_p = st_link.data();
-    const LinkT* ln_p = st_len.data();
-    const IdxT* lp_p = leaf_parent.data();
+    const PosT* sap = sa.data();
+    const PosT* bp = bwt_pos.data();
+    const StateT* lk_p = st_link.data();
+    const PosT* ln_p = st_len.data();
+    const StateT* lp_p = leaf_parent.data();
 
-    auto lf_of = [&](uint32_t w, IdxT k) -> IdxT {
-        IdxT base = b_off[w + 1] + k;
+    auto lf_of = [&](uint32_t w, size_t k) -> size_t {
+        size_t base = static_cast<size_t>(b_off[w + 1]) + k;
         if (w == SEP && base >= rank_of_last) ++base;
         return base;
     };
@@ -3714,32 +3781,36 @@ bool build_weiner_links(const std::vector<IdxT>& sa, const std::vector<IdxT>& b_
     for (uint32_t w = 0; w <= vocab_size; ++w)
         if (bwt_off[w + 1] > bwt_off[w]) tok_order.push_back(w);
     std::sort(tok_order.begin(), tok_order.end(), [&](uint32_t a, uint32_t b) {
-        return (bwt_off[a + 1] - bwt_off[a]) > (bwt_off[b + 1] - bwt_off[b]);
+        return (uint64_t(bwt_off[a + 1]) - uint64_t(bwt_off[a])) >
+               (uint64_t(bwt_off[b + 1]) - uint64_t(bwt_off[b]));
     });
 
     auto run_passes = [&](auto&& lca) {
-        struct VFrame { IdxT node, first_k; };
+        struct VFrame { size_t node, first_k; };
         auto walk = [&](uint32_t w, std::vector<VFrame>& vstk, bool need_dst, auto&& emit) {
-            IdxT beg = bwt_off[w], cnt = bwt_off[w + 1] - beg;
-            const IdxT* pos_list = bp + beg;
+            size_t beg = static_cast<size_t>(bwt_off[w]);
+            size_t cnt = static_cast<size_t>(bwt_off[w + 1]) - beg;
+            const PosT* pos_list = bp + beg;
             vstk.clear();
             vstk.push_back({0, 0});
-            auto flush_node = [&](IdxT top_node, IdxT fk, IdxT lk_k, IdxT stop_anc) {
+            auto flush_node = [&](size_t top_node, size_t fk, size_t lk_k, size_t stop_anc) {
                 IdxT dst = 0;
                 if (need_dst) {
-                    dst = (fk == lk_k) ? static_cast<IdxT>(S_rep + M - size_t(sap[pos_list[fk]]))
-                                       : lca(lp_p[lf_of(w, fk)], lp_p[lf_of(w, lk_k)]);
+                    dst = (fk == lk_k)
+                              ? static_cast<IdxT>(S_rep + M - static_cast<size_t>(sap[static_cast<size_t>(pos_list[fk])]))
+                              : static_cast<IdxT>(lca(static_cast<size_t>(lp_p[lf_of(w, fk)]),
+                                                      static_cast<size_t>(lp_p[lf_of(w, lk_k)])));
                 }
-                for (IdxT x = top_node; x != stop_anc; x = static_cast<IdxT>(lk_p[x])) emit(x, dst);
+                for (size_t x = top_node; x != stop_anc; x = static_cast<size_t>(lk_p[x])) emit(x, dst);
             };
-            for (IdxT k = 0; k < cnt; ++k) {
-                IdxT u = lp_p[pos_list[k]];
+            for (size_t k = 0; k < cnt; ++k) {
+                size_t u = static_cast<size_t>(lp_p[static_cast<size_t>(pos_list[k])]);
                 if (u == vstk.back().node) continue;
-                IdxT anc = lca(vstk.back().node, u), last_fk = k;
+                size_t anc = lca(vstk.back().node, u), last_fk = k;
                 while (ln_p[vstk.back().node] > ln_p[anc]) {
                     VFrame top = vstk.back();
                     vstk.pop_back();
-                    IdxT stop = ln_p[vstk.back().node] >= ln_p[anc] ? vstk.back().node : anc;
+                    size_t stop = ln_p[vstk.back().node] >= ln_p[anc] ? vstk.back().node : anc;
                     flush_node(top.node, top.first_k, k - 1, stop);
                     last_fk = top.first_k;
                 }
@@ -3762,27 +3833,24 @@ bool build_weiner_links(const std::vector<IdxT>& sa, const std::vector<IdxT>& b_
             while (true) {
                 size_t ti = next_t.fetch_add(1, std::memory_order_relaxed);
                 if (ti >= tok_order.size()) break;
-                walk(tok_order[ti], vstk, false, [&](IdxT x, IdxT) {
+                walk(tok_order[ti], vstk, false, [&](size_t x, IdxT) {
                     deg_a[x].fetch_add(1, std::memory_order_relaxed);
                 });
             }
         });
+        constexpr uint64_t MAX_E = (sizeof(IdxT) == 4) ? uint64_t(UINT32_MAX) : ((1ULL << 40) - 1);
         bool edge_overflow = false;
         edge_head.resize(S_rep + 1);
-        IdxT* ehd = edge_head.storage.data();
+        EdgeT* ehd = edge_head.data();
         size_t E_rep = 0;
         for (size_t v = 0; v < S_rep; ++v) {
-            if constexpr (sizeof(IdxT) == 4) {
-                if (E_rep > UINT32_MAX) { edge_overflow = true; break; }
-            }
-            ehd[v] = static_cast<IdxT>(E_rep);
+            if (E_rep > MAX_E) { edge_overflow = true; break; }
+            ehd[v] = static_cast<EdgeT>(E_rep);
             E_rep += deg_a[v].load(std::memory_order_relaxed);
             deg_a[v].store(0, std::memory_order_relaxed);
         }
-        if constexpr (sizeof(IdxT) == 4) {
-            if (edge_overflow || E_rep > UINT32_MAX) return false;
-        }
-        ehd[S_rep] = static_cast<IdxT>(E_rep);
+        if (edge_overflow || E_rep > MAX_E) return false;
+        ehd[S_rep] = static_cast<EdgeT>(E_rep);
         edge_td.resize(E_rep);
         uint64_t* etd = edge_td.storage.data();
         next_t.store(0);
@@ -3792,8 +3860,8 @@ bool build_weiner_links(const std::vector<IdxT>& sa, const std::vector<IdxT>& b_
                 size_t ti = next_t.fetch_add(1, std::memory_order_relaxed);
                 if (ti >= tok_order.size()) break;
                 uint32_t w = tok_order[ti];
-                walk(w, vstk, true, [&](IdxT x, IdxT dst) {
-                    IdxT pos = ehd[x] + deg_a[x].fetch_add(1, std::memory_order_relaxed);
+                walk(w, vstk, true, [&](size_t x, IdxT dst) {
+                    size_t pos = static_cast<size_t>(ehd[x]) + deg_a[x].fetch_add(1, std::memory_order_relaxed);
                     etd[pos] = SAM<IdxT>::pack_edge(w, dst);
                 });
             }
@@ -3802,33 +3870,33 @@ bool build_weiner_links(const std::vector<IdxT>& sa, const std::vector<IdxT>& b_
     };
 
     bool ok_edges = (max_depth <= 512)
-        ? run_passes([&](IdxT u, IdxT v) -> IdxT {
+        ? run_passes([&](size_t u, size_t v) -> size_t {
               while (u != v) {
-                  if (ln_p[u] > ln_p[v]) u = static_cast<IdxT>(lk_p[u]);
-                  else v = static_cast<IdxT>(lk_p[v]);
+                  if (ln_p[u] > ln_p[v]) u = static_cast<size_t>(lk_p[u]);
+                  else v = static_cast<size_t>(lk_p[v]);
               }
               return u;
           })
         : [&]() {
-              std::vector<IdxT> hld_top;
-              build_hld<IdxT>(st_link, hld_top);
-              const IdxT* top_p = hld_top.data();
-              return run_passes([&](IdxT u, IdxT v) -> IdxT {
+              std::vector<StateT> hld_top;
+              build_hld<StateT>(st_link, hld_top);
+              const StateT* top_p = hld_top.data();
+              return run_passes([&](size_t u, size_t v) -> size_t {
                   while (top_p[u] != top_p[v]) {
-                      if (ln_p[top_p[u]] < ln_p[top_p[v]]) std::swap(u, v);
-                      u = static_cast<IdxT>(lk_p[top_p[u]]);
+                      if (ln_p[static_cast<size_t>(top_p[u])] < ln_p[static_cast<size_t>(top_p[v])]) std::swap(u, v);
+                      u = static_cast<size_t>(lk_p[static_cast<size_t>(top_p[u])]);
                   }
                   return ln_p[u] < ln_p[v] ? u : v;
               });
           }();
-    std::vector<IdxT>().swap(bwt_pos);
+    std::vector<PosT>().swap(bwt_pos);
     if (!ok_edges) return false;
 
-    const IdxT* ehd = edge_head.storage.data();
+    const EdgeT* ehd = edge_head.data();
     uint64_t* etd = edge_td.storage.data();
     parallel_dynamic(S_rep - 1, 2048, n_threads, [&](size_t lo, size_t hi) {
         for (size_t v = lo + 1; v <= hi; ++v) {
-            size_t s = ehd[v], e = ehd[v + 1];
+            size_t s = static_cast<size_t>(ehd[v]), e = static_cast<size_t>(ehd[v + 1]);
             if (e - s <= 1) continue;
             if (e - s <= 32) {
                 for (size_t i = s + 1; i < e; ++i) {
@@ -3844,23 +3912,25 @@ bool build_weiner_links(const std::vector<IdxT>& sa, const std::vector<IdxT>& b_
     });
     root_trans.assign(vocab_size + 1, 0);
     for (uint32_t w = 0; w <= vocab_size; ++w) {
-        IdxT lo = b_off[w + 1], hi = b_off[w + 2];
+        size_t lo = static_cast<size_t>(b_off[w + 1]), hi = static_cast<size_t>(b_off[w + 2]);
         if (lo == hi) continue;
         if (hi - lo == 1) {
-            root_trans.mut(w) = static_cast<IdxT>(S_rep + M - 1 - size_t(sap[lo]));
+            root_trans.mut(w) = static_cast<IdxT>(S_rep + M - 1 - static_cast<size_t>(sap[lo]));
         } else {
-            IdxT u = lp_p[lo];
-            while (lk_p[u] > 0) u = static_cast<IdxT>(lk_p[u]);
-            root_trans.mut(w) = u;
+            size_t u = static_cast<size_t>(lp_p[lo]);
+            while (static_cast<size_t>(lk_p[u]) > 0) u = static_cast<size_t>(lk_p[u]);
+            root_trans.mut(w) = static_cast<IdxT>(u);
         }
     }
     return true;
 }
 
-template <typename IdxT>
+template <typename IdxT, typename PosT = IdxT, typename StateT = IdxT>
 ModelBase* fit_impl(const uint32_t* tokens, const uint32_t* lens, size_t n_docs, uint32_t vocab_size,
                     int32_t order, double m_prior, double eps, int n_threads, int verbose,
                     bool trainer_mode = false, bool* out_overflow = nullptr) {
+    using LinkT = std::make_signed_t<IdxT>;
+    using EdgeT = std::conditional_t<sizeof(IdxT) == 4, uint32_t, U40>;
     if (order < 0 || vocab_size == 0 || vocab_size >= (1U << 23) || !(m_prior > 0.0) || !(eps > 0.0))
         return nullptr;
     n_threads = clamp_threads(n_threads);
@@ -3875,21 +3945,6 @@ ModelBase* fit_impl(const uint32_t* tokens, const uint32_t* lens, size_t n_docs,
     for (size_t d = 0; d < n_docs; ++d) doc_off[d + 1] = doc_off[d] + lens[d];
     const size_t N = doc_off[n_docs];
 
-    // Single-root placeholder for order=1 and empty corpora, so compact()/save() stay uniform.
-    auto init_trivial = [&]() {
-        m->F.root_trans.assign(vocab_size + 1, 0);
-        m->F.link.assign(1, -1);
-        m->F.len.assign(1, 0);
-        m->F.occ.assign(1, 0);
-        m->F.edge_head.assign(2, 0);
-        m->cstar.assign(1, 0);
-        m->tot_cs.assign(1, 0);
-        m->gamma_cont.assign(1, 1.0);
-        m->p1.assign(vocab_size, 1.0 / double(vocab_size));
-        m->D_cont.assign(1, {0.5, 0.5, 0.5});
-        m->prepare_products();
-    };
-
     std::atomic<int> bad{0};
     parallel_for(N, n_threads, [&](size_t lo, size_t hi, int) {
         for (size_t i = lo; i < hi && !bad.load(std::memory_order_relaxed); ++i)
@@ -3898,7 +3953,10 @@ ModelBase* fit_impl(const uint32_t* tokens, const uint32_t* lens, size_t n_docs,
     if (bad.load(std::memory_order_relaxed)) { delete m; return nullptr; }
 
     if (order == 1 || N + n_docs == 0) {
-        init_trivial();
+        m->F.root_trans.assign(vocab_size + 1, 0);
+        m->p1.assign(vocab_size, 1.0 / double(vocab_size));
+        m->D_cont.assign(1, {0.5, 0.5, 0.5});
+        m->prepare_products();
         if (N == 0) {
             m->p_emp.assign(vocab_size, 1.0 / double(vocab_size));
         } else {
@@ -3907,7 +3965,11 @@ ModelBase* fit_impl(const uint32_t* tokens, const uint32_t* lens, size_t n_docs,
             double denom = double(N) + eps * double(vocab_size);
             for (uint32_t w = 0; w < vocab_size; ++w) m->p_emp.mut(w) = (m->p_emp[w] + eps) / denom;
         }
-        m->compact(n_threads);
+        m->compact_from(1, n_threads,
+                        [](size_t) { return LinkT(-1); }, [](size_t) { return LinkT(0); },
+                        [](size_t) { return IdxT(0); }, [](size_t) { return uint32_t(0); },
+                        [](size_t) { return IdxT(0); }, [](size_t) { return 1.0; },
+                        [](size_t) { return IdxT(0); });
         return m;
     }
 
@@ -3935,45 +3997,57 @@ ModelBase* fit_impl(const uint32_t* tokens, const uint32_t* lens, size_t n_docs,
         });
         tp[M - 1] = sep_s;
     };
-    std::vector<IdxT> sa, b_off, lcp;
-    IdxT rank_of_last = 0;
+    std::vector<PosT> sa, b_off, lcp;
+    size_t rank_of_last = 0;
     if (use_t16) {
         fill_rev(T16);
-        parallel_sa_lcp<IdxT, uint16_t>(T16, M, SEP + 1, n_threads, sa, b_off, rank_of_last, lcp);
+        parallel_sa_lcp<PosT, uint16_t>(T16, M, SEP + 1, n_threads, sa, b_off, rank_of_last, lcp);
     } else {
         fill_rev(T32);
-        parallel_sa_lcp<IdxT, uint32_t>(T32, M, SEP + 1, n_threads, sa, b_off, rank_of_last, lcp);
+        parallel_sa_lcp<PosT, uint32_t>(T32, M, SEP + 1, n_threads, sa, b_off, rank_of_last, lcp);
     }
     log_stage(verbose, "Suffix array & LCP", t_stage);
     t_stage = now_sec();
 
     // 2. Parallel Suffix Tree ST(T^R) -> S_rep states (link, len, occ, cstar) + leaf_parent.
-    std::vector<IdxT> leaf_parent;
-    size_t max_depth = build_suffix_tree<IdxT>(sa, b_off, lcp, n_threads, m->F.link.storage,
-                                               m->F.len.storage, m->F.occ.storage,
-                                               m->cstar.storage, leaf_parent);
-    const size_t S_rep = m->F.link.storage.size();
+    constexpr uint64_t kMaxStates = (sizeof(StateT) == 4)
+                                        ? (sizeof(IdxT) == 4 ? (1ULL << 31) : (uint64_t(UINT32_MAX) - 1))
+                                        : (1ULL << 40);
+    std::vector<StateT> st_link, leaf_parent;
+    std::vector<PosT> st_len, st_occ;
+    std::vector<uint32_t> st_cstar;
+    size_t max_depth = build_suffix_tree<PosT, StateT, kMaxStates>(sa, b_off, lcp, n_threads, st_link,
+                                                                   st_len, st_occ, st_cstar, leaf_parent);
+    if (max_depth == SIZE_MAX) {
+        if (out_overflow) *out_overflow = true;
+        delete m;
+        return nullptr;
+    }
+    const size_t S_rep = st_link.size();
     m->n_states = S_rep;
     log_stage(verbose, "Suffix tree", t_stage);
     t_stage = now_sec();
 
     // 3. Parallel BWT bucket sort (then release T) + Parallel Virtual-Tree Weiner Links.
-    std::vector<IdxT> bwt_off, bwt_pos;
+    std::vector<PosT> bwt_off, bwt_pos;
     auto run_bwt = [&](auto& T) {
         const auto* tp = T.data();
-        const IdxT* sap = sa.data();
+        const PosT* sap = sa.data();
         parallel_bucket_sort(M, size_t(vocab_size) + 1, n_threads,
                              [&](size_t i) -> int64_t {
-                                 return sap[i] > 0 ? int64_t(tp[sap[i] - 1] - 1) : -1;
+                                 size_t s = static_cast<size_t>(sap[i]);
+                                 return s > 0 ? int64_t(tp[s - 1] - 1) : -1;
                              },
                              bwt_off, bwt_pos);
         std::decay_t<decltype(T)>().swap(T);
     };
     if (use_t16) run_bwt(T16);
     else run_bwt(T32);
-    if (!build_weiner_links<IdxT>(sa, b_off, rank_of_last, bwt_off, bwt_pos, m->F.link.storage,
-                                  m->F.len.storage, leaf_parent, vocab_size, max_depth, n_threads,
-                                  m->F.edge_head, m->F.edge_td, m->F.root_trans)) {
+    std::vector<EdgeT> st_ehd;
+    if (!build_weiner_links<PosT, StateT, EdgeT, IdxT>(sa, b_off, rank_of_last, bwt_off, bwt_pos,
+                                                       st_link, st_len, leaf_parent, vocab_size,
+                                                       max_depth, n_threads, st_ehd,
+                                                       m->F.edge_td, m->F.root_trans)) {
         if (out_overflow) *out_overflow = true;
         delete m;
         return nullptr;
@@ -3981,10 +4055,10 @@ ModelBase* fit_impl(const uint32_t* tokens, const uint32_t* lens, size_t n_docs,
     log_stage(verbose, "Weiner links", t_stage);
     t_stage = now_sec();
 
-    m->estimate_discounts(sa, leaf_parent, n_threads);
-    // Release SA and leaf_parent immediately (saves ~33 GB on 10 GB 64-bit / ~17 GB on 32-bit).
-    std::vector<IdxT>().swap(sa);
-    std::vector<IdxT>().swap(leaf_parent);
+    m->estimate_discounts(sa, leaf_parent, st_link, st_len, st_cstar, n_threads);
+    // Release SA and leaf_parent immediately before allocating corpus/FlatNodes.
+    std::vector<PosT>().swap(sa);
+    std::vector<StateT>().swap(leaf_parent);
 
     // Store raw stream SEP doc_0 SEP ... doc_{D-1} SEP in parallel for O(1) unique-suffix continuation.
     m->corpus_len = M;
@@ -4016,8 +4090,8 @@ ModelBase* fit_impl(const uint32_t* tokens, const uint32_t* lens, size_t n_docs,
         if (!vw) continue;
         double cs;
         if (static_cast<size_t>(vw) < S_rep) {
-            m->p_emp.mut(w) = double(m->F.occ[vw]);
-            cs = (m->F.len[vw] == 1) ? double(m->cstar[vw]) : 1.0;
+            m->p_emp.mut(w) = double(static_cast<uint64_t>(st_occ[vw]));
+            cs = (static_cast<uint64_t>(st_len[vw]) == 1) ? double(st_cstar[vw]) : 1.0;
         } else {
             m->p_emp.mut(w) = 1.0;
             cs = 1.0;  // pos >= 1 since T[0] == SEP, so original len = pos + 1 >= 2 != 1
@@ -4033,31 +4107,35 @@ ModelBase* fit_impl(const uint32_t* tokens, const uint32_t* lens, size_t n_docs,
     }
 
     // Fused single pass: per-state continuation sums tot_cs[v] and gamma_cont[v] on S_rep.
-    // In trainer_mode (compact=False), write FlatNodes directly without allocating tot_cs/gamma_cont.
+    // In trainer_mode (compact=False), write FlatNodes directly without allocating tot/gamma arrays.
     FlatNode<IdxT>* fn = nullptr;
+    std::vector<PosT> st_tot;
+    std::vector<double> st_gam;
     if (trainer_mode) {
         m->flat_nodes.resize(S_rep + 1);
         fn = m->flat_nodes.storage.data();
-        fn[0] = FlatNode<IdxT>{m->F.edge_head[0], m->F.link[0], m->F.len[0], m->F.occ[0], 0, m->cstar[0], 1.0};
-        fn[S_rep] = FlatNode<IdxT>{m->F.edge_head[S_rep], -1, 0, 0, 0, 0, 1.0};
+        fn[0] = FlatNode<IdxT>{static_cast<IdxT>(static_cast<uint64_t>(st_ehd[0])), LinkT(-1), 0,
+                               static_cast<IdxT>(static_cast<uint64_t>(st_occ[0])), 0, st_cstar[0], 1.0};
+        fn[S_rep] = FlatNode<IdxT>{static_cast<IdxT>(static_cast<uint64_t>(st_ehd[S_rep])), LinkT(-1),
+                                   0, 0, 0, 0, 1.0};
     } else {
-        m->tot_cs.assign(S_rep, 0);
-        m->gamma_cont.assign(S_rep, 1.0);
+        st_tot.assign(S_rep, 0);
+        st_gam.assign(S_rep, 1.0);
     }
     parallel_for(S_rep - 1, n_threads, [&](size_t lo, size_t hi, int) {
         for (size_t idx = lo; idx < hi; ++idx) {
-            IdxT v = static_cast<IdxT>(idx + 1);
-            int64_t L_v = m->F.len[v];
-            IdxT eb = m->F.edge_head[v], ee = m->F.edge_head[v + 1];
-            IdxT tot = 0;
+            size_t v = idx + 1;
+            uint64_t L_v = static_cast<uint64_t>(st_len[v]);
+            size_t eb = static_cast<size_t>(st_ehd[v]), ee = static_cast<size_t>(st_ehd[v + 1]);
+            uint64_t tot = 0;
             uint32_t c1 = 0, c2 = 0, c3 = 0;
-            for (IdxT e = eb; e < ee; ++e) {
+            for (size_t e = eb; e < ee; ++e) {
                 uint64_t td = m->F.edge_td[e];
                 if (SAM<IdxT>::tok_of(td) == SEP) continue;
-                IdxT dst = SAM<IdxT>::dst_of(td);
-                IdxT cs = static_cast<size_t>(dst) < S_rep
-                              ? ((m->F.len[dst] == L_v + 1) ? m->cstar[dst] : 1)
-                              : ((static_cast<size_t>(dst) - S_rep == static_cast<size_t>(L_v)) ? 0 : 1);
+                size_t dst = static_cast<size_t>(SAM<IdxT>::dst_of(td));
+                uint64_t cs = dst < S_rep
+                                  ? ((static_cast<uint64_t>(st_len[dst]) == L_v + 1) ? st_cstar[dst] : 1ULL)
+                                  : ((dst - S_rep == L_v) ? 0ULL : 1ULL);
                 tot += cs;
                 c1 += (cs == 1); c2 += (cs == 2); c3 += (cs >= 3);
             }
@@ -4067,42 +4145,76 @@ ModelBase* fit_impl(const uint32_t* tokens, const uint32_t* lens, size_t n_docs,
                 gam = (D[0] * c1 + D[1] * c2 + D[2] * c3) / double(tot);
             }
             if (trainer_mode) {
-                fn[v] = FlatNode<IdxT>{eb, m->F.link[v], m->F.len[v], m->F.occ[v], tot, m->cstar[v], gam};
+                fn[v] = FlatNode<IdxT>{static_cast<IdxT>(eb),
+                                       static_cast<LinkT>(static_cast<uint64_t>(st_link[v])),
+                                       static_cast<LinkT>(L_v),
+                                       static_cast<IdxT>(static_cast<uint64_t>(st_occ[v])),
+                                       static_cast<IdxT>(tot), st_cstar[v], gam};
             } else {
-                m->tot_cs.mut(v) = tot;
-                m->gamma_cont.mut(v) = gam;
+                st_tot[v] = static_cast<PosT>(tot);
+                st_gam[v] = gam;
             }
         }
     });
     log_stage(verbose, "Discounts & backoff", t_stage);
     t_stage = now_sec();
     if (trainer_mode) {
-        m->F.link.release(); m->F.len.release(); m->F.occ.release(); m->F.edge_head.release();
-        m->cstar.release();
         log_stage(verbose, "Trainer view", t_stage);
     } else {
-        m->compact(n_threads);
+        m->compact_from(
+            S_rep, n_threads,
+            [&](size_t v) -> LinkT { return v == 0 ? LinkT(-1) : static_cast<LinkT>(static_cast<uint64_t>(st_link[v])); },
+            [&](size_t v) -> LinkT { return static_cast<LinkT>(static_cast<uint64_t>(st_len[v])); },
+            [&](size_t v) -> IdxT { return static_cast<IdxT>(static_cast<uint64_t>(st_occ[v])); },
+            [&](size_t v) -> uint32_t { return st_cstar[v]; },
+            [&](size_t v) -> IdxT { return static_cast<IdxT>(static_cast<uint64_t>(st_tot[v])); },
+            [&](size_t v) -> double { return st_gam[v]; },
+            [&](size_t v) -> IdxT { return static_cast<IdxT>(static_cast<uint64_t>(st_ehd[v])); });
         log_stage(verbose, "Compact index", t_stage);
     }
     return m;
 }
 
+// Smooth 4-tier per-field index width dispatch (zero 64-bit memory cliff):
+//   Tier 0 (M < 2^31 - 64, ~0-10 GB):      IdxT=u32, PosT=u32, StateT=u32, EdgeT=u32 (~37 B/tok)
+//   Tier 1 (M < 2^32 - 64, ~10-20 GB):     IdxT=u64, PosT=u32, StateT=u32, EdgeT=U40 (~38 B/tok)
+//   Tier 2 (M >= 2^32, S_rep < 2^32 - 1):  IdxT=u64, PosT=U40, StateT=u32, EdgeT=U40 (~39 B/tok, up to ~60 GB)
+//   Tier 3 (S_rep >= 2^32 - 1, up to 5TB): IdxT=u64, PosT=U40, StateT=U40, EdgeT=U40 (~41 B/tok)
 ModelBase* fit_dispatch(const uint32_t* tokens, const uint32_t* lens, size_t n_docs,
                         uint32_t vocab_size, int32_t order, double m_prior, double eps,
                         int n_threads, int verbose, bool trainer_mode) {
     size_t N = 0;
     for (size_t d = 0; d < n_docs; ++d) N += lens[d];
-    // Repeat-only ST(T^R) has S_rep < M and dst = S_rep + pos < 2M < 2^32 whenever M < 2^31;
-    // any rare E_rep > UINT32_MAX overflow falls back automatically to 64-bit indices.
-    if (N + n_docs + 1 < (1ULL << 31) - 64) {
+    const size_t M = N + n_docs + 1;
+    if (M >= (1ULL << 40) - 64) return nullptr;
+    if (M < (1ULL << 31) - 64) {
         bool overflow = false;
-        if (auto* m = fit_impl<uint32_t>(tokens, lens, n_docs, vocab_size, order, m_prior, eps,
-                                         n_threads, verbose, trainer_mode, &overflow))
+        if (auto* m = fit_impl<uint32_t, uint32_t, uint32_t>(
+                tokens, lens, n_docs, vocab_size, order, m_prior, eps, n_threads, verbose,
+                trainer_mode, &overflow))
             return m;
         if (!overflow) return nullptr;
     }
-    return fit_impl<uint64_t>(tokens, lens, n_docs, vocab_size, order, m_prior, eps, n_threads,
-                              verbose, trainer_mode);
+    if (M < (1ULL << 32) - 64) {
+        bool overflow = false;
+        if (auto* m = fit_impl<uint64_t, uint32_t, uint32_t>(
+                tokens, lens, n_docs, vocab_size, order, m_prior, eps, n_threads, verbose,
+                trainer_mode, &overflow))
+            return m;
+        if (!overflow) return nullptr;
+        return fit_impl<uint64_t, U40, U40>(tokens, lens, n_docs, vocab_size, order, m_prior, eps,
+                                            n_threads, verbose, trainer_mode);
+    }
+    if (M < 11000000000ULL) {  // ~55 GB: S_rep ~ 0.30-0.35M almost always fits in uint32_t (< 2^32 - 1)
+        bool overflow = false;
+        if (auto* m = fit_impl<uint64_t, U40, uint32_t>(
+                tokens, lens, n_docs, vocab_size, order, m_prior, eps, n_threads, verbose,
+                trainer_mode, &overflow))
+            return m;
+        if (!overflow) return nullptr;
+    }
+    return fit_impl<uint64_t, U40, U40>(tokens, lens, n_docs, vocab_size, order, m_prior, eps,
+                                        n_threads, verbose, trainer_mode);
 }
 
 int32_t resolve_query_order(ModelBase* m, int32_t query_order, int n_threads) {
@@ -4174,12 +4286,24 @@ AG_API void* ag_load(const char* path) {
     return (flags & 1U) ? load_as(uint64_t{}) : load_as(uint32_t{});
 }
 
-// Test hook: force the 64-bit index path on small corpora to verify 32/64-bit bit-parity.
+// Test hooks: force any build width tier (0..3) on small/medium corpora to verify bit-parity & RSS.
+AG_API void* ag_fit_tier(const uint32_t* tokens, const uint32_t* lens, size_t n_docs,
+                         uint32_t vocab_size, int32_t order, double m_prior, double eps,
+                         int n_threads, int verbose, int tier, int trainer_mode) {
+    switch (tier) {
+        case 0: return fit_impl<uint32_t, uint32_t, uint32_t>(tokens, lens, n_docs, vocab_size, order, m_prior, eps, n_threads, verbose, trainer_mode != 0);
+        case 1: return fit_impl<uint64_t, uint32_t, uint32_t>(tokens, lens, n_docs, vocab_size, order, m_prior, eps, n_threads, verbose, trainer_mode != 0);
+        case 2: return fit_impl<uint64_t, U40, uint32_t>(tokens, lens, n_docs, vocab_size, order, m_prior, eps, n_threads, verbose, trainer_mode != 0);
+        case 3: return fit_impl<uint64_t, U40, U40>(tokens, lens, n_docs, vocab_size, order, m_prior, eps, n_threads, verbose, trainer_mode != 0);
+        default: return nullptr;
+    }
+}
+
 AG_API void* ag_fit_64(const uint32_t* tokens, const uint32_t* lens, size_t n_docs,
                        uint32_t vocab_size, int32_t order, double m_prior, double eps,
                        int n_threads, int verbose) {
-    return fit_impl<uint64_t>(tokens, lens, n_docs, vocab_size, order, m_prior, eps, n_threads,
-                              verbose);
+    return fit_impl<uint64_t, U40, U40>(tokens, lens, n_docs, vocab_size, order, m_prior, eps,
+                                        n_threads, verbose);
 }
 
 AG_API int ag_get_order(const void* handle) { return static_cast<const ModelBase*>(handle)->order; }

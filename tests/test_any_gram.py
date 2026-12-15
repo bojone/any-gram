@@ -921,6 +921,11 @@ def test_32_vs_64_bit_parity():
         ctypes.c_double, ctypes.c_int, ctypes.c_int
     ]
     lib.ag_fit_64.restype = ctypes.c_void_p
+    lib.ag_fit_tier.argtypes = [
+        U32P, U32P, ctypes.c_size_t, ctypes.c_uint32, ctypes.c_int32, ctypes.c_double,
+        ctypes.c_double, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int
+    ]
+    lib.ag_fit_tier.restype = ctypes.c_void_p
 
     rng = np.random.default_rng(2026)
     with tempfile.TemporaryDirectory() as td:
@@ -942,6 +947,20 @@ def test_32_vs_64_bit_parity():
             lib.ag_free(h64)
             assert struct.unpack('<I', p32.read_bytes()[56:60])[0] == 0
             assert struct.unpack('<I', p64.read_bytes()[56:60])[0] == 1
+            if trial in (0, 3):
+                tflat, tlens = _pack_docs(test_docs)
+                ref_b = None
+                for tier in range(4):
+                    for tr in (0, 1):
+                        ht = lib.ag_fit_tier(flat, lens, len(lens), V, 0, 50.0, 1e-4, 4, 0, tier,
+                                             tr)
+                        assert ht
+                        bt = lib.ag_score(ht, tflat, tlens, len(tlens), 0, 4, None)
+                        lib.ag_free(ht)
+                        if ref_b is None:
+                            ref_b = bt
+                        else:
+                            assert abs(bt - ref_b) <= 1e-12 * max(1.0, abs(ref_b))
             with AnyGram.load(p32, n_threads=4) as m32, AnyGram.load(p64, n_threads=4) as m64:
                 for n in (1, 2, 3, 6, 'inf'):
                     a = np.concatenate(m32.scores(test_docs, order=n))

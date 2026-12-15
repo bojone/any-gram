@@ -123,15 +123,15 @@ lm3 = AnyGram.load('model.agm', n_threads=32, unpack=True)  # flat arrays for ma
 
 ### Memory Footprint & Large Corpora
 
-For `order='inf'`, index size scales linearly with the token count $`N`$. With $`M = N + D + 1`$ denoting the stream length including $`D`$ document separators, the engine uses 32-bit indices whenever $`M < 2^{31} - 64`$ (~2.14B tokens / ~10 GB of text, automatically falling back to 64-bit if rare pathological corpora exceed $`E_{\mathrm{rep}} > 2^{32} - 1`$ edges) and switches automatically to 64-bit indices beyond: under the parallel suffix-array + parallel reversed suffix-tree + direct-climb virtual-tree Weiner-link builder, peak build RSS is only **~38–42 B/token (32-bit)** and **~56 B/token (64-bit)** on 30 GB corpora, while the lossless `ANYGRAM1` file is only **12.4–16.9 B/token**, supporting tens to hundreds of GB of text on a single high-memory node:
+For `order='inf'`, index size scales linearly with the token count $`N`$. With $`M = N + D + 1`$ denoting the stream length including $`D`$ document separators, the builder dispatches across four smooth per-field index-width tiers (`PosT`, `StateT`, and `EdgeT` independently choose 4-byte `uint32_t` or byte-aligned 5-byte `U40`, eliminating the 32→64-bit memory cliff): **~37–40 B/token** up to ~10 GB ($`M < 2^{31}`$), **~38.2 B/token** for 10–20 GB ($`M < 2^{32}`$), **~38.5–39.7 B/token** for 20–60 GB ($`S_{\mathrm{rep}} < 2^{32} - 1`$), and **~40.3–41.6 B/token** from 60 GB up to ~5 TB ($`M < 2^{40}`$), while the lossless `ANYGRAM1` file is only **12.4–16.9 B/token**, supporting tens to hundreds of GB of text on a single high-memory node:
 
 | Corpus | Tokens | Peak RSS | Model Size | Time |
 | :--- | ---: | ---: | ---: | ---: |
 | 96 MB (ZH/EN/code, 50k vocab) | 19.6M | 0.82 GB | 0.24 GB | 0.9 s |
 | 300 MB (ZH/EN/code, 50k vocab) | 59.4M | 2.43 GB | 0.75 GB | 2.5 s |
 | 900 MB (ZH/EN/code, 100k vocab) | 166.7M | 6.69 GB | 2.81 GB | 7.2 s |
-| 10 GB (ZH/EN/code, 50k vocab) | 2.06B | 77.4 GB | 28.4 GB | 1.6 min (fit) |
-| 30 GB (WuDao ZH, 20k vocab) | 6.94B | 390.6 GB | 109.8 GB | 7.6 min (fit) |
+| 10 GB (ZH/EN/code, 50k vocab) | 2.06B | 76.2 GB | 28.4 GB | 1.4 min (fit) |
+| 30 GB (WuDao ZH, 20k vocab) | 6.94B | 267.3 GB | 109.8 GB | 5.3 min (fit) |
 
 (96M–900M fit-plus-save times were measured with `ANYGRAM1` and 48 threads; 10 GB and 30 GB are fresh end-to-end 64-thread pure fit measurements, with disk save taking 28.6 s and 254.3 s respectively—see [Benchmarks](benchmarks_en.md). Memory uses decimal GB.)
 

@@ -301,7 +301,10 @@ We only store `cstar[v]` for each repeated state's *longest* string $`s_{L_{\max
 $$
 c^\ast(s_k w) = \mathbb{1}\big[\mathrm{trans}_F(v, w) \ne 0\big], \qquad
 \sum_{w' \in \mathcal{V}} c^\ast(s_k w') = \deg_F(v), \qquad
-\gamma_{k+1}(s_k) = \begin{cases} \hat{D}_{k+1,1}, & \deg_F(v) > 0 \\ 1, & \deg_F(v) = 0 \end{cases}
+\gamma_{k+1}(s_k) = \begin{cases}
+\hat{D}_{k+1,1}, & \deg_F(v) > 0 \\
+1, & \deg_F(v) = 0
+\end{cases}
 $$
 
 (Since every seen non-$`\mathrm{SEP}`$ edge has $`c^\ast = 1`$, the numerator of $`\gamma_{k+1}`$ is $`\deg_F(v) \hat{D}_{k+1,1}`$ and the denominator is $`\deg_F(v)`$, canceling to $`\hat{D}_{k+1,1}`$.)
@@ -340,13 +343,16 @@ extending linearly with slope $`\log \bar{D}_1`$ beyond $`J`$.
 
 ## 4. Complexity, Fit-Once Multi-Order Queries & Sampling
 
-- **Build**: Parallel suffix-array sorting and Kasai LCP take $`O(M \log M)`$ worst-case time and $`O(M)`$ peak space (~38–42 B/token in 32-bit mode, ~56–57 B/token in 64-bit mode); building $`\mathrm{ST}(T^R)`$ in parallel across `lcp == 0` boundaries takes $`O(M)`$; per-token parallel virtual-tree Weiner links use zero-memory direct-climb LCA (falling back to HLD on pathological deep trees) in $`O(E_{\mathrm{rep}} \log S_{\mathrm{rep}})`$ worst-case time. Full-order discount estimation takes $`O(M + J)`$.
+- **Build**: Parallel suffix-array sorting and Kasai LCP take $`O(M \log M)`$ worst-case time and $`O(M)`$ peak space (~37–42 B/token across all four 32-bit / 5-byte `U40` tiers from 0 GB to 5 TB); building $`\mathrm{ST}(T^R)`$ in parallel across `lcp == 0` boundaries takes $`O(M)`$; per-token parallel virtual-tree Weiner links use zero-memory direct-climb LCA (falling back to HLD on pathological deep trees) in $`O(E_{\mathrm{rep}} \log S_{\mathrm{rep}})`$ worst-case time. Full-order discount estimation takes $`O(M + J)`$.
 - **Scoring**: Amortized $`O(1)`$ state updates per token, at most one edge lookup per suffix-link ancestor, and $`O(1)`$ interval jumps—reaching tens to nearly a hundred million tokens/s at 32 threads.
 - **Fit once, query any order**: Because $`\bar{D}`$, $`\hat{D}_k`$, and $`S_{\mathrm{rep}}`$ are independent of $`n`$, querying any finite order $`n \ge 2`$ on a fitted `AnyGram(order='inf')` model scans only the ~23% repeated states $`S_{\mathrm{rep}}`$ to populate two lightweight caches, matching a separately fitted order-$`n`$ model bit-for-bit:
   1. Order-$`n`$ raw-count histogram and $`\hat{D}_n^{\mathrm{raw}}`$: counts $`\ge 2`$ live entirely in $`S_{\mathrm{rep}}`$, while the exact number of length-$`n`$ raw singletons $`n_1^{\mathrm{raw}}(n)`$ follows from subtracting repeated-window occurrences from the $`M - n + 1`$ total length-$`n`$ windows in $`T`$:
 
 $$
-n_1^{\mathrm{raw}}(n) = (M - n + 1) - \sum_{\substack{v \in S_{\mathrm{rep}} \\ L_{\min}(v) < n \le L_{\max}(v)}} \mathrm{occ}[v]
+n_1^{\mathrm{raw}}(n) = (M - n + 1) - \sum_{\substack{
+v \in S_{\mathrm{rep}} \\
+L_{\min}(v) < n \le L_{\max}(v)
+}} \mathrm{occ}[v]
 $$
 
   2. Sparse top-level backoff weights $`\gamma_n`$ only for repeated states covering length $`n - 1`$ (unique suffixes always have top-level backoff weight $`\hat{D}_{n,1}^{\mathrm{raw}}`$).
@@ -414,7 +420,10 @@ A single finite numeric parameter `loo` $`\le 1`$ unifies standard scoring, fixe
 2. **Unique-span union coverage**: Otherwise, scan $`d`$ forward once: whenever position $`i \in \{0, \dots, L - 1\}`$ lands in a unique leaf (`occ == 1`) with match length $`l_i`$, the entire closed interval $`[i - l_i + 1,\, i]`$ matches the unique enclosing training document $`d'`$ (located via `SEP` in `corpus`). Define the **discontinuous unique overlap rate** as the union coverage of these spans:
 
 $$
-\mathrm{overlap}(d, d') = \frac{1}{L}\left|\bigcup_{\substack{0 \le i < L \\ \text{leaf}(i) \in d'}} [\,i - l_i + 1,\; i\,]\right| \in [0, 1]
+\mathrm{overlap}(d, d') = \frac{1}{L}\left|\bigcup_{\substack{
+0 \le i < L \\
+\text{leaf}(i) \in d'
+}} [\,i - l_i + 1,\; i\,]\right| \in [0, 1]
 $$
 
 Because every suffix-automaton step increases match length by at most 1 ($`l_i \le l_{i-1} + 1`$), both interval endpoints $`i - l_i + 1`$ and $`i`$ are **monotonically non-decreasing**, so a single `last_end` integer per candidate document computes the exact union size in $`O(1)`$ per step. Taking $`d^\ast = \arg\max_{d'} \mathrm{overlap}(d, d')`$, we deduct $`e = d^\ast`$ iff $`\mathrm{overlap}(d, d^\ast) > 0`$ and $`\mathrm{overlap}(d, d^\ast) \ge \tau`$.

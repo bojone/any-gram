@@ -2,7 +2,7 @@
 
 # Implementation Walkthrough
 
-This document maps each subsystem of `any-gram` directly to the source code (`any_gram/_core.cpp`, 4,243 lines; `any_gram/core.py`, 362 lines; `any_gram/_binding.py`, 143 lines), covering key engineering details and edge cases. For mathematical derivations, see [Algorithm & Mathematical Principles](algorithm_en.md).
+This document maps each subsystem of `any-gram` directly to the source code (`any_gram/_core.cpp`, 4,370 lines; `any_gram/core.py`, 362 lines; `any_gram/_binding.py`, 143 lines), covering key engineering details and edge cases. For mathematical derivations, see [Algorithm & Mathematical Principles](algorithm_en.md).
 
 ---
 
@@ -31,7 +31,12 @@ Core reusable building blocks inside `_core.cpp`:
 
 ## 2. Index Representation (`SAM<IdxT>` & `AnyGramModel<IdxT>`)
 
-- **Automatic 32/64-bit indexing**: `fit_dispatch` inspects stream length $`M = N + D + 1`$: because the repeat-only suffix tree strictly satisfies $`S_{\mathrm{rep}} < M`$ and every target ID satisfies $`\mathrm{dst} < S_{\mathrm{rep}} + M < 2M`$, any corpus with $`M < 2^{31} - 64`$ (~2.14B tokens / ~10 GB of text) starts in `IdxT = uint32_t` and validates $`E_{\mathrm{rep}} \le 2^{32} - 1`$ inside `build_weiner_links` (automatically falling back to `IdxT = uint64_t` on rare edge-count overflow); larger corpora dispatch straight to `IdxT = uint64_t`. Header `flags` bit 0 records index width for `ag_load`.
+- **Smooth 4-tier per-field index widths + 5-byte `U40`**: `fit_dispatch` decouples build arrays by actual value range into position/length/count `PosT` (`sa / isa / lcp / bwt_pos / st_len / st_occ / st_tot`), repeated-state ID `StateT` (`leaf_parent / st_link`), and edge offset `EdgeT` (`st_ehd`), replacing monolithic 8-byte `uint64_t` arrays above 32 bits with byte-aligned 5-byte unsigned 40-bit integers `struct U40` (`sizeof == 5, alignof == 1`, zero word-tearing races under parallel scatter writes, covering up to $`2^{40} \approx 1.1 \times 10^{12}`$):
+  - Tier 0 ($`M < 2^{31} - 64`$, 0–10 GB): `IdxT=u32, PosT=u32, StateT=u32, EdgeT=u32` (**37.0 B/token** on 10 GB; auto-fallback on `E_rep` overflow);
+  - Tier 1 ($`M < 2^{32} - 64`$, 10–20 GB): `IdxT=u64, PosT=u32, StateT=u32, EdgeT=U40` (**38.2 B/token** on 10 GB, only +3.2% across 10 GB);
+  - Tier 2 ($`M \ge 2^{32} - 64`$ and $`S_{\mathrm{rep}} < 2^{32} - 1`$, 20–60 GB): `IdxT=u64, PosT=U40, StateT=u32, EdgeT=U40` (**38.5 B/token** on 30 GB; **39.7 B/token** on 10 GB);
+  - Tier 3 ($`S_{\mathrm{rep}} \ge 2^{32} - 1`$, 60 GB–5 TB): `IdxT=u64, PosT=U40, StateT=U40, EdgeT=U40` (**40.3 B/token** on 30 GB; **41.6 B/token** on 10 GB, flat up to 5 TB).
+  `compact_from` encodes `ANYGRAM1` directly from these narrow build arrays without materializing 8-byte intermediates, keeping the binary format 100% unchanged (header `flags` bit 0 records `IdxT` width).
 - **Packed edges & vocab cap $`V < 2^{23}`$**: `SAM<IdxT>` packs each edge as `(uint64_t(w) << TOK_SHIFT) | uint64_t(dst)` with `TOK_SHIFT = 32` (32-bit) or `40` (64-bit, supporting up to $`2^{40}`$ states and leaving 24 high bits for token IDs + `SEP = V`, hence $`V < 2^{23}`$ ≈ 8.38M). Sorting `uint64_t` orders edges by token directly; lookups scan linearly for out-degree $`\le 8`$ and binary-search above.
 - **Repeat-only sub-automaton (`S_rep`) + raw stream (`corpus`)**: ~77% of full SAM states are `occ == 1` unique prefixes. `AnyGramModel` **never materializes unique-prefix states**, keeping only root `0` and repeated states `1..S_rep-1` (~23% of states, ~53% of edges). Edges targeting a unique prefix at position `pos` encode target `S_rep + pos`, paired with the raw stream `corpus = SEP doc_0 SEP ... SEP` (`uint16_t` when $`V < 65535`$, `uint32_t` otherwise).
 - **Per-state stats & closed-form backoff weights**: `len`, `occ`, `cstar`, and `tot_cs` live only on `S_rep` as `SparseU8`; `deg_non_sep(v)` and `eff_count(v) = occ(v) - occ_any(sep_dst(v))` are computed inline in $`O(1)`$ (since `SEP = V` is the largest ID, any `SEP` edge is always the last edge `ee - 1`). ~84% of `gamma_cont` values match the exact closed form `closed_gamma(tot, deg, D)` ($`D_{L+1,1}`$ when `tot == deg`, or $`D_{L+1}(\mathrm{tot})/\mathrm{tot}`$ when `deg == 1`); `compact()` checks bit-equality and stores only the ~16% exceptions via `RankBits gamma_idx` + `gamma_vals`.
@@ -149,7 +154,7 @@ Almost all of the remaining ~28% overhead pays for **byte-aligned zero-decompres
 
 ### 7.2 Peak Build RSS Breakdown (900M / 100k, 166.7M tokens)
 
-- **32-bit peak**: **6.69 GB (40.1 B/token)** (900M / 16k: **9.13 GB = 38.2 B/token**; 10 GB / 50k: **77.4 GB = 37.6 B/token**); **64-bit measured**: forced 64-bit 900M is **10.13 GB (60.8 B/token)**, and 30 GB measures **390.6 GB (56.3 B/token)**.
+- **Smooth tiered peak RSS**: **900M / 100k: 6.69 GB (40.1 B/token)** (900M / 16k: **9.13 GB = 38.2 B/token**); **10 GB / 50k (Tier 0): 76.2 GB (37.0 B/token)**; **30 GB / 20k (Tier 2): 267.3 GB (38.5 B/token)** (and full-`U40` Tier 3 is only 279.4 GB = 40.3 B/token).
 - **Peak live working set** occurs during `build_weiner_links`: `sa` + `leaf_parent` + `bwt_pos` + `st_link/len/occ/cstar` + `edge_td` + `edge_head/deg_a` + input `tokens` (~32.9 B/token in 32-bit mode, plus allocator arena overhead ≈ 38–40 B/token).
 - **Lower bounds**: An absolute in-memory 32-bit parallel floor is ~**16–20 B/token**; without slow Wavelet Trees, the practical floor is ~**24–28 B/token** (~1.4–1.6× below current). Scaling beyond ~150 GB single-node RAM to TB-scale corpora requires external-memory sharded construction (external-sort SA followed by streaming per-`lcp == 0`-bucket ST/Weiner builds).
 
@@ -179,7 +184,7 @@ On 900M (100k, 2.8 GB model ≫ LLC), single-thread `unpack=True` reaches **16.9
 | 900M / 100k (32-bit) | `85.5 s` → **7.2 s** (11.8×) | `16.04 GB` → **6.69 GB** (-58%) | `0.000e+00` |
 | 900M / 16k (32-bit) | `120.7 s` → **13.9 s** (8.7×) | `23.24 GB` → **9.13 GB** (-61%) | `0.000e+00` |
 | 900M / 100k (forced 64-bit fit) | `99.5 s` (w/ save) → **6.4 s** | `19.76 GB` → **10.13 GB** (-49%) | `0.000e+00` |
-| 10 GB / 50k (32-bit fit, 64T) | `47.0 min` → **1.6 min** (30.0×) | `389.9 GB` → **77.4 GB** (-80%) | — (1-doc boundary fixed) |
-| 30 GB / 20k (64-bit fit, 64T) | `251.7 min` → **7.6 min** (32.9×) | `1,255.5 GB` → **390.6 GB** (-69%) | — (1-doc boundary fixed) |
+| 10 GB / 50k (Tier 0 fit, 64T) | `47.0 min` → **1.4 min** (33.7×) | `389.9 GB` → **76.2 GB** (-80%) | `0.000e+00` |
+| 30 GB / 20k (Tier 2 fit, 64T) | `251.7 min` → **5.3 min** (47.2×) | `1,255.5 GB` → **267.3 GB** (-79%) | `0.000e+00` |
 
-The single-file C++17 core totals **4,243 lines** (~3,400 lines for the core build/scoring/LOO engine plus ~840 lines for the perturbation engine).
+The single-file C++17 core totals **4,370 lines** (~3,530 lines for the core build/scoring/LOO engine plus ~840 lines for the perturbation engine).

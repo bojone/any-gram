@@ -310,7 +310,10 @@ $$
 $$
 c^\ast(s_k w) = \mathbb{1}\big[\mathrm{trans}_F(v, w) \ne 0\big], \qquad
 \sum_{w' \in \mathcal{V}} c^\ast(s_k w') = \deg_F(v), \qquad
-\gamma_{k+1}(s_k) = \begin{cases} \hat{D}_{k+1,1}, & \deg_F(v) > 0 \\ 1, & \deg_F(v) = 0 \end{cases}
+\gamma_{k+1}(s_k) = \begin{cases}
+\hat{D}_{k+1,1}, & \deg_F(v) > 0 \\
+1, & \deg_F(v) = 0
+\end{cases}
 $$
 
 （验证第三式：因为每条已见非 $`\mathrm{SEP}`$ 出边的 $`c^\ast`$ 全等于 $`1`$，分子是 $`\deg_F(v) \cdot \hat{D}_{k+1,1}`$，分母是 $`\deg_F(v)`$，约分后精确等于 $`\hat{D}_{k+1,1}`$！）
@@ -353,13 +356,16 @@ $$
 
 ## 4. 复杂度、一次训练多阶查询与自回归采样
 
-- **构建复杂度**：反转流并行后缀数组与 Kasai LCP 最坏时间 $`O(M \log M)`$、峰值空间 $`O(M)`$（实测 32 位仅约 38～42 B/token，64 位约 56～57 B/token）；按 `lcp == 0` 边界并行构造反转后缀树 $`\mathrm{ST}(T^R)`$ 为 $`O(M)`$；按词桶并行的虚树 Weiner 链接默认采用零内存直爬 LCA（超深树自动退回 HLD），最坏时间 $`O(E_{\mathrm{rep}} \log S_{\mathrm{rep}})`$；全阶折扣统计为 $`O(M + J)`$。
+- **构建复杂度**：反转流并行后缀数组与 Kasai LCP 最坏时间 $`O(M \log M)`$、峰值空间 $`O(M)`$（分字段 32 位 / 5 字节 `U40` 四档平滑升宽，0 GB 至 5 TB 实测峰值仅约 37～42 B/token）；按 `lcp == 0` 边界并行构造反转后缀树 $`\mathrm{ST}(T^R)`$ 为 $`O(M)`$；按词桶并行的虚树 Weiner 链接默认采用零内存直爬 LCA（超深树自动退回 HLD），最坏时间 $`O(E_{\mathrm{rep}} \log S_{\mathrm{rep}})`$；全阶折扣统计为 $`O(M + J)`$。
 - **打分复杂度**：流式维护影子状态与唯一后缀游标均摊 $`O(1)`$/token；回退时每个重复祖先状态全程仅查一次边表，整段非最长区间与唯一后缀区间均 $`O(1)`$ 跳跃，实测 32 线程吞吐达数千万至近亿 token/s。
 - **一次训练，任意阶评测**：因为 $`\bar{D}`$、$`\hat{D}_k`$ 与重复状态子自动机均与模型阶数 $`n`$ 无关，`AnyGram(order='inf')` 训练完成后，若要评测任意有限阶 $`n \ge 2`$，只需在占总状态约 23% 的 $`S_{\mathrm{rep}}`$ 上按需补算两项缓存即可得到与单独训练 $`n`$ 阶模型**逐比特一致**的结果：
   1. 第 $`n`$ 阶原始频次直方图与顶层折扣 $`\hat{D}_n^{\mathrm{raw}}`$：其中出现 $`\ge 2`$ 次的串全部落在 $`S_{\mathrm{rep}}`$ 中，而只出现 1 次的长为 $`n`$ 的单例个数 $`n_1^{\mathrm{raw}}(n)`$ 由如下精确恒等式直接给出（无需扫描任何唯一状态）——因为长为 $`M`$ 的拼接流共有 $`M - n + 1`$ 个长度为 $`n`$ 的滑动窗口，扣除全部出现 $`\ge 2`$ 次的状态所占窗口，剩下的每个窗口恰好对应一个唯一的单例串：
 
 $$
-n_1^{\mathrm{raw}}(n) = (M - n + 1) - \sum_{\substack{v \in S_{\mathrm{rep}} \\ L_{\min}(v) < n \le L_{\max}(v)}} \mathrm{occ}[v]
+n_1^{\mathrm{raw}}(n) = (M - n + 1) - \sum_{\substack{
+v \in S_{\mathrm{rep}} \\
+L_{\min}(v) < n \le L_{\max}(v)
+}} \mathrm{occ}[v]
 $$
 
   2. 仅对 $`S_{\mathrm{rep}}`$ 中覆盖长度 $`n - 1`$ 的重复状态计算并稀疏缓存顶层回退权重 $`\gamma_n`$（任何唯一后缀上的顶层回退权重恒为 $`\hat{D}_{n,1}^{\mathrm{raw}}`$，无需存储）。
@@ -427,7 +433,10 @@ $$
 2. **唯一匹配区间并集覆盖率**：若非完整训练文档，对 $`d`$ 做一遍前向流式扫描：每当位置 $`i \in \{0, \dots, L - 1\}`$ 处的最长匹配后缀（长度 $`l_i`$）落入唯一叶子（`occ == 1`），它表明整段闭区间 $`[i - l_i + 1,\, i]`$ 均精确匹配该叶子所在的训练文档 $`d'`$（通过 `corpus` 中的 $`\mathrm{SEP}`$ 定位）。定义 $`d`$ 与 $`d'`$ 的**不连续唯一重叠率**为所有匹配区间的并集覆盖比例：
 
 $$
-\mathrm{overlap}(d, d') = \frac{1}{L}\left|\bigcup_{\substack{0 \le i < L \\ \text{leaf}(i) \in d'}} [\,i - l_i + 1,\; i\,]\right| \in [0, 1]
+\mathrm{overlap}(d, d') = \frac{1}{L}\left|\bigcup_{\substack{
+0 \le i < L \\
+\text{leaf}(i) \in d'
+}} [\,i - l_i + 1,\; i\,]\right| \in [0, 1]
 $$
 
 由于后缀自动机每步最长匹配长度至多增 1（$`l_i \le l_{i-1} + 1`$），区间左右端点 $`i - l_i + 1`$ 与 $`i`$ **同时单调不减**，因此每个候选文档只需维护一个 `last_end` 即可在 $`O(1)`$/步内精确算出并集大小。取最大重叠训练文档 $`d^\ast = \arg\max_{d'} \mathrm{overlap}(d, d')`$，当且仅当 $`\mathrm{overlap}(d, d^\ast) > 0`$ 且 $`\mathrm{overlap}(d, d^\ast) \ge \tau`$ 时令 $`e = d^\ast`$ 执行动态扣减。

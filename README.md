@@ -107,7 +107,7 @@ print('BPB-inf:', lm.bpb(encode_flat(tok, eval_texts), byte_lens))
 - **精度**：`any-gram` 的 6 阶 BPB 与 KenLM-6 差距仅 0.01%～0.11%（两者在折扣收缩与句首处理上不同）；而在**同一个模型**上，$`n=\infty`$ 在全部 6 组对比中都比 KenLM-6 更低（混合 BPB 低 **0.25%～1.31%**，代码 BPB 低 **0.8%～4.4%**）。
 - **效率与体积**：一次训练即可支持 $`1 \le n \le \infty`$ 全阶数查询；`ANYGRAM1` 无损重复状态紧凑格式仅 **12～17 B/token**（96M/900M 体积接近甚至媲美 8-bit 有损量化的 KenLM-6 trie），支持 `mmap` 零拷贝毫秒级冷加载，内存充裕时用 `unpack=True` 进一步提升吞吐。完整对照见下方链接。
 - **全阶评测**：更长上下文通常降低 BPB，但不保证任意语料上逐阶单调；900M 下 BytePiece 8k 词表的 BPB-inf 达 **`1.6262`**（代码 **`1.2200`**）。
-- **大规模语料支持**：自动切换 32 / 64 位索引；**10 GB** 中英代码混合语料（20.6 亿 tokens，BytePiece 50k，64 线程，32 位索引）仅需 **1.6 分钟构建 / 77.4 GB 内存**，`ANYGRAM1` 模型 **28.4 GB**（13.8 B/token），BPB-6 / BPB-inf 为 **`1.1820` / `1.1535`**；**30 GB** 悟道中文（69.4 亿 tokens，BytePiece 20k，64 线程，64 位索引）仅需 **7.6 分钟构建 / 390.6 GB 内存**，模型 **109.8 GB**（15.8 B/token），BPB-6 / BPB-inf 为 **`1.3247` / `1.2786`**。与主流实现的完整对比及选型建议见 [与主流实现的区别](https://github.com/bojone/any-gram/blob/main/docs/distinction.md)，自身完整性能数据与复现脚本见 [性能数据与可复现基准](https://github.com/bojone/any-gram/blob/main/docs/benchmarks.md)。
+- **大规模语料支持**：分字段 32 位 / 5 字节 `U40` 四档平滑升宽（0 GB～5 TB 全程仅 37～42 B/token，零 64 位内存陡跳）；**10 GB** 中英代码混合语料（20.6 亿 tokens，BytePiece 50k，64 线程，Tier 0）仅需 **1.4 分钟构建 / 76.2 GB 内存**，`ANYGRAM1` 模型 **28.4 GB**（13.8 B/token），BPB-6 / BPB-inf 为 **`1.1820` / `1.1535`**；**30 GB** 悟道中文（69.4 亿 tokens，BytePiece 20k，64 线程，Tier 2）仅需 **5.3 分钟构建 / 267.3 GB 内存（38.5 B/token）**，模型 **109.8 GB**（15.8 B/token），BPB-6 / BPB-inf 为 **`1.3247` / `1.2786`**。与主流实现的完整对比及选型建议见 [与主流实现的区别](https://github.com/bojone/any-gram/blob/main/docs/distinction.md)，自身完整性能数据与复现脚本见 [性能数据与可复现基准](https://github.com/bojone/any-gram/blob/main/docs/benchmarks.md)。
 
 ## 引用
 
