@@ -25,7 +25,7 @@ AnyGram(order='inf', m_prior=1e5, eps=1e-4, n_threads=32, verbose=False)
 | `scores(docs, order=None, loo=-1.0)` | 返回 `list[np.ndarray]`，每篇文档一个 `float64` 逐 token 比特数（$`-\log_2 P`$）数组，求和严格等于 `score()` 的总比特数。 |
 | `ppl(docs, order=None, loo=-1.0)` | 返回逐 token 困惑度 $`2^{\text{total\_bits} / \text{total\_tokens}}`$。 |
 | `bpb(docs, byte_lens, order=None, loo=-1.0)` | 返回每字节比特数 $`\text{total\_bits} / \sum \text{byte\_lens}`$。 |
-| `score_delete_words(docs, splits, order=None, loo=True)` | 一阶微扰评估将每个候选词 $`w`$ 全局替换为 $`(a_0, \dots, a_{k-1})`$（$`k \ge 2`$）的 $`n`$ 阶 NLL 变化，返回 `(left_gain, right_gain, counts)`（删除损失为 `-(left_gain + right_gain)`）。 |
+| `score_delete_words(docs, splits, order=None, loo=1.0)` | 一阶微扰评估将每个候选词 $`w`$ 全局替换为 $`(a_0, \dots, a_{k-1})`$（$`k \ge 2`$）的 $`n`$ 阶 NLL 变化，`loo` 口径与 `score()` 统一（默认 `1.0`，负数关闭，`[0, 1]` 为重叠率阈值），返回 `(left_gain, right_gain, counts)`（删除损失为 `-(left_gain + right_gain)`）。 |
 | `next_probs(prefix=(), order=None)` | 返回给定 `prefix`（可为空）的精确下一词分布 `float64[V]`（归一化，浮点求和与 `1` 的误差约 $`10^{-16}`$）。 |
 | `generate(prefix=(), max_tokens=64, order=None, temperature=1.0, eos_token=None, seed=None)` | 自回归采样最多 `max_tokens` 个新 token ID（`temperature=0` 为贪心）。 |
 | `save(path)` / `AnyGram.load(path, n_threads=32, unpack=False)` | 保存或零拷贝 `mmap` 加载 `.agm`（`ANYGRAM1`）；`unpack=True` 展开为平铺 `FlatNode`。 |
@@ -116,7 +116,7 @@ lm = AnyGram(order='inf', n_threads=32).fit(train_docs, vocab_size=10000, compac
 
 # 任意 k >= 2 段替换的 LOO 删除微扰：支持 (w, u, v) 二维数组或 (w, (a_0, ..., a_{k-1})) 变长序列
 splits = [(300, (10, 25)), (4000, (10, 25, 300))]
-left_gain, right_gain, counts = lm.score_delete_words(train_docs, splits, order='inf', loo=True)
+left_gain, right_gain, counts = lm.score_delete_words(train_docs, splits, order='inf', loo=1.0)
 deletion_loss = -(left_gain + right_gain)  # 越小（或越负）越值得删除该 token
 ```
 

@@ -261,36 +261,51 @@ class AnyGram:
         bits, _ = self.score(docs, order=order, loo=loo)
         return float(bits / max(float(np.sum(byte_lens)), 1.0))
 
-    def score_delete_words(self, docs, splits, order=None, loo: bool = True):
+    def score_delete_words(self, docs, splits, order=None, loo: float = 1.0):
         """First-order perturbation of LOO n-gram NLL when replacing w -> (a_0, ..., a_{k-1}).
 
         ``splits`` is either an (M, 3) array of ``(w, u, v)`` triples or a sequence of
         ``(w, (a_0, ..., a_{k-1}))`` pairs with ``k >= 2``.
+        ``loo`` uses the same numeric threshold convention as ``score()``: negative disables LOO,
+        and ``[0, 1]`` enables document-level LOO at that overlap threshold (default ``1.0``).
         Returns (left_gain, right_gain, counts); total deletion loss is -(left_gain + right_gain).
         """
         flat, lens = _pack_docs(docs)
         q_order = self._resolve_query_order(order)
+        loo_thr = self._normalize_loo(loo)
         if self._order_code == 1:
             raise ValueError("score_delete_words requires a model fitted with order >= 2 or 'inf'.")
         if isinstance(splits, np.ndarray):
             if splits.ndim != 2 or splits.shape[1] != 3:
                 raise ValueError('2D array splits must have shape (M, 3) of (w, u, v) token IDs.')
+            if not np.issubdtype(splits.dtype, np.integer):
+                raise ValueError('split token IDs must be non-negative integers.')
             arr = _to_u32(splits, 'splits').reshape(-1, 3)
+            if arr.size and int(arr.max()) >= self.vocab_size:
+                raise ValueError('split token ID exceeds vocab_size - 1')
             n = len(arr)
             cw = np.ascontiguousarray(arr[:, 0])
             stoks = np.ascontiguousarray(arr[:, 1:].ravel())
             soffs = np.arange(0, 2 * n + 1, 2, dtype=np.uint32)
         else:
+
+            def _tok_id(x) -> int:
+                if isinstance(x, bool) or not isinstance(x, (int, np.integer)):
+                    raise ValueError(f'split token IDs must be non-negative integers, got {x!r}')
+                xi = int(x)
+                if xi < 0 or xi >= self.vocab_size:
+                    raise ValueError(
+                        f'split token ID must be in [0, {self.vocab_size - 1}], got {xi}')
+                return xi
+
             cw_list, toks_list, offs_list = [], [], [0]
             for item in splits:
                 if len(item) == 3 and not hasattr(item[1], '__len__'):
-                    w, seq = int(item[0]), (int(item[1]), int(item[2]))
+                    w, seq = _tok_id(item[0]), (_tok_id(item[1]), _tok_id(item[2]))
                 elif len(item) == 2 and hasattr(item[1], '__len__'):
-                    w, seq = int(item[0]), tuple(int(x) for x in item[1])
+                    w, seq = _tok_id(item[0]), tuple(_tok_id(x) for x in item[1])
                 else:
                     raise ValueError('each split must be (w, u, v) or (w, (a_0, ..., a_{k-1})).')
-                if w < 0 or any(x < 0 for x in seq):
-                    raise ValueError('split token IDs must be non-negative integers.')
                 if len(seq) < 2:
                     raise ValueError('each replacement split must have at least 2 tokens.')
                 cw_list.append(w)
@@ -306,7 +321,7 @@ class AnyGram:
         if n == 0:
             return lg, rg, cc
         rc = self._lib.ag_score_delete_words(self._handle, flat, lens, len(lens), cw, stoks, soffs,
-                                             n, q_order, int(bool(loo)), self.n_threads, lg, rg, cc)
+                                             n, q_order, loo_thr, self.n_threads, lg, rg, cc)
         if rc != 0:
             raise ValueError('ag_score_delete_words failed.')
         return lg, rg, cc

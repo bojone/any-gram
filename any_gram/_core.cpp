@@ -20,7 +20,8 @@
 //     count == c*(s_{L_max}(v)). Unique prefixes (occ == 1) need no state table and follow the
 //     raw token stream directly.
 //   - Forward transitions on S_rep equal the Weiner links of ST(T^R), computed in parallel per
-//     right-extension token via BWT bucket sort, FM-index LF mapping, and HLD LCA in O(E_rep / nt).
+//     right-extension token via BWT bucket sort, FM-index LF mapping, and direct-climb LCA (with
+//     automatic HLD fallback on pathological trees of depth > 512) in O(E_rep / nt).
 //   - Non-longest-suffix lemma: for a repeated state v covering (L_min, L_max], every non-maximal
 //     substring s_k (L_min < k < L_max) shares endpos with s_{k+1}, so its left neighbor is unique:
 //     c*(s_k) = 1, c*(s_k w) = 1[trans(v, w) != 0], sum_w c* = deg_non_sep(v), and
@@ -392,13 +393,6 @@ struct U40 {
     inline U40& operator+=(uint64_t d) { return *this = uint64_t(*this) + d; }
     inline U40& operator++() { return *this = uint64_t(*this) + 1; }
     inline U40 operator++(int) { U40 t = *this; ++*this; return t; }
-    inline U40& operator--() { return *this = uint64_t(*this) - 1; }
-    inline bool operator==(const U40& o) const { return uint64_t(*this) == uint64_t(o); }
-    inline bool operator!=(const U40& o) const { return uint64_t(*this) != uint64_t(o); }
-    inline bool operator<(const U40& o) const { return uint64_t(*this) < uint64_t(o); }
-    inline bool operator>(const U40& o) const { return uint64_t(*this) > uint64_t(o); }
-    inline bool operator<=(const U40& o) const { return uint64_t(*this) <= uint64_t(o); }
-    inline bool operator>=(const U40& o) const { return uint64_t(*this) >= uint64_t(o); }
 };
 static_assert(sizeof(U40) == 5 && alignof(U40) == 1 && std::is_trivially_copyable_v<U40>);
 
@@ -967,14 +961,15 @@ struct ModelBase {
     virtual int score_delete_words(const uint32_t* tokens, const uint32_t* lens, size_t n_docs,
                                    const uint32_t* cand_w, const uint32_t* split_toks,
                                    const uint32_t* split_offs, size_t n_cands, int32_t q_order,
-                                   bool loo, int n_threads, double* out_left, double* out_right,
-                                   uint64_t* out_counts) = 0;
+                                   double loo_threshold, int n_threads, double* out_left,
+                                   double* out_right, uint64_t* out_counts) = 0;
 };
 
-// Narrow a generated sequence into uint32_t (+ bias) when its max fits; otherwise materialize wide_out.
+// Narrow a generated sequence into uint32_t (+ bias) when its max fits, releasing wide_out;
+// otherwise materialize wide_out if not already populated.
 template <typename WideT, typename GetFn>
-void build_slim32_fn(size_t n, GetFn get, Vec<WideT>& wide_out, Vec<uint32_t>& slim_out,
-                     uint64_t bias, int n_threads) {
+void build_slim32(size_t n, GetFn get, Vec<WideT>& wide_out, Vec<uint32_t>& slim_out,
+                  uint64_t bias, int n_threads) {
     int nt = worker_count(n, n_threads);
     std::vector<uint64_t> tmax(nt, 0);
     const int64_t b = static_cast<int64_t>(bias);
@@ -994,39 +989,13 @@ void build_slim32_fn(size_t n, GetFn get, Vec<WideT>& wide_out, Vec<uint32_t>& s
                 op[i] = static_cast<uint32_t>(static_cast<int64_t>(get(i)) + b);
         });
         wide_out.release();
-    } else {
+    } else if (wide_out.empty()) {
         wide_out.resize(n);
         WideT* wp = wide_out.storage.data();
         parallel_for(n, nt, [&](size_t lo, size_t hi, int) {
             for (size_t i = lo; i < hi; ++i) wp[i] = static_cast<WideT>(get(i));
         });
     }
-}
-
-// Narrow a wide Vec to uint32_t (+ bias) when its maximum fits, releasing the source on success.
-template <typename WideT>
-void build_slim32(Vec<WideT>& raw, Vec<uint32_t>& out, uint64_t bias, int n_threads) {
-    const size_t n = raw.size();
-    int nt = worker_count(n, n_threads);
-    std::vector<uint64_t> tmax(nt, 0);
-    const WideT* rp = raw.data();
-    const int64_t b = static_cast<int64_t>(bias);
-    parallel_for(n, nt, [&](size_t lo, size_t hi, int t) {
-        uint64_t m = 0;
-        for (size_t i = lo; i < hi; ++i)
-            m = std::max(m, static_cast<uint64_t>(static_cast<int64_t>(rp[i]) + b));
-        tmax[t] = m;
-    });
-    uint64_t mx = 0;
-    for (int t = 0; t < nt; ++t) mx = std::max(mx, tmax[t]);
-    if (mx >= UINT32_MAX) return;
-    out.assign(n, 0);
-    uint32_t* op = out.storage.data();
-    parallel_for(n, nt, [&](size_t lo, size_t hi, int) {
-        for (size_t i = lo; i < hi; ++i)
-            op[i] = static_cast<uint32_t>(static_cast<int64_t>(rp[i]) + b);
-    });
-    raw.release();
 }
 
 // Cache-line-aligned AoS state for unpack=True: packs all per-state query fields into 32 B (32-bit)
@@ -1386,9 +1355,10 @@ struct AnyGramModel : ModelBase {
                 }
             }
         });
-        build_slim32_fn(S, link_at, F.link, link32, 1, n_threads);
+        build_slim32(S, link_at, F.link, link32, 1, n_threads);
         len_c.build(S, len_at, n_threads);
-        build_slim32(F.root_trans, root32, 0, n_threads);
+        build_slim32(F.root_trans.size(), [&](size_t i) { return F.root_trans[i]; }, F.root_trans,
+                     root32, 0, n_threads);
         occ_c.build(S, occ_at, n_threads);
         cstar_c.build(S, cs_at, n_threads);
         tot_cs_c.build(S, tot_at, n_threads);
@@ -1399,6 +1369,7 @@ struct AnyGramModel : ModelBase {
 
     void compact(int n_threads) {
         const FlatNode<IdxT>* fn = flat_nodes.active_ptr();
+        if (!fn) return;
         compact_from(n_states, n_threads,
                      [&](size_t v) -> LinkT { return fn[v].link; },
                      [&](size_t v) -> LinkT { return fn[v].len; },
@@ -3324,31 +3295,33 @@ struct AnyGramModel : ModelBase {
     int score_delete_words_impl(const uint32_t* tokens, const uint32_t* lens, size_t n_docs,
                                 const uint32_t* cand_w, const uint32_t* split_toks,
                                 const uint32_t* split_offs, size_t n_cands, int32_t q_order,
-                                int n_threads, double* out_left, double* out_right,
-                                uint64_t* out_counts) const {
+                                double loo_threshold, int n_threads, double* out_left,
+                                double* out_right, uint64_t* out_counts) const {
         const View<Compact> vw(*this);
         ensure_loo_meta(vw);
-        std::vector<size_t> doc_off(n_docs + 1, 0);
-        for (size_t d = 0; d < n_docs; ++d) doc_off[d + 1] = doc_off[d] + lens[d];
         std::fill_n(out_left, n_cands, 0.0);
         std::fill_n(out_right, n_cands, 0.0);
         std::fill_n(out_counts, n_cands, uint64_t(0));
-        if (n_cands == 0 || n_docs == 0) return 0;
+        if (n_cands == 0) return 0;
 
-        std::vector<uint32_t> head(V, 0), next_c(n_cands + 1, 0);
-        std::vector<IdxT> w_root(n_cands, 0);
         size_t max_se = 0;
         for (size_t c = 0; c < n_cands; ++c) {
             uint32_t sb = split_offs[c], se = split_offs[c + 1];
             if (cand_w[c] >= V || se < sb || se - sb < 2) return -1;
+            for (uint32_t i = sb; i < se; ++i)
+                if (split_toks[i] >= V) return -1;
             if (se > max_se) max_se = se;
         }
+        if (n_docs == 0) return 0;
+
+        std::vector<size_t> doc_off(n_docs + 1, 0);
+        for (size_t d = 0; d < n_docs; ++d) doc_off[d + 1] = doc_off[d] + lens[d];
+        std::vector<uint32_t> head(V, 0), next_c(n_cands + 1, 0);
+        std::vector<IdxT> w_root(n_cands, 0);
         std::vector<IdxT> pair_dst(max_se, 0), suf_dst(max_se, 0);
         bool any = false;
         for (size_t c = 0; c < n_cands; ++c) {
             uint32_t w = cand_w[c], sb = split_offs[c], se = split_offs[c + 1], k_seg = se - sb;
-            for (uint32_t i = sb; i < se; ++i)
-                if (split_toks[i] >= V) return -1;
             IdxT rw = vw.root(w);
             if (!rw) continue;
             w_root[c] = rw; any = true;
@@ -3393,6 +3366,9 @@ struct AnyGramModel : ModelBase {
             std::vector<Up1Slot> ups;
             std::vector<uint8_t> up_lim;
             std::vector<Cursor> curs, bcs;
+            std::vector<uint32_t> matched_buf;
+            std::vector<LeafHit> leaf_hits;
+            MatchState ms;
             std::unordered_map<IdxT, double> aux_sd;
             ExclTable ex;
             ExclTable* exp = LOO ? &ex : nullptr;
@@ -3410,9 +3386,18 @@ struct AnyGramModel : ModelBase {
                         } else {
                             size_t mbeg = 0, mend = 0;
                             uint32_t leaf_from = UINT32_MAX;
-                            if (find_exact_doc(vw, doc, L, mbeg, mend, &leaf_from))
+                            if (find_exact_doc(vw, doc, L, mbeg, mend, &leaf_from)) {
                                 build_excl_table(vw, doc, L, ex, mbeg, mend, leaf_from);
-                            else ex.reset(0, 0, 0);
+                            } else if (find_matched_doc(vw, doc, L, loo_threshold, n_threads,
+                                                        leaf_hits, ms, mbeg, mend)) {
+                                size_t mlen = mend - mbeg;
+                                matched_buf.resize(mlen);
+                                for (size_t k = 0; k < mlen; ++k) matched_buf[k] = vw.corpus_at(mbeg + k);
+                                build_excl_table(vw, matched_buf.data(), static_cast<uint32_t>(mlen),
+                                                 ex, mbeg, mend);
+                            } else {
+                                ex.reset(0, 0, 0);
+                            }
                         }
                         n1 = loo_total_tokens > ex.excl_len ? loo_total_tokens - ex.excl_len : 0;
                         tc1 = loo_tot_c1 > ex.lost_c1 ? loo_tot_c1 - ex.lost_c1 : 0;
@@ -3541,16 +3526,17 @@ struct AnyGramModel : ModelBase {
 
     int score_delete_words(const uint32_t* tokens, const uint32_t* lens, size_t n_docs,
                            const uint32_t* cand_w, const uint32_t* split_toks,
-                           const uint32_t* split_offs, size_t n_cands, int32_t q_order, bool loo,
-                           int n_threads, double* out_left, double* out_right,
-                           uint64_t* out_counts) override {
+                           const uint32_t* split_offs, size_t n_cands, int32_t q_order,
+                           double loo_threshold, int n_threads, double* out_left,
+                           double* out_right, uint64_t* out_counts) override {
         auto run = [&](auto comp_tag, auto loo_tag) {
             return score_delete_words_impl<decltype(comp_tag)::value, decltype(loo_tag)::value>(
-                tokens, lens, n_docs, cand_w, split_toks, split_offs, n_cands, q_order, n_threads,
-                out_left, out_right, out_counts);
+                tokens, lens, n_docs, cand_w, split_toks, split_offs, n_cands, q_order,
+                loo_threshold, n_threads, out_left, out_right, out_counts);
         };
         const bool comp = csr.local.active_ptr() != nullptr;
-        return loo ? (comp ? run(std::true_type{}, std::true_type{}) : run(std::false_type{}, std::true_type{}))
+        return (loo_threshold >= 0.0)
+                   ? (comp ? run(std::true_type{}, std::true_type{}) : run(std::false_type{}, std::true_type{}))
                    : (comp ? run(std::true_type{}, std::false_type{}) : run(std::false_type{}, std::false_type{}));
     }
 
@@ -4245,14 +4231,15 @@ AG_API void* ag_fit_trainer(const uint32_t* tokens, const uint32_t* lens, size_t
 AG_API int ag_score_delete_words(void* handle, const uint32_t* tokens, const uint32_t* lens,
                                  size_t n_docs, const uint32_t* cand_w, const uint32_t* split_toks,
                                  const uint32_t* split_offs, size_t n_cands, int32_t query_order,
-                                 int loo, int n_threads, double* out_left, double* out_right,
-                                 uint64_t* out_counts) {
+                                 double loo_threshold, int n_threads, double* out_left,
+                                 double* out_right, uint64_t* out_counts) {
     auto* m = static_cast<ModelBase*>(handle);
     int32_t order = resolve_query_order(m, query_order, n_threads);
-    if (order < 0 || n_cands == 0) return order < 0 ? -1 : 0;
+    if (order < 0 || !std::isfinite(loo_threshold) || loo_threshold > 1.0) return -1;
+    if (n_cands == 0) return 0;
     return m->score_delete_words(tokens, lens, n_docs, cand_w, split_toks, split_offs, n_cands,
-                                 order, loo != 0, clamp_threads(n_threads), out_left, out_right,
-                                 out_counts);
+                                 order, loo_threshold, clamp_threads(n_threads), out_left,
+                                 out_right, out_counts);
 }
 
 AG_API void ag_free(void* handle) { delete static_cast<ModelBase*>(handle); }
@@ -4302,8 +4289,8 @@ AG_API void* ag_fit_tier(const uint32_t* tokens, const uint32_t* lens, size_t n_
 AG_API void* ag_fit_64(const uint32_t* tokens, const uint32_t* lens, size_t n_docs,
                        uint32_t vocab_size, int32_t order, double m_prior, double eps,
                        int n_threads, int verbose) {
-    return fit_impl<uint64_t, U40, U40>(tokens, lens, n_docs, vocab_size, order, m_prior, eps,
-                                        n_threads, verbose);
+    return ag_fit_tier(tokens, lens, n_docs, vocab_size, order, m_prior, eps, n_threads, verbose,
+                       3, 0);
 }
 
 AG_API int ag_get_order(const void* handle) { return static_cast<const ModelBase*>(handle)->order; }

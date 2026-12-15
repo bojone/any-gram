@@ -25,7 +25,7 @@ AnyGram(order='inf', m_prior=1e5, eps=1e-4, n_threads=32, verbose=False)
 | `scores(docs, order=None, loo=-1.0)` | Return `list[np.ndarray]`, one `float64` array of per-token bits ($`-\log_2 P`$) per document (sums to `score()`'s total bits). |
 | `ppl(docs, order=None, loo=-1.0)` | Return per-token perplexity $`2^{\text{total\_bits} / \text{total\_tokens}}`$. |
 | `bpb(docs, byte_lens, order=None, loo=-1.0)` | Return bits per byte $`\text{total\_bits} / \sum \text{byte\_lens}`$. |
-| `score_delete_words(docs, splits, order=None, loo=True)` | First-order perturbation of $`n`$-gram NLL when replacing each candidate $`w \to (a_0, \dots, a_{k-1})`$ ($`k \ge 2`$); returns `(left_gain, right_gain, counts)` (deletion loss is `-(left_gain + right_gain)`). |
+| `score_delete_words(docs, splits, order=None, loo=1.0)` | First-order perturbation of $`n`$-gram NLL when replacing each candidate $`w \to (a_0, \dots, a_{k-1})`$ ($`k \ge 2`$); `loo` follows the same numeric threshold convention as `score()` (default `1.0`, negative disables LOO, `[0, 1]` sets overlap threshold); returns `(left_gain, right_gain, counts)` (deletion loss is `-(left_gain + right_gain)`). |
 | `next_probs(prefix=(), order=None)` | Return exact next-token probability distribution `float64[V]` for an optional `prefix` (normalized; sums to `1` up to ~$`10^{-16}`$ floating-point rounding). |
 | `generate(prefix=(), max_tokens=64, order=None, temperature=1.0, eos_token=None, seed=None)` | Autoregressively sample up to `max_tokens` new token IDs (`temperature=0` is greedy). |
 | `save(path)` / `AnyGram.load(path, n_threads=32, unpack=False)` | Save or zero-copy `mmap`-load `.agm` (`ANYGRAM1`); `unpack=True` expands to flat `FlatNode` arrays. |
@@ -106,7 +106,7 @@ lm = AnyGram(order='inf', n_threads=32).fit(train_docs, vocab_size=10000, compac
 
 # General k >= 2 token-replacement LOO perturbation: accepts (M, 3) arrays or (w, (a_0, ..., a_{k-1}))
 splits = [(300, (10, 25)), (4000, (10, 25, 300))]
-left_gain, right_gain, counts = lm.score_delete_words(train_docs, splits, order='inf', loo=True)
+left_gain, right_gain, counts = lm.score_delete_words(train_docs, splits, order='inf', loo=1.0)
 deletion_loss = -(left_gain + right_gain)  # smaller (or negative) favors deleting the token
 ```
 

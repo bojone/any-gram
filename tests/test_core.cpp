@@ -35,7 +35,7 @@ void check_owned_unpack(uint32_t V) {
             ag_score(m, tokens, lens, 2, orders[i], 4, actual);
             assert(std::equal(actual, actual + 12, expected[i]));
         }
-        if (!round) { m->compact(4); m->unpack(4); }
+        if (!round) { m->compact(4); m->compact(4); m->unpack(4); }
     }
     double loo_c[12], loo_u[12];
     for (int i = 0; i < 3; ++i) {

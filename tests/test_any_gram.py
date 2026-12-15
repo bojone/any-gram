@@ -875,9 +875,17 @@ class TestAnyGram(unittest.TestCase):
                 lg0, rg0, cc0 = lm.score_delete_words(merged_docs,
                                                       splits[:6],
                                                       order=order,
-                                                      loo=False)
+                                                      loo=-1.0)
                 assert np.all(np.isfinite(lg0)) and np.array_equal(cc0, cc[:6])
+                # Near-duplicate document at loo=0.5 should deduct while clean loo=1.0 skips.
+                near = [merged_docs[0][:-1] + [(merged_docs[0][-1] + 1) % 16]]
+                lg_nd, rg_nd, cc_nd = lm.score_delete_words(near, splits[:6], order=order, loo=0.5)
+                assert np.all(np.isfinite(lg_nd)) and np.all(np.isfinite(rg_nd))
+                assert np.all(cc_nd >= 0)
 
+                for bad_loo in (True, False, 1.5, float('nan'), '1.0'):
+                    with self.assertRaises(ValueError):
+                        lm.score_delete_words(merged_docs, splits[:2], order=order, loo=bad_loo)
                 with self.assertRaises(ValueError):
                     lm.score_delete_words(merged_docs, np.zeros((2, 2), dtype=np.uint32))
                 with self.assertRaises(ValueError):
@@ -888,6 +896,12 @@ class TestAnyGram(unittest.TestCase):
                     lm.score_delete_words(merged_docs, [(16, (1, ))])
                 with self.assertRaises(ValueError):
                     lm.score_delete_words(merged_docs, [(16, (-1, 2))])
+                with self.assertRaises(ValueError):
+                    lm.score_delete_words(merged_docs, [(16.5, (1, 2))])
+                with self.assertRaises(ValueError):
+                    lm.score_delete_words(merged_docs, [(True, (1, 2))])
+                with self.assertRaises(ValueError):
+                    lm.score_delete_words([], [(99, (1, 2))])
                 with self.assertRaises(ValueError):
                     lm.score_delete_words([[0, 99]], splits[:2], order=order)
                 elg, erg, ecc = lm.score_delete_words([[], []], splits[:2], order=order)

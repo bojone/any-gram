@@ -89,7 +89,7 @@ def load_lib() -> ctypes.CDLL:
         U32P,
         ctypes.c_size_t,
         ctypes.c_int32,
-        ctypes.c_int,
+        ctypes.c_double,
         ctypes.c_int,
         np.ctypeslib.ndpointer(dtype=np.float64, flags='C_CONTIGUOUS'),
         np.ctypeslib.ndpointer(dtype=np.float64, flags='C_CONTIGUOUS'),
