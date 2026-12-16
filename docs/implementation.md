@@ -1,4 +1,4 @@
-[中文|[English](implementation_en.md)]
+[首页](../README.md) · [与主流区别](distinction.md) · [使用指南](guide.md) · [算法原理](algorithm.md) · **代码实现** · [性能基准](benchmarks.md) · [更新日志](CHANGELOG.md) &nbsp;|&nbsp; **中文** / [English](implementation_en.md)
 
 # 代码实现解析
 
@@ -49,11 +49,13 @@
 
 ## 3. 构建流程（`ag_fit` → `fit_impl`）
 
+![any-gram 全并行后缀树对偶构建与任意阶推理架构](assets/architecture.svg)
+
 `fit_impl<IdxT>` 先并行校验全部 `tokens[i] < vocab_size`；若 `order == 1` 或语料为空（`N + n_docs == 0`），直接走 `init_trivial()` 建立单根占位模型后 `compact()` 返回，保证后续存取路径完全一致。一般情形下执行五个清晰阶段：
 
 1. **反转流与并行后缀数组 + Kasai LCP（`parallel_sa_lcp`）**：
    - 多线程并行将文档倒序写入反转流 $`T^R`$（所有值偏移 `+1`，末尾补 8 个 `0` 哨兵；词表 $`V < 65535`$ 用 `uint16_t` 省一半内存，否则用 `uint32_t`）。
-   - 先用 `parallel_bucket_sort` 并行完成 1-gram 桶排；对超均值的巨型 1-gram 桶（长度 $`> \max(2^{18}, M / P)`$）按第 2 个 token 并行二次分桶切块，消除多核单桶拖尾；随后按任务大小降序以无锁任务窃取并行执行 **5-token**（`uint16_t` 打包 4 词入 64 位键）或 **3-token**（`uint32_t` 打包 2 词）精排；对大小 $`\le 64`$ 的等价小块直接用 `cmp32` 比较到深度 32。
+   - 先用 `parallel_bucket_sort` 并行完成 1-gram 桶排；对超均值的巨型 1-gram 桶（长度 $`\gt \max(2^{18}, M / P)`$）按第 2 个 token 并行二次分桶切块，消除多核单桶拖尾；随后按任务大小降序以无锁任务窃取并行执行 **5-token**（`uint16_t` 打包 4 词入 64 位键）或 **3-token**（`uint32_t` 打包 2 词）精排；对大小 $`\le 64`$ 的等价小块直接用 `cmp32` 比较到深度 32。
    - 残余等价块拆为 `large`（`> 64`，按大到小单块领取）与 `small`（`<= 64`，512 块批量领取彻底消除原子争用），执行严格 $`O(M \log M)`$ 并行前缀倍增：2-元素块直比、`<= 16` 块栈上插入排序，且仅对分裂子块写回 `isa`（省去 ~40% 更新）。结束后记录 `rank_of_last = isa[M - 1]`，以并行 Kasai 算法在 $`O(M / P)`$ 内算出 `lcp` 后立即释放 `isa`。
 2. **零耦合全并行反转后缀树（`build_suffix_tree`）**：
    - 每个 1-gram 桶边界 `b_off[b]` 恒有 `lcp[b_off[b]] == 0`，整棵 $`\mathrm{ST}(T^R)`$ 在根 `0` 下天然分裂为互不相交的子树。将连续 1-gram 桶贪心合为约 `2 * nt` 个均衡区间，各线程独立运行相同的单调栈（按 `(hi - lo) / 3 + 16` 预分配，同步统计全树最大拓扑深度 `max_depth`），释放 `lcp` 后并行带全局偏移拷入 `st_link / st_len / st_occ / st_cstar` 并修正 `leaf_parent`，同时逐块释放局部缓冲。

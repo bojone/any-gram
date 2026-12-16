@@ -1,0 +1,85 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="980" height="404" viewBox="0 0 980 404" role="img">
+  <defs>
+    <style>
+      text { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "DejaVu Sans", Helvetica, Arial, sans-serif; }
+      .mono { font-family: "SFMono-Regular", Consolas, "DejaVu Sans Mono", Menlo, monospace; }
+    </style>
+  </defs>
+  <rect x="0.5" y="0.5" width="979" height="403" rx="12" fill="#FFFFFF" stroke="#E2E8F0"/>
+  <text x="24.0" y="31.0" font-size="16.2" fill="#0F172A" font-weight="700" text-anchor="start">Build Speed, Footprint &amp; Scoring Throughput vs. KenLM &amp; infini-gram</text>
+  <text x="24.0" y="51.0" font-size="11.1" fill="#64748B" font-weight="400" text-anchor="start">Same 900 MB open ZH/EN/Code corpus (BytePiece 100k, isolated subprocesses; 48T build, 32T scoring).</text>
+  <rect x="24" y="70" width="306" height="310" rx="8" fill="#F8FAFC" stroke="#E2E8F0"/>
+  <text x="38.0" y="94.0" font-size="12.2" fill="#0F172A" font-weight="700" text-anchor="start">(a) Train + Save Time ↓</text>
+  <text x="38.0" y="110.0" font-size="9.9" fill="#64748B" font-weight="400" text-anchor="start">900 MB, 48 threads (seconds)</text>
+  <text x="126.0" y="155.7" font-size="9.8" fill="#0F172A" font-weight="700" text-anchor="end">any-gram (1→∞)</text>
+  <rect x="134" y="141.2" width="88.0" height="20.0" rx="3.5" fill="#E2E8F0" fill-opacity="0.45"/>
+  <rect x="134" y="141.2" width="4.5" height="20.0" rx="3.5" fill="#6D28D9"/>
+  <text x="144.5" y="155.7" font-size="9.4" fill="#6D28D9" font-weight="700" text-anchor="start">7.2 s (1×)</text>
+  <text x="126.0" y="202.2" font-size="9.8" fill="#334155" font-weight="500" text-anchor="end">infini-gram (SA)</text>
+  <rect x="134" y="187.8" width="88.0" height="20.0" rx="3.5" fill="#E2E8F0" fill-opacity="0.45"/>
+  <rect x="134" y="187.8" width="21.5" height="20.0" rx="3.5" fill="#94A3B8"/>
+  <text x="161.5" y="202.2" font-size="9.4" fill="#475569" font-weight="500" text-anchor="start">212.9 s (30×)</text>
+  <text x="126.0" y="248.7" font-size="9.8" fill="#334155" font-weight="500" text-anchor="end">KenLM-6 probing</text>
+  <rect x="134" y="234.2" width="88.0" height="20.0" rx="3.5" fill="#E2E8F0" fill-opacity="0.45"/>
+  <rect x="134" y="234.2" width="60.3" height="20.0" rx="3.5" fill="#94A3B8"/>
+  <text x="200.3" y="248.7" font-size="9.4" fill="#475569" font-weight="500" text-anchor="start">596.2 s (83×)</text>
+  <text x="126.0" y="295.1" font-size="9.8" fill="#334155" font-weight="500" text-anchor="end">KenLM-6 trie-q8</text>
+  <rect x="134" y="280.8" width="88.0" height="20.0" rx="3.5" fill="#E2E8F0" fill-opacity="0.45"/>
+  <rect x="134" y="280.8" width="85.6" height="20.0" rx="3.5" fill="#CBD5E1"/>
+  <text x="225.6" y="295.1" font-size="9.4" fill="#475569" font-weight="500" text-anchor="start">846.4 s (118×)</text>
+  <rect x="36" y="328" width="282" height="42" rx="6" fill="#F5F3FF" stroke="#DDD6FE"/>
+  <text x="177.0" y="345.0" font-size="9.8" fill="#5B21B6" font-weight="700" text-anchor="middle">Single fit serves ALL orders 1 ≤ n ≤ ∞</text>
+  <text x="177.0" y="361.0" font-size="9.4" fill="#475569" font-weight="600" text-anchor="middle">KenLM requires full refit per order</text>
+  <rect x="340" y="70" width="306" height="310" rx="8" fill="#F8FAFC" stroke="#E2E8F0"/>
+  <text x="354.0" y="94.0" font-size="12.2" fill="#0F172A" font-weight="700" text-anchor="start">(b) Peak RSS &amp; Model Size ↓</text>
+  <text x="354.0" y="110.0" font-size="9.9" fill="#64748B" font-weight="400" text-anchor="start">900 MB corpus (GB): RAM &amp; disk</text>
+  <rect x="354" y="120" width="10" height="8" rx="2" fill="#6D28D9"/>
+  <text x="368.0" y="127.5" font-size="9.4" fill="#334155" font-weight="600" text-anchor="start">Peak RSS</text>
+  <rect x="432" y="120" width="10" height="8" rx="2" fill="#D97706"/>
+  <text x="446.0" y="127.5" font-size="9.4" fill="#334155" font-weight="600" text-anchor="start">Model on Disk</text>
+  <text x="441.0" y="153.5" font-size="9.7" fill="#0F172A" font-weight="700" text-anchor="end">any-gram (1→∞)</text>
+  <rect x="448" y="140.0" width="74.9" height="10.5" rx="2.5" fill="#6D28D9"/>
+  <text x="527.9" y="149.2" font-size="9.1" fill="#6D28D9" font-weight="700" text-anchor="start">6.69 GB</text>
+  <rect x="448" y="153.5" width="31.5" height="10.5" rx="2.5" fill="#D97706"/>
+  <text x="484.5" y="162.7" font-size="9.1" fill="#B45309" font-weight="700" text-anchor="start">2.81 GB</text>
+  <text x="441.0" y="197.5" font-size="9.7" fill="#334155" font-weight="500" text-anchor="end">infini-gram (SA)</text>
+  <rect x="448" y="184.0" width="74.8" height="10.5" rx="2.5" fill="#64748B"/>
+  <text x="527.8" y="193.2" font-size="9.1" fill="#475569" font-weight="500" text-anchor="start">6.68 GB</text>
+  <rect x="448" y="197.5" width="22.4" height="10.5" rx="2.5" fill="#CBD5E1"/>
+  <text x="475.4" y="206.7" font-size="9.1" fill="#64748B" font-weight="500" text-anchor="start">2.00 GB</text>
+  <text x="441.0" y="241.5" font-size="9.7" fill="#334155" font-weight="500" text-anchor="end">KenLM-6 trie-q8</text>
+  <rect x="448" y="228.0" width="96.3" height="10.5" rx="2.5" fill="#64748B"/>
+  <text x="549.3" y="237.2" font-size="9.1" fill="#475569" font-weight="500" text-anchor="start">8.60 GB</text>
+  <rect x="448" y="241.5" width="26.5" height="10.5" rx="2.5" fill="#CBD5E1"/>
+  <text x="479.5" y="250.7" font-size="9.1" fill="#64748B" font-weight="500" text-anchor="start">2.36 GB</text>
+  <text x="441.0" y="285.5" font-size="9.7" fill="#334155" font-weight="500" text-anchor="end">KenLM-6 probing</text>
+  <rect x="448" y="272.0" width="130.9" height="10.5" rx="2.5" fill="#64748B"/>
+  <text x="583.9" y="281.2" font-size="9.1" fill="#475569" font-weight="500" text-anchor="start">11.69 GB</text>
+  <rect x="448" y="285.5" width="130.9" height="10.5" rx="2.5" fill="#CBD5E1"/>
+  <text x="583.9" y="294.7" font-size="9.1" fill="#64748B" font-weight="500" text-anchor="start">11.69 GB</text>
+  <rect x="352" y="328" width="282" height="42" rx="6" fill="#FFFBEB" stroke="#FDE68A"/>
+  <text x="493.0" y="345.0" font-size="9.8" fill="#B45309" font-weight="700" text-anchor="middle">Lossless ANYGRAM1: 12–17 B/token</text>
+  <text x="493.0" y="361.0" font-size="9.4" fill="#475569" font-weight="600" text-anchor="middle">~1.4× Shannon entropy floor · 4 ms mmap</text>
+  <rect x="656" y="70" width="300" height="310" rx="8" fill="#F8FAFC" stroke="#E2E8F0"/>
+  <text x="670.0" y="94.0" font-size="12.2" fill="#0F172A" font-weight="700" text-anchor="start">(c) 32T Scoring Throughput ↑</text>
+  <text x="670.0" y="110.0" font-size="9.9" fill="#64748B" font-weight="400" text-anchor="start">900 MB held-out set (MB/s)</text>
+  <text x="758.0" y="155.7" font-size="9.8" fill="#0F172A" font-weight="700" text-anchor="end">any-gram (n=6)</text>
+  <rect x="766" y="141.2" width="82.0" height="20.0" rx="3.5" fill="#E2E8F0" fill-opacity="0.45"/>
+  <rect x="766" y="141.2" width="76.6" height="20.0" rx="3.5" fill="#6D28D9"/>
+  <text x="848.6" y="155.7" font-size="9.4" fill="#6D28D9" font-weight="700" text-anchor="start">303.5 MB/s (7.4×)</text>
+  <text x="758.0" y="202.2" font-size="9.8" fill="#0F172A" font-weight="700" text-anchor="end">any-gram (n=∞)</text>
+  <rect x="766" y="187.8" width="82.0" height="20.0" rx="3.5" fill="#E2E8F0" fill-opacity="0.45"/>
+  <rect x="766" y="187.8" width="68.9" height="20.0" rx="3.5" fill="#7C3AED"/>
+  <text x="840.9" y="202.2" font-size="9.4" fill="#7C3AED" font-weight="700" text-anchor="start">272.9 MB/s (6.6×)</text>
+  <text x="758.0" y="248.7" font-size="9.8" fill="#334155" font-weight="500" text-anchor="end">KenLM-6 trie-q8</text>
+  <rect x="766" y="234.2" width="82.0" height="20.0" rx="3.5" fill="#E2E8F0" fill-opacity="0.45"/>
+  <rect x="766" y="234.2" width="15.3" height="20.0" rx="3.5" fill="#94A3B8"/>
+  <text x="787.3" y="248.7" font-size="9.4" fill="#475569" font-weight="500" text-anchor="start">60.5 MB/s</text>
+  <text x="758.0" y="295.1" font-size="9.8" fill="#334155" font-weight="500" text-anchor="end">KenLM-6 probing</text>
+  <rect x="766" y="280.8" width="82.0" height="20.0" rx="3.5" fill="#E2E8F0" fill-opacity="0.45"/>
+  <rect x="766" y="280.8" width="10.4" height="20.0" rx="3.5" fill="#CBD5E1"/>
+  <text x="782.4" y="295.1" font-size="9.4" fill="#475569" font-weight="500" text-anchor="start">41.1 MB/s (1×)</text>
+  <rect x="668" y="328" width="276" height="42" rx="6" fill="#F5F3FF" stroke="#DDD6FE"/>
+  <text x="806.0" y="345.0" font-size="9.8" fill="#5B21B6" font-weight="700" text-anchor="middle">infini-gram: +∞ BPB (56–59% zero prob)</text>
+  <text x="806.0" y="361.0" font-size="9.4" fill="#475569" font-weight="600" text-anchor="middle">any-gram: exact positive probs for all n</text>
+</svg>

@@ -1,4 +1,4 @@
-[[中文](implementation.md)|English]
+[Home](../README_en.md) · [Distinction](distinction_en.md) · [User Guide](guide_en.md) · [Algorithm](algorithm_en.md) · **Implementation** · [Benchmarks](benchmarks_en.md) · [Changelog](CHANGELOG_en.md) &nbsp;|&nbsp; [中文](implementation.md) / **English**
 
 # Implementation Walkthrough
 
@@ -49,11 +49,13 @@ Core reusable building blocks inside `_core.cpp`:
 
 ## 3. Build Pipeline (`ag_fit` → `fit_impl`)
 
+![any-gram Parallel Suffix-Tree Duality and Any-Order Inference Architecture](assets/architecture_en.svg)
+
 `fit_impl<IdxT>` validates all `tokens[i] < vocab_size` in parallel. For `order == 1` or empty corpora (`N + n_docs == 0`), `init_trivial()` creates a single-root placeholder and runs `compact()` so persistence stays uniform. Otherwise five stages run:
 
 1. **Reversed stream & parallel SA + Kasai LCP (`parallel_sa_lcp`)**:
    - Build reversed stream $`T^R`$ in parallel across documents (values shifted by `+1`, padded with eight `0` sentinels; stored as `uint16_t` when $`V < 65535`$ to halve memory, else `uint32_t`).
-   - Run `parallel_bucket_sort` for 1-gram buckets, split oversized 1-gram buckets ($`> \max(2^{18}, M / P)`$) in parallel by their 2nd token to eliminate many-core stragglers, then refine tasks largest-first via lock-free work stealing with **5-token** (`uint16_t`: 4 tokens packed into `uint64_t`) or **3-token** (`uint32_t`: 2 tokens) sorting, resolving ties $`\le 64`$ up to depth 32 via `cmp32`.
+   - Run `parallel_bucket_sort` for 1-gram buckets, split oversized 1-gram buckets ($`\gt \max(2^{18}, M / P)`$) in parallel by their 2nd token to eliminate many-core stragglers, then refine tasks largest-first via lock-free work stealing with **5-token** (`uint16_t`: 4 tokens packed into `uint64_t`) or **3-token** (`uint32_t`: 2 tokens) sorting, resolving ties $`\le 64`$ up to depth 32 via `cmp32`.
    - Split residual ties into `large` (`> 64`, single-block stealing) and `small` (`<= 64`, 512-batched stealing to eliminate atomic contention) for $`O(M \log M)`$ parallel prefix doubling: 2-item direct compare, stack insertion sort for $`\le 16`$, and `isa` updates only on split sub-blocks. Record `rank_of_last = isa[M - 1]`, compute `lcp` in parallel via Kasai in $`O(M / P)`$, and release `isa`.
 2. **Zero-coupling parallel reversed suffix tree (`build_suffix_tree`)**:
    - Every 1-gram bucket boundary `b_off[b]` strictly has `lcp[b_off[b]] == 0`, decomposing $`\mathrm{ST}(T^R)`$ below root `0` into disjoint subtrees. Consecutive 1-gram buckets are greedily grouped into ~`2 * nt` balanced ranges; worker threads run independent monotonic stacks (reserving `(hi - lo) / 3 + 16`, tracking exact tree `max_depth`), release `lcp`, and copy results with global ID offsets into `st_link / st_len / st_occ / st_cstar` and `leaf_parent` while freeing local chunks.

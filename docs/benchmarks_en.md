@@ -1,4 +1,4 @@
-[[中文](benchmarks.md)|English]
+[Home](../README_en.md) · [Distinction](distinction_en.md) · [User Guide](guide_en.md) · [Algorithm](algorithm_en.md) · [Implementation](implementation_en.md) · **Benchmarks** · [Changelog](CHANGELOG_en.md) &nbsp;|&nbsp; [中文](benchmarks.md) / **English**
 
 # Benchmarks & Reproducible Evaluation
 
@@ -25,6 +25,8 @@ The 96M / 300M / 900M experiments use **publicly available open corpora** (Chine
 | 900M / BytePiece 0.9.3 (L2R, 16k) | 13.9 | 9.13 | 3137 | 4.1 | 10.2 | 188.9 | 154.0 |
 
 ## 3. Full-order BPB across Tokenizers (all orders from one index per tokenizer)
+
+![Full-Order BPB-n Spectrum (900 MB) and Linear Scaling up to 30 GB](assets/bpb_order_curves.svg)
 
 ### 96M
 

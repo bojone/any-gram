@@ -1,28 +1,39 @@
-[[中文](https://github.com/bojone/any-gram/blob/main/README.md)|English]
+<div align="center">
 
-# any-gram
+<img src="https://raw.githubusercontent.com/bojone/any-gram/main/docs/assets/banner.svg" alt="any-gram — Any-Order Modified Kneser-Ney Language Models up to Infinity" width="860"/>
+
+<p align="center">
+  <a href="https://pypi.org/project/any-gram/"><img src="https://img.shields.io/badge/PyPI-v0.1.3-6D28D9?style=flat-square&labelColor=334155" alt="PyPI v0.1.3"/></a>
+  <a href="https://www.python.org/"><img src="https://img.shields.io/badge/Python-3.8%2B-D97706?style=flat-square&labelColor=334155" alt="Python 3.8+"/></a>
+  <a href="https://github.com/bojone/any-gram/blob/main/LICENSE"><img src="https://img.shields.io/badge/License-Apache_2.0-64748B?style=flat-square&labelColor=334155" alt="Apache-2.0"/></a>
+</p>
+
+<p align="center">
+  <a href="https://github.com/bojone/any-gram/blob/main/README.md">简体中文</a> · <strong>English</strong>
+  &nbsp;&nbsp;|&nbsp;&nbsp;
+  <a href="https://github.com/bojone/any-gram/blob/main/docs/distinction_en.md">Distinction</a> ·
+  <a href="https://github.com/bojone/any-gram/blob/main/docs/guide_en.md">User Guide</a> ·
+  <a href="https://github.com/bojone/any-gram/blob/main/docs/algorithm_en.md">Algorithm</a> ·
+  <a href="https://github.com/bojone/any-gram/blob/main/docs/implementation_en.md">Implementation</a> ·
+  <a href="https://github.com/bojone/any-gram/blob/main/docs/benchmarks_en.md">Benchmarks</a> ·
+  <a href="https://github.com/bojone/any-gram/blob/main/docs/CHANGELOG_en.md">Changelog</a> ·
+  <a href="https://github.com/bojone/any-gram/blob/main/tests/README_en.md">Test Suite</a>
+</p>
+
+</div>
 
 any-gram is a unified **any-order Modified Kneser-Ney (MKN) language model** library: a **single mathematical definition and a single index** support every order $`1 \le n \le \infty`$, building its exact repeat-only suffix automaton in parallel in $`O(N)`$ linear space via suffix-automaton / suffix-tree duality with a pure C++17 core and `numpy` as the sole runtime dependency.
 
-> **Scope & Status**: `any-gram` currently uses single-node in-memory parallel construction and is positioned as a fast experimentation and evaluation tool for **tens to hundreds of GB** of corpora (e.g., full-order tokenizer BPB benchmarking and unbounded statistical LM research), rather than a production-grade library for TB-scale out-of-core or distributed deployment. If needed in the future, its per-first-token bucket decomposition naturally extends toward external-memory sharded construction.
-
-**What's new (`0.1.3`)**: ① Introduces an OS-backed allocator for large arrays ($`\ge 1`$ MiB, via `mmap` / `VirtualAlloc` + Linux Transparent Huge Pages) that returns freed pages directly to the kernel, cutting 900 MB flat-fit peak RSS by **14.5%** (6.82 → **5.83 GB**), 10 GB default fit + save by **7.0%** (122.6 → **114.0 s**), and 10 GB flat fit by **14.2%** (110.7 → **94.9 s**) with zero RSS retention across repeated fit/free cycles; ② Accepts contiguous `int32` token arrays directly without copying (matching BytePiece `encode_batch_flat` output), with bit-equivalent scores across all orders (see the [Changelog](https://github.com/bojone/any-gram/blob/main/docs/CHANGELOG_en.md)).
-
-## Documentation
-
-- [How any-gram Differs from Existing Tools](https://github.com/bojone/any-gram/blob/main/docs/distinction_en.md) ([中文](https://github.com/bojone/any-gram/blob/main/docs/distinction.md)): Why this is not reinventing the wheel, plus head-to-head accuracy, training, inference speed, size, and usability comparisons against KenLM and official infini-gram.
-- [User Guide & API](https://github.com/bojone/any-gram/blob/main/docs/guide_en.md) ([中文](https://github.com/bojone/any-gram/blob/main/docs/guide.md)): parameters, zero-copy training at scale, multi-order querying, LOO scoring, and persistence.
-- [Algorithm & Mathematical Principles](https://github.com/bojone/any-gram/blob/main/docs/algorithm_en.md) ([中文](https://github.com/bojone/any-gram/blob/main/docs/algorithm.md)): Shrinkage-MKN, suffix-tree duality for exact $`c^\ast`$, parallel virtual-tree Weiner links, non-longest-suffix lemma, telescoping jumps, zero-retrain LOO, and deletion perturbation.
-- [Implementation Walkthrough](https://github.com/bojone/any-gram/blob/main/docs/implementation_en.md) ([中文](https://github.com/bojone/any-gram/blob/main/docs/implementation.md)): data structures, parallel build, streaming scoring, and `mmap` loading in `_core.cpp`.
-- [Benchmarks & Reproducible Evaluation](https://github.com/bojone/any-gram/blob/main/docs/benchmarks_en.md) ([中文](https://github.com/bojone/any-gram/blob/main/docs/benchmarks.md)): build cost, throughput, and full-order BPB across tokenizers on open corpora.
-- [Changelog](https://github.com/bojone/any-gram/blob/main/docs/CHANGELOG_en.md) ([中文](https://github.com/bojone/any-gram/blob/main/docs/CHANGELOG.md)): release notes since `0.1.0`.
-- [Test Suite](https://github.com/bojone/any-gram/blob/main/tests/README_en.md) ([中文](https://github.com/bojone/any-gram/blob/main/tests/README.md)): brute-force parity checks, convergence tests, and Sanitizer instructions.
+> **What's new (`v0.1.3`)**
+> - **OS-backed large allocator (`BigAlloc`)**: Large arrays ($`\ge 1`$ MiB) allocate via `mmap` / `VirtualAlloc` + Linux Transparent Huge Pages and return freed pages directly to the kernel, cutting 900 MB flat-fit peak RSS by **14.5%** (6.82 → **5.83 GB**), 10 GB default fit + save by **7.0%** (122.6 → **114.0 s**), and 10 GB flat fit by **14.2%** (110.7 → **94.9 s**) with zero RSS retention across repeated fit/free cycles.
+> - **Zero-copy `int32` token input**: Accepts contiguous `int32` token arrays directly (matching BytePiece `encode_batch_flat`), with bit-equivalent scores across all orders (see [Changelog](https://github.com/bojone/any-gram/blob/main/docs/CHANGELOG_en.md)).
+> - **Scope**: Built for single-node in-memory parallel construction on **tens to hundreds of GB** of corpora (full-order tokenizer BPB benchmarking and unbounded statistical LM research); its per-first-token bucket decomposition naturally extends toward external-memory sharded construction if needed.
 
 ## Key Features
 
 - **Strictly unified across orders**: Finite $`n`$ and $`n \to \infty`$ share the exact same Shrinkage-MKN definition—per-order Chen & Goodman discounts shrink smoothly toward a corpus-wide prior by effective sample size and are capped above by that prior, eliminating high-order Good-Turing degeneration ($`D_1 \to 1`$). MKN-$`n`$ converges **exactly** to the $`\infty`$-gram model once $`n - 1`$ exceeds the longest matched history suffix.
 - **Fit once, query any order**: The global prior, continuation discounts, and repeat-only suffix automaton depend only on the corpus. Train `AnyGram(order='inf')` once and call `score(docs, order=n)` for any finite $`n`$—**bit-identical** to fitting an $`n`$-gram model separately.
-- **Zero-retrain document-level LOO & anti-contamination scoring**: Without adding a single byte to the `.agm` format, `score / scores / bpb / ppl` accept a unified numeric `loo` parameter (default `-1.0`; negative disables LOO, `[0, 1]` sets the overlap threshold): `loo=1` deducts exact counts, $`c^\ast`$, and backoff weights only on 100%-matched training documents (matching brute-force leave-one-doc-out retraining to $`< 10^{-12}`$ per token under fixed discounts while becoming a no-op on clean test documents); any $`\tau \in [0, 1]`$ (e.g. `0.5`) deducts the closest training document whenever unique-span union coverage reaches $`\tau`$ (`loo=0` always deducts the closest matching training document).
+- **Zero-retrain document-level LOO & anti-contamination scoring**: Without adding a single byte to the `.agm` format, `score / scores / bpb / ppl` accept a unified numeric `loo` parameter (default `-1.0`; negative disables LOO, `[0, 1]` sets the overlap threshold): `loo=1` deducts exact counts, $`c^\ast`$, and backoff weights only on 100%-matched training documents (matching brute-force leave-one-doc-out retraining to $`\lt 10^{-12}`$ per token under fixed discounts while becoming a no-op on clean test documents); any $`\tau \in [0, 1]`$ (e.g. `0.5`) deducts the closest training document whenever unique-span union coverage reaches $`\tau`$ (`loo=0` always deducts the closest matching training document).
 - **Exact smoothed unbounded probabilities**: Raw infini-gram assigns zero probability to 56–59% of tokens on deduplicated held-out sets; `any-gram` produces strictly normalized positive probabilities at every order, with built-in `ppl`, `bpb`, `next_probs`, and `generate`.
 - **Parallel build, fast streaming scoring & lossless succinct storage**: Linear-space multi-core construction builds and saves the 900 MB (100k) model in **7.2 s / 6.69 GB RAM** (82–117× faster than KenLM-6 and 29× faster than official infini-gram's unsmoothed SA indexer); $`O(1)`$ interval-skipping backoff delivers **hundreds of MB/s** at 32 threads; single-file `.agm` uses only **12–17 B/token** (~1.4× empirical Shannon entropy lower bound) with millisecond zero-copy `mmap` loading, or `unpack=True` for maximum throughput.
 
@@ -89,6 +100,8 @@ print('BPB-inf:', lm.bpb(encode_flat(tok, eval_texts), byte_lens))
 
 ## Performance Summary
 
+![Build Speed, Footprint and Scoring Throughput vs. KenLM and infini-gram](https://raw.githubusercontent.com/bojone/any-gram/main/docs/assets/engine_comparison.svg)
+
 Open 1:1:1 mixed corpora (ZH/EN Wikipedia + GitHub code), isolated subprocesses with kernel-tracked peak RSS (48 threads for training; 32 threads for the scoring column; BytePiece 16k vocab at 96 MB and 100k at 900 MB; see the [benchmark details](https://github.com/bojone/any-gram/blob/main/docs/benchmarks_en.md)):
 
 | Scale | Engine & Order | Train + Convert ↓ | Peak RSS ↓ | Model Size ↓ | Mixed BPB ↓ | Code BPB ↓ | 32T Throughput ↑ |
@@ -101,6 +114,8 @@ Open 1:1:1 mixed corpora (ZH/EN Wikipedia + GitHub code), isolated subprocesses 
 | 900 MB | **any-gram ($`n = 6`$ / $`n = \infty`$, single fit)** | **7.2 s** | **6.69 GB** | 2815 MB | 1.7238 / **1.7110** | 1.3355 / **1.2995** | **303.5 / 272.9 MB/s** |
 | 900 MB | Official infini-gram (SA index only) | 212.9 s | 6.68 GB | 2003 MB | $`+\infty`$ (unsmoothed) | — | — |
 
+![Full-Order BPB-n Spectrum (900 MB) and Linear Scaling up to 30 GB](https://raw.githubusercontent.com/bojone/any-gram/main/docs/assets/bpb_order_curves.svg)
+
 - **Accuracy**: BPB-6 is within 0.01–0.11% of KenLM-6 (discount shrinkage and sentence-start handling differ); on the **same** index, $`n = \infty`$ beats KenLM-6 across all six settings (**0.25–1.31%** lower mixed BPB, **0.8–4.4%** lower code BPB).
 - **Efficiency & size**: One fit serves every order $`1 \le n \le \infty`$. The lossless repeat-only `ANYGRAM1` format uses only **12–17 B/token** (approaching 8-bit lossy KenLM-6 trie size while remaining exact and unbounded), loads in milliseconds via zero-copy `mmap`, and supports `unpack=True` for maximum repeated-scoring throughput.
 - **Full-order evaluation**: Longer contexts generally lower BPB, without a guarantee of monotonicity on every corpus; on 900 MB, BytePiece 8k reaches **1.6262** mixed BPB-inf (**1.2200** on code).
@@ -108,9 +123,9 @@ Open 1:1:1 mixed corpora (ZH/EN Wikipedia + GitHub code), isolated subprocesses 
 
 ## Citation
 
-```
+```bibtex
 @misc{anygram2026,
-  title={any-gram: Any-order Modified Kneser-Ney Language Models up to Infinity},
+  title={{any-gram}: Any-Order Modified Kneser-Ney Language Models up to Infinity},
   author={Jianlin Su},
   year={2026},
   howpublished={\url{https://github.com/bojone/any-gram}},

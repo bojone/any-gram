@@ -1,4 +1,4 @@
-[中文|[English](guide_en.md)]
+[首页](../README.md) · [与主流区别](distinction.md) · **使用指南** · [算法原理](algorithm.md) · [代码实现](implementation.md) · [性能基准](benchmarks.md) · [更新日志](CHANGELOG.md) &nbsp;|&nbsp; **中文** / [English](guide_en.md)
 
 # 使用指南与 API 速查
 

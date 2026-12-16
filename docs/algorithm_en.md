@@ -1,4 +1,4 @@
-[[中文](algorithm.md)|English]
+[Home](../README_en.md) · [Distinction](distinction_en.md) · [User Guide](guide_en.md) · **Algorithm** · [Implementation](implementation_en.md) · [Benchmarks](benchmarks_en.md) · [Changelog](CHANGELOG_en.md) &nbsp;|&nbsp; [中文](algorithm.md) / **English**
 
 # Algorithm & Mathematical Principles of any-gram
 
@@ -221,6 +221,8 @@ The first term fits local evidence; the second penalizes deviation from the prio
 
 ## 3. Core Index: Exact Unbounded $`c^\ast`$ in Linear Space $`O(M)`$
 
+![any-gram Parallel Suffix-Tree Duality and Any-Order Inference Architecture](assets/architecture_en.svg)
+
 Storing every $`k`$-gram of all lengths in a hash table would take $`O(N^2)`$ space—completely infeasible at gigabyte scale. `any-gram` uses **suffix-automaton / suffix-tree duality** and the **non-longest-suffix lemma** to compute exact $`c(s)`$ and $`c^\ast(s)`$ for arbitrary lengths in linear space $`O(M)`$ and full multi-core parallelism.
 
 ### 3.1 Preliminaries: Suffix Array, Suffix Tree, and Suffix Automaton
@@ -366,7 +368,7 @@ $$
 
 Evaluating an unbounded model ($`n = \infty`$) directly on its own training set drives BPB near $`0`$, because after a few prefix tokens the cursor enters a unique leaf (`occ == 1`) pointing to the document itself. Classical document-level leave-one-out (LOO) would refit the model $`D`$ times on $`D - 1`$ documents—infeasible for large corpora.
 
-Exploiting `any-gram`'s repeat-only suffix automaton, **a single full-corpus model (zero extra bytes in `.agm`)** can dynamically deduct any excluded document $`e`$ (length $`L_e`$) at scoring time, matching brute-force leave-one-doc-out retraining **to floating-point machine precision ($`< 10^{-12}`$)** under fixed global discounts $`\hat{D}_k`$ (and bit-for-bit across the `mmap`, compact in-memory, and `unpack=True` views).
+Exploiting `any-gram`'s repeat-only suffix automaton, **a single full-corpus model (zero extra bytes in `.agm`)** can dynamically deduct any excluded document $`e`$ (length $`L_e`$) at scoring time, matching brute-force leave-one-doc-out retraining **to floating-point machine precision ($`\lt 10^{-12}`$)** under fixed global discounts $`\hat{D}_k`$ (and bit-for-bit across the `mmap`, compact in-memory, and `unpack=True` views).
 
 ### 5.1 Equivalence-Class Subset Invariance & Document-Local Statistics
 
@@ -411,7 +413,7 @@ $$
 - **Non-maximal telescoping intervals**: Subtract vanished edges in `next_e[v]` from $`\deg_F(v)`$ to get $`\deg'_F(v)`$; surviving edges still satisfy $`c^\ast = 1`$, so the interval product $`P = \prod_{j=a}^{b} \hat{D}_{j+1,1}`$ remains exact in $`O(1)`$;
 - **1st-order base**: $`P'_{\mathrm{emp}}(w) = \frac{c(w) - c_e(w) + \varepsilon}{(N - L_e) + \varepsilon V}`$, and $`P'_1(w)`$ updates similarly via single-token $`\delta_e`$.
 
-The sole difference versus refitting on $`D - 1`$ documents is the $`O(L_e / N)`$ shift in global discounts $`\hat{D}_k`$: under fixed $`\hat{D}_k`$, per-token error is $`< 3 \times 10^{-14}`$ in the unit tests and $`< 4 \times 10^{-13}`$ across 20,000 randomized small corpora (744k document–order pairs); with refitted discounts, BPB-inf on the first 80 documents (21,784 tokens) of the open ZH/EN/code mixed corpus differs from 80× brute-force retraining by only $`3.5 \times 10^{-5}`$ (`3.29728` vs `3.29732`).
+The sole difference versus refitting on $`D - 1`$ documents is the $`O(L_e / N)`$ shift in global discounts $`\hat{D}_k`$: under fixed $`\hat{D}_k`$, per-token error is $`\lt 3 \times 10^{-14}`$ in the unit tests and $`\lt 4 \times 10^{-13}`$ across 20,000 randomized small corpora (744k document–order pairs); with refitted discounts, BPB-inf on the first 80 documents (21,784 tokens) of the open ZH/EN/code mixed corpus differs from 80× brute-force retraining by only $`3.5 \times 10^{-5}`$ (`3.29728` vs `3.29732`).
 
 ### 5.4 Unified Numeric Parameter: `loo` $`\in (-\infty, 1]`$ (Negative Disables, $`[0, 1]`$ Threshold)
 

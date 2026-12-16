@@ -1,4 +1,4 @@
-[中文|[English](distinction_en.md)]
+[首页](../README.md) · **与主流区别** · [使用指南](guide.md) · [算法原理](algorithm.md) · [代码实现](implementation.md) · [性能基准](benchmarks.md) · [更新日志](CHANGELOG.md) &nbsp;|&nbsp; **中文** / [English](distinction_en.md)
 
 # any-gram 与主流实现的区别
 
@@ -30,6 +30,8 @@
 - **对比基线**：**KenLM 0.3.0**（`lmplz` + `build_binary`，Modified Kneser-Ney 配 `--discount_fallback`，按官方默认 `KENLM_MAX_ORDER=6` 编译；同时评测 **probing 哈希表**与 **8-bit 量化 array-trie** 两种格式）与 **官方 infini-gram**（无平滑后缀数组索引）。
 
 ## 3. 精度、训练成本与模型体积对比
+
+![any-gram 与 KenLM、infini-gram 的构建速度、体积与打分吞吐对比](assets/engine_comparison.svg)
 
 | 规模 / 分词器（词表） | 引擎与阶数 | 训练+转二进制 (s) ↓ | 峰值内存 (GB) ↓ | 模型体积 (MB) ↓ | 混合 BPB ↓ | 代码 BPB ↓ |
 | :--- | :--- | ---: | ---: | ---: | ---: | ---: |

@@ -1,28 +1,39 @@
-[中文|[English](https://github.com/bojone/any-gram/blob/main/README_en.md)]
+<div align="center">
 
-# any-gram
+<img src="https://raw.githubusercontent.com/bojone/any-gram/main/docs/assets/banner.svg" alt="any-gram — Any-Order Modified Kneser-Ney Language Models up to Infinity" width="860"/>
+
+<p align="center">
+  <a href="https://pypi.org/project/any-gram/"><img src="https://img.shields.io/badge/PyPI-v0.1.3-6D28D9?style=flat-square&labelColor=334155" alt="PyPI v0.1.3"/></a>
+  <a href="https://www.python.org/"><img src="https://img.shields.io/badge/Python-3.8%2B-D97706?style=flat-square&labelColor=334155" alt="Python 3.8+"/></a>
+  <a href="https://github.com/bojone/any-gram/blob/main/LICENSE"><img src="https://img.shields.io/badge/License-Apache_2.0-64748B?style=flat-square&labelColor=334155" alt="Apache-2.0"/></a>
+</p>
+
+<p align="center">
+  <strong>简体中文</strong> · <a href="https://github.com/bojone/any-gram/blob/main/README_en.md">English</a>
+  &nbsp;&nbsp;|&nbsp;&nbsp;
+  <a href="https://github.com/bojone/any-gram/blob/main/docs/distinction.md">与主流区别</a> ·
+  <a href="https://github.com/bojone/any-gram/blob/main/docs/guide.md">使用指南</a> ·
+  <a href="https://github.com/bojone/any-gram/blob/main/docs/algorithm.md">算法原理</a> ·
+  <a href="https://github.com/bojone/any-gram/blob/main/docs/implementation.md">代码实现</a> ·
+  <a href="https://github.com/bojone/any-gram/blob/main/docs/benchmarks.md">性能基准</a> ·
+  <a href="https://github.com/bojone/any-gram/blob/main/docs/CHANGELOG.md">更新日志</a> ·
+  <a href="https://github.com/bojone/any-gram/blob/main/tests/README.md">测试套件</a>
+</p>
+
+</div>
 
 any-gram 是一个统一的**任意阶 Modified Kneser-Ney（MKN）语言模型**库：用**同一个数学定义、同一个索引**支持 $`1 \le n \le \infty`$ 的任意阶 $`n`$-gram 建模，借助后缀自动机–后缀树对偶定理在 $`O(N)`$ 线性空间内全核并行构建重复状态后缀自动机，纯 C++17 核心，运行时仅依赖 `numpy`。
 
-> **当前定位**：`any-gram` 目前采用单机全内存并行构建，定位为面向**数十 GB 至数百 GB 级语料**的快速实验与评测工具（如分词器全阶 BPB 评测、无界统计语言模型研究等），暂时还不算面向 TB 级外存或分布式部署的工业级库；未来如有必要，可基于现有按首词分桶天然解耦的结构向外存分片构建等工业级方向拓展。
-
-**最新动态（`0.1.3`）**：① 为大数组（$`\ge 1`$ MiB）引入操作系统直管分配器（`mmap` / `VirtualAlloc` + Linux 透明大页），释放即归还内核，900 MB 语料平铺构建峰值内存降低 **14.5%**（6.82 → **5.83 GB**），10 GB 默认构建加存盘提速 **7.0%**（122.6 → **114.0 s**）、平铺构建提速 **14.2%**（110.7 → **94.9 s**），反复构建释放不残留进程内存；② Python 输入层支持连续 `int32` token 数组零拷贝传入（直接对接 BytePiece `encode_batch_flat`），全阶打分严格逐位等价（详见[更新日志](https://github.com/bojone/any-gram/blob/main/docs/CHANGELOG.md)）。
-
-## 文档
-
-- [与主流实现的区别](https://github.com/bojone/any-gram/blob/main/docs/distinction.md)（[English](https://github.com/bojone/any-gram/blob/main/docs/distinction_en.md)）：设计初衷（为何不是重复造轮子），以及与 KenLM、官方 infini-gram 在精度、训练、推理速度、体积与易用性上的同场对比。
-- [使用指南与 API 速查](https://github.com/bojone/any-gram/blob/main/docs/guide.md)（[English](https://github.com/bojone/any-gram/blob/main/docs/guide_en.md)）：参数说明、零拷贝大规模语料训练、多阶查询、留一法与模型存取。
-- [算法数学原理](https://github.com/bojone/any-gram/blob/main/docs/algorithm.md)（[English](https://github.com/bojone/any-gram/blob/main/docs/algorithm_en.md)）：收缩 MKN 的统一极限、后缀树对偶精确 $`c^\ast`$、并行虚树 Weiner 链接、非最长后缀引理、望远镜跳跃、零重训留一法与删除微扰。
-- [代码实现解析](https://github.com/bojone/any-gram/blob/main/docs/implementation.md)（[English](https://github.com/bojone/any-gram/blob/main/docs/implementation_en.md)）：`_core.cpp` 的数据结构、构建、流式打分与 `mmap` 加载流程。
-- [性能数据与可复现基准](https://github.com/bojone/any-gram/blob/main/docs/benchmarks.md)（[English](https://github.com/bojone/any-gram/blob/main/docs/benchmarks_en.md)）：`any-gram` 在开源语料上的构建开销、吞吐与不同分词器的全阶 BPB 评测。
-- [更新日志](https://github.com/bojone/any-gram/blob/main/docs/CHANGELOG.md)（[English](https://github.com/bojone/any-gram/blob/main/docs/CHANGELOG_en.md)）：自 `0.1.0` 起的版本变更记录。
-- [测试套件](https://github.com/bojone/any-gram/blob/main/tests/README.md)（[English](https://github.com/bojone/any-gram/blob/main/tests/README_en.md)）：独立暴力参考逐位对拍、收敛性验证与 Sanitizer 检查。
+> **最新动态（`v0.1.3`）**
+> - **大数组 OS 直管大页分配器**：单块 $`\ge 1`$ MiB 数组改由 `mmap` / `VirtualAlloc` + Linux 透明大页分配、释放即归还内核，900 MB 平铺构建峰值内存降 **14.5%**（6.82 → **5.83 GB**），10 GB 默认构建加存盘提速 **7.0%**（122.6 → **114.0 s**）、平铺构建提速 **14.2%**（110.7 → **94.9 s**），反复构建释放不残留进程内存。
+> - **连续 `int32` 零拷贝输入**：直接对接 BytePiece `encode_batch_flat` 输出，全阶打分严格逐位等价（详见[更新日志](https://github.com/bojone/any-gram/blob/main/docs/CHANGELOG.md)）。
+> - **当前定位**：采用单机全内存并行构建，定位为面向**数十 GB 至数百 GB 级语料**的快速实验与全阶评测工具（如分词器全阶 BPB 评测与无界统计语言模型研究），未来可基于按首词分桶的天然解耦结构向外存分片方向拓展。
 
 ## 核心特性
 
 - **任意阶严格统一**：有限阶 $`n`$ 与 $`n \to \infty`$ 共用同一个收缩 MKN（Shrinkage-MKN）定义——各阶 Chen & Goodman 折扣按有效样本量向全语料共享先验平滑收缩并以先验为上界，彻底消除了高阶 Good-Turing 退化（$`D_1 \to 1`$）。当 $`n - 1`$ 超过最长匹配上文长度时，$`n`$ 阶模型输出与 $`\infty`$ 阶模型**严格收敛到同一数值**。
 - **一次训练，任意阶评测**：全局先验、逐阶回退折扣与重复状态后缀自动机只依赖语料，与 $`n`$ 无关。只需训练一次 `AnyGram(order='inf')`，即可通过 `score(docs, order=n)` 直接评测任意有限阶，结果与单独训练 $`n`$ 阶模型**逐位一致**。
-- **单模型零重训文档级留一法（LOO）与防污染打分**：不增加任何 `.agm` 额外存储开销，`score / scores / bpb / ppl` 原生支持统一数值参数 `loo`（默认 `-1.0`，负数关闭，`[0, 1]` 为重叠率阈值）：`loo=1` 仅当文档 100% 匹配训练文档时精确动态扣减其频次、$`c^\ast`$ 与回退权重（固定折扣下与“删 1 篇重训 $`D`$ 次”逐 token 误差 $`< 10^{-12}`$，无 100% 匹配的干净测试文档上自动不扣减）；传入 $`\tau \in [0, 1]`$（如 `0.5`）按唯一匹配区间并集覆盖率自动扣减高重合训练文档（`loo=0` 总是扣减最相近的训练文档）。
+- **单模型零重训文档级留一法（LOO）与防污染打分**：不增加任何 `.agm` 额外存储开销，`score / scores / bpb / ppl` 原生支持统一数值参数 `loo`（默认 `-1.0`，负数关闭，`[0, 1]` 为重叠率阈值）：`loo=1` 仅当文档 100% 匹配训练文档时精确动态扣减其频次、$`c^\ast`$ 与回退权重（固定折扣下与“删 1 篇重训 $`D`$ 次”逐 token 误差 $`\lt 10^{-12}`$，无 100% 匹配的干净测试文档上自动不扣减）；传入 $`\tau \in [0, 1]`$（如 `0.5`）按唯一匹配区间并集覆盖率自动扣减高重合训练文档（`loo=0` 总是扣减最相近的训练文档）。
 - **精确无界平滑概率**：原生 infini-gram 在去重留出集上有 56%～59% 的零概率，无法单独计算困惑度；`any-gram` 在所有阶数上直接输出严格归一的正概率分布，原生支持 `ppl`、`bpb`、`next_probs` 与 `generate`。
 - **全核并行极速构建、流式打分与无损紧凑存储**：线性空间全核并行构建，900 MB 语料训练加保存仅需 **7.2 秒 / 6.69 GB 内存**（比 KenLM-6 快 82×～117×，比仅建后缀数组的官方 infini-gram 快 29×）；$`O(1)`$ 整段回退跳跃使 32 线程打分吞吐达**数百 MB/s**；单文件 `.agm` 采用免解压无损紧凑布局（仅 12～17 B/token，接近信息论熵下界的 1.4×），支持 `mmap` 零拷贝毫秒级冷启动，内存充裕时可用 `AnyGram.load(..., unpack=True)` 展开平铺视图获得最高吞吐。
 
@@ -92,6 +103,8 @@ print('BPB-inf:', lm.bpb(encode_flat(tok, eval_texts), byte_lens))
 
 ## 性能摘要
 
+![any-gram 与 KenLM、infini-gram 的构建速度、体积与打分吞吐对比](https://raw.githubusercontent.com/bojone/any-gram/main/docs/assets/engine_comparison.svg)
+
 开源混合语料同机实测（中文维基 + 英文维基 + GitHub 代码 1:1:1 混合，独立子进程统计训练耗时与内核峰值内存；训练统一为 48 线程，打分吞吐列为 32 线程；96 MB 组为 BytePiece 16k 词表，900 MB 组为 BytePiece 100k 词表；详细口径见[基准文档](https://github.com/bojone/any-gram/blob/main/docs/benchmarks.md)）：
 
 | 规模 | 引擎与阶数 | 训练 + 转二进制耗时 ↓ | 峰值内存 ↓ | 模型体积 ↓ | 混合 BPB ↓ | 代码 BPB ↓ | 32 线程吞吐 ↑ |
@@ -104,6 +117,8 @@ print('BPB-inf:', lm.bpb(encode_flat(tok, eval_texts), byte_lens))
 | 900 MB | **any-gram（$`n = 6`$ / $`n = \infty`$，一次训练）** | **7.2 s** | **6.69 GB** | 2815 MB | 1.7238 / **1.7110** | 1.3355 / **1.2995** | **303.5 / 272.9 MB/s** |
 | 900 MB | 官方 infini-gram（仅后缀数组索引） | 212.9 s | 6.68 GB | 2003 MB | $`+\infty`$（无平滑） | — | — |
 
+![900 MB 全阶 BPB 曲线与 30 GB 线性扩展实测](https://raw.githubusercontent.com/bojone/any-gram/main/docs/assets/bpb_order_curves.svg)
+
 - **精度**：`any-gram` 的 6 阶 BPB 与 KenLM-6 差距仅 0.01%～0.11%（两者在折扣收缩与句首处理上不同）；而在**同一个模型**上，$`n = \infty`$ 在全部 6 组对比中都比 KenLM-6 更低（混合 BPB 低 **0.25%～1.31%**，代码 BPB 低 **0.8%～4.4%**）。
 - **效率与体积**：一次训练即可支持 $`1 \le n \le \infty`$ 全阶数查询；`ANYGRAM1` 无损重复状态紧凑格式仅 **12～17 B/token**（96 MB / 900 MB 体积接近甚至媲美 8-bit 有损量化的 KenLM-6 trie），支持 `mmap` 零拷贝毫秒级冷加载，内存充裕时用 `unpack=True` 进一步提升吞吐。
 - **全阶评测**：更长上下文通常降低 BPB，但不保证任意语料上逐阶单调；900 MB 下 BytePiece 8k 词表的 BPB-inf 达 **`1.6262`**（代码 **`1.2200`**）。
@@ -111,9 +126,9 @@ print('BPB-inf:', lm.bpb(encode_flat(tok, eval_texts), byte_lens))
 
 ## 引用
 
-```
+```bibtex
 @misc{anygram2026,
-  title={any-gram: Any-order Modified Kneser-Ney Language Models up to Infinity},
+  title={{any-gram}: Any-Order Modified Kneser-Ney Language Models up to Infinity},
   author={Jianlin Su},
   year={2026},
   howpublished={\url{https://github.com/bojone/any-gram}},

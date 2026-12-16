@@ -1,4 +1,4 @@
-[[中文](guide.md)|English]
+[Home](../README_en.md) · [Distinction](distinction_en.md) · **User Guide** · [Algorithm](algorithm_en.md) · [Implementation](implementation_en.md) · [Benchmarks](benchmarks_en.md) · [Changelog](CHANGELOG_en.md) &nbsp;|&nbsp; [中文](guide.md) / **English**
 
 # User Guide & API Reference
 

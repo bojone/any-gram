@@ -1,4 +1,4 @@
-[[中文](distinction.md)|English]
+[Home](../README_en.md) · **Distinction** · [User Guide](guide_en.md) · [Algorithm](algorithm_en.md) · [Implementation](implementation_en.md) · [Benchmarks](benchmarks_en.md) · [Changelog](CHANGELOG_en.md) &nbsp;|&nbsp; [中文](distinction.md) / **English**
 
 # How any-gram Differs from Existing Tools
 
@@ -30,6 +30,8 @@ The 96M / 300M / 900M experiments use **publicly available open corpora** (Chine
 - **Baselines**: **KenLM 0.3.0** (`lmplz` + `build_binary`, Modified Kneser-Ney with `--discount_fallback`, default `KENLM_MAX_ORDER=6`; both **probing** hash-table and **8-bit quantized array-trie** formats) and **official infini-gram** (unsmoothed suffix-array index).
 
 ## 3. Accuracy, Training Cost & Model Size
+
+![Build Speed, Footprint and Scoring Throughput vs. KenLM and infini-gram](assets/engine_comparison.svg)
 
 | Scale / Tokenizer (Vocab) | Engine & Order | Train + Convert (s) ↓ | Peak RSS (GB) ↓ | Model Size (MB) ↓ | Mixed BPB ↓ | Code BPB ↓ |
 | :--- | :--- | ---: | ---: | ---: | ---: | ---: |

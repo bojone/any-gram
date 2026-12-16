@@ -1,4 +1,4 @@
-[中文|[English](benchmarks_en.md)]
+[首页](../README.md) · [与主流区别](distinction.md) · [使用指南](guide.md) · [算法原理](algorithm.md) · [代码实现](implementation.md) · **性能基准** · [更新日志](CHANGELOG.md) &nbsp;|&nbsp; **中文** / [English](benchmarks_en.md)
 
 # 性能数据与可复现基准
 
@@ -25,6 +25,8 @@
 | 900M / BytePiece 0.9.3 (L2R, 16k) | 13.9 | 9.13 | 3137 | 4.1 | 10.2 | 188.9 | 154.0 |
 
 ## 3. 不同分词器的全阶 BPB 对比（每个分词器仅用同一个索引评测全阶）
+
+![900 MB 全阶 BPB 曲线与 30 GB 线性扩展实测](assets/bpb_order_curves.svg)
 
 ### 96M
 
