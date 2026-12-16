@@ -20,7 +20,7 @@ AnyGram(order='inf', m_prior=1e5, eps=1e-4, n_threads=32, verbose=False)
 
 | Method / Property | Description |
 | :--- | :--- |
-| `fit(docs, vocab_size=None, compact=True)` | Fit the model and return `self`. `docs` accepts nested sequences, 2D NumPy arrays, or zero-copy `(flat_uint32, lens_uint32)`; `compact=False` skips compact encoding and builds an in-memory flat view directly (still supports `save()`). |
+| `fit(docs, vocab_size=None, compact=True)` | Fit the model and return `self`. `docs` accepts nested sequences, 2D NumPy arrays, or zero-copy `(flat, lens)` (`flat` as contiguous `uint32` or `int32`, `lens` as `uint32`); `compact=False` skips compact encoding and builds an in-memory flat view directly (still supports `save()`). |
 | `score(docs, order=None, loo=-1.0)` | Return `(total_bits, total_tokens)` where bits = $`-\sum \log_2 P(w_i \mid w_{ < i })`$; `order=None` uses the fitted order; `loo < 0` disables LOO and `[0, 1]` sets the overlap threshold. |
 | `scores(docs, order=None, loo=-1.0)` | Return `list[np.ndarray]`, one `float64` array of per-token bits ($`-\log_2 P`$) per document (sums to `score()`'s total bits). |
 | `ppl(docs, order=None, loo=-1.0)` | Return per-token perplexity $`2^{\text{total\_bits} / \text{total\_tokens}}`$. |
@@ -88,7 +88,7 @@ Two boundary notes: (1) all counts, $`c^\ast`$, and backoff weights are deducted
 
 ### Zero-copy Large Corpora
 
-Pass `(flat_uint32, lens_uint32)`—including `numpy.memmap` arrays—to avoid Python list overhead:
+For multi-hundred-MB to multi-GB corpora, pass contiguous 1D `uint32` or `int32` token arrays (such as the direct output of BytePiece `encode_batch_flat`) paired with `uint32` document lengths—including `numpy.memmap` arrays—for zero-copy ingestion:
 
 ```python
 from bytepiece import Tokenizer
@@ -119,7 +119,7 @@ with AnyGram.load('model.agm', n_threads=32) as lm2:
 lm3 = AnyGram.load('model.agm', n_threads=32, unpack=True)  # flat arrays for max throughput
 ```
 
-`.agm` is a single binary file (`ANYGRAM1`) using a lossless repeat-only succinct layout (repeated `occ >= 2` sub-automaton + raw token stream + closed-form backoff weights: ~15–20% of flat-array size, or 12–17 B/token, with bit-identical scores). By default, `load()` maps the compact arrays read-only via zero-copy `mmap` with no decompression step, so even multi-GB models load in milliseconds, multiple processes share physical pages, and models larger than RAM still run. When RAM is ample and the model will be scored repeatedly, pass `unpack=True` to expand flat arrays in parallel at load time for maximum throughput. A model fitted with `order='inf'` can still be queried at any finite order via `score(docs, order=n)`.
+`.agm` is a single binary file (`ANYGRAM1`) using a lossless repeat-only succinct layout (repeated `occ >= 2` sub-automaton + raw token stream + closed-form backoff weights: ~15–20% of flat-array size, or 12–17 B/token, with bit-identical scores). By default, `load()` maps the compact arrays read-only via zero-copy `mmap` with no decompression step, so even multi-GB models load in milliseconds, multiple processes share physical pages, and models larger than RAM still run. When RAM is ample and the model will be scored repeatedly, pass `unpack=True` to expand flat arrays in parallel at load time for maximum throughput (900 MB model, 32 threads, `order='inf'`: `unpack=False` scores 151 / 132 / 145 MB/s on ZH/EN/code vs **299 / 255 / 323 MB/s** with `unpack=True`, a **2.0–2.4×** speedup). A model fitted with `order='inf'` can still be queried at any finite order via `score(docs, order=n)`.
 
 ### Memory Footprint & Large Corpora
 
@@ -135,7 +135,7 @@ For `order='inf'`, index memory scales nearly linearly with the token count $`N`
 
 (96M–900M fit-plus-save times were measured with `ANYGRAM1` and 48 threads; 10 GB and 30 GB are fresh end-to-end 64-thread pure fit measurements, with disk save taking 28.6 s and 254.3 s respectively—see [Benchmarks](benchmarks_en.md). Memory uses decimal GB.)
 
-For multi-GB corpora, pass `(flat_uint32, lens_uint32)` via `numpy.memmap` to avoid Python list overhead, and set `AnyGram(..., verbose=True)` to monitor stage progress. Saved `.agm` models are scored via zero-copy `mmap`, so the OS page cache handles models larger than available RAM.
+For multi-GB corpora, pass zero-copy `(flat, lens)` via `numpy.memmap` (`flat` as contiguous `uint32` or `int32`, `lens` as `uint32`) to avoid Python list overhead, and set `AnyGram(..., verbose=True)` to monitor stage progress. Saved `.agm` models are scored via zero-copy `mmap`, so the OS page cache handles models larger than available RAM.
 
 ## 4. Notes
 

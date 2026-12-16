@@ -61,9 +61,9 @@ The 96M / 300M / 900M experiments use **publicly available open corpora** (Chine
 | ZH/EN/code 1:1:1 (9.92 GB) / BytePiece 0.8.2 (50k) | 2.06B | 1.4 | 76.2 | 28.4 | 2.8657 | 1.4084 | 1.1820 | 1.1675 | **1.1535** |
 | WuDao (30.0 GB) / BytePiece 0.9.2 (L2R, 20k) | 6.94B | 5.3 | 267.3 | 109.8 | 2.6890 | 1.7245 | 1.3247 | 1.3016 | **1.2786** |
 
-Both large-scale runs are end-to-end 64-thread measurements with `mmap` input (the table reports pure fit time; saving to disk takes 28.6 s for 10 GB and 254.3 s for 30 GB, with peak build memory holding flat at **37.0–38.5 B/token**). The 10 GB result uses the original 8 MB/domain slices immediately before training; nearby GitHub files share boilerplate and Wikipedia shards cluster topics. The 30 GB WuDao result uses 206 MB of disjoint heldout articles. WuDao is private and serves only as a scaling test, not an openly reproducible cross-engine benchmark.
+Both large-scale runs are end-to-end 64-thread measurements with `mmap` input (the table reports pure fit time; saving to disk takes 28.6 s for 10 GB and 254.3 s for 30 GB, with peak build memory holding flat at **37.0–38.5 B/token**). The 10 GB result uses the original 8 MB/domain slices immediately before training; nearby GitHub files share boilerplate and Wikipedia shards cluster topics. The 30 GB WuDao result uses 206 MB of disjoint held-out articles. WuDao is private and serves only as a scaling test, not an openly reproducible cross-engine benchmark.
 
-On post-train 16 MB SHA256-disjoint slices, the 10 GB model has BPB-3/6/inf of **1.1762 / 0.8087 / 0.7506** on code and **1.6903 / 1.6008 / 1.5971** on English. Chinese retains the original heldout slice because the full Chinese Wikipedia pool was used.
+On post-train 16 MB SHA256-disjoint slices, the 10 GB model has BPB-3/6/inf of **1.1762 / 0.8087 / 0.7506** on code and **1.6903 / 1.6008 / 1.5971** on English. Chinese retains the original held-out slice because the full Chinese Wikipedia pool was used.
 
 ### Evolution of the Discount Estimator
 
@@ -76,7 +76,7 @@ On post-train 16 MB SHA256-disjoint slices, the 10 GB model has BPB-3/6/inf of *
 | 10GB / 50k | 1.1619 | 1.1623 | 1.1538 |
 | 30GB / 20k | 1.2985 | 1.3051 | 1.2786 |
 
-All rows report BPB-inf on identical ablation indices and heldout sets (the 10 GB and 30 GB rows reflect the pre-boundary-fix ablation indices and therefore differ by 0.0001–0.0003 from the freshly refitted Section 4 main table); only the current rightmost column is implemented. Shrinkage alone left a non-monotone discount hump on large corpora: Good-Turing kept pushing $`D_{k,1}`$ toward $`1`$ at orders where $`n_{k,2}`$ was still large (causing the initial 0.51% dip at 30 GB). Capping continuation discounts at the global prior via a suffix minimum removes that hump with zero extra hyperparameters, lowering BPB-inf by **0.04%–2.02%** over shrinkage-only across scales. Applying the same prior cap to finite-order top-level discounts further lowers 30 GB BPB-6 from 1.3292 to **1.3249** (BPB-12: 1.3056 → **1.3017** on the same ablation index).
+All rows report BPB-inf on identical ablation indices and held-out sets (the 10 GB and 30 GB rows reflect the pre-boundary-fix ablation indices and therefore differ by 0.0001–0.0003 from the freshly refitted Section 4 main table); only the current rightmost column is implemented. Shrinkage alone left a non-monotone discount hump on large corpora: Good-Turing kept pushing $`D_{k,1}`$ toward $`1`$ at orders where $`n_{k,2}`$ was still large (causing the initial 0.51% dip at 30 GB). Capping continuation discounts at the global prior via a suffix minimum removes that hump with zero extra hyperparameters, lowering BPB-inf by **0.04%–2.02%** over shrinkage-only across scales. Applying the same prior cap to finite-order top-level discounts further lowers 30 GB BPB-6 from 1.3292 to **1.3249** (BPB-12: 1.3056 → **1.3017** on the same ablation index).
 
 ### Engineering Optimizations & Explored Directions
 

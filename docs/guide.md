@@ -20,7 +20,7 @@ AnyGram(order='inf', m_prior=1e5, eps=1e-4, n_threads=32, verbose=False)
 
 | 接口 | 说明 |
 | :--- | :--- |
-| `fit(docs, vocab_size=None, compact=True)` | 在语料上训练模型并返回 `self`。`docs` 支持嵌套列表、二维 NumPy 数组或零拷贝 `(flat_uint32, lens_uint32)`；`compact=False` 跳过紧凑编码直建内存平铺视图（可随时再 `save()`）。 |
+| `fit(docs, vocab_size=None, compact=True)` | 在语料上训练模型并返回 `self`。`docs` 支持嵌套列表、二维 NumPy 数组或零拷贝 `(flat, lens)`（`flat` 支持连续 `uint32` 或 `int32`，`lens` 为 `uint32`）；`compact=False` 跳过紧凑编码直建内存平铺视图（可随时再 `save()`）。 |
 | `score(docs, order=None, loo=-1.0)` | 返回 `(total_bits, total_tokens)`，即 $`-\sum \log_2 P(w_i \mid w_{ < i })`$ 与总 token 数；`order=None` 沿用训练阶，`loo < 0` 关闭，`[0, 1]` 为留一重叠率阈值。 |
 | `scores(docs, order=None, loo=-1.0)` | 返回 `list[np.ndarray]`，每篇文档一个 `float64` 逐 token 比特数（$`-\log_2 P`$）数组，求和严格等于 `score()` 的总比特数。 |
 | `ppl(docs, order=None, loo=-1.0)` | 返回逐 token 困惑度 $`2^{\text{total\_bits} / \text{total\_tokens}}`$。 |
@@ -92,7 +92,7 @@ eval_closest_bpb = lm.bpb(test_docs, test_byte_lens, order='inf', loo=0)
 
 ### 大规模语料零拷贝输入
 
-对于数百 MB～数十 GB 的语料，推荐预先拼接为一维 `uint32` 数组与文档长度数组（可用 `numpy.memmap` 映射磁盘文件）：
+对于数百 MB～数十 GB 的语料，推荐预先拼接为连续一维 `uint32` 或 `int32` token 数组（如 BytePiece `encode_batch_flat` 的直接输出）与 `uint32` 文档长度数组（支持 `numpy.memmap` 映射磁盘文件），零拷贝传入：
 
 ```python
 # BytePiece 示例：零拷贝编码后直接训练 any-gram
@@ -129,7 +129,7 @@ with AnyGram.load('model.agm', n_threads=32) as lm2:
 lm3 = AnyGram.load('model.agm', n_threads=32, unpack=True)  # 内存充裕时展开为平铺数组，吞吐更高
 ```
 
-`.agm` 为单一二进制文件（`ANYGRAM1`），采用无损重复状态紧凑布局（仅存 `occ >= 2` 重复子自动机 + 原始语料流 + 闭式还原回退权重，体积约为平铺存储的 15%～20%，仅 12～17 B/token，打分结果与平铺逐位一致）。默认 `load()` 采用 `mmap` 只读零拷贝映射紧凑数组，无需解压，GB 级模型冷加载仅需数毫秒，多进程加载同一文件可共享物理内存，模型大于物理内存时亦可运行；若内存充裕且需要反复打分，可传 `unpack=True` 在加载时并行展开为平铺数组以获得最高吞吐。若训练时指定 `order='inf'`，加载后依然支持 `score(docs, order=n)` 查询任意有限阶。
+`.agm` 为单一二进制文件（`ANYGRAM1`），采用无损重复状态紧凑布局（仅存 `occ >= 2` 重复子自动机 + 原始语料流 + 闭式还原回退权重，体积约为平铺存储的 15%～20%，仅 12～17 B/token，打分结果与平铺逐位一致）。默认 `load()` 采用 `mmap` 只读零拷贝映射紧凑数组，无需解压，GB 级模型冷加载仅需数毫秒，多进程加载同一文件可共享物理内存，模型大于物理内存时亦可运行；若内存充裕且需要反复打分，可传 `unpack=True` 在加载时并行展开为平铺数组以获得最高吞吐（900 MB 模型 32 线程 `order='inf'` 实测：`unpack=False` 中/英/代码为 151 / 132 / 145 MB/s，`unpack=True` 提升至 **299 / 255 / 323 MB/s**，约 **2.0～2.4 倍**）。若训练时指定 `order='inf'`，加载后依然支持 `score(docs, order=n)` 查询任意有限阶。
 
 ### 内存占用与大规模语料
 
@@ -145,7 +145,7 @@ lm3 = AnyGram.load('model.agm', n_threads=32, unpack=True)  # 内存充裕时展
 
 （96M～900M 是在 `ANYGRAM1`、48 线程下实测的训练加保存耗时；10 GB 与 30 GB 为 64 线程端到端实测纯构建耗时，另写盘耗时分别为 28.6 s 与 254.3 s，详见[基准文档](benchmarks.md)；内存统一为十进制 GB。）
 
-大语料训练建议通过 `numpy.memmap` 传入 `(flat_uint32, lens_uint32)`（避免 Python 列表占用额外内存），并开启 `AnyGram(..., verbose=True)` 查看各阶段进度；模型保存后通过 `AnyGram.load()` 以 `mmap` 零拷贝映射打分，物理内存不足模型体积时由操作系统页缓存按需调度。
+大语料训练建议通过 `numpy.memmap` 传入零拷贝的 `(flat, lens)`（`flat` 为连续 `uint32` 或 `int32`，`lens` 为 `uint32`，避免 Python 列表占用额外内存），并开启 `AnyGram(..., verbose=True)` 查看各阶段进度；模型保存后通过 `AnyGram.load()` 以 `mmap` 零拷贝映射打分，物理内存不足模型体积时由操作系统页缓存按需调度。
 
 ## 4. 注意事项
 

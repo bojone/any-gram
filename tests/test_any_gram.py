@@ -544,6 +544,37 @@ class TestAnyGram(unittest.TestCase):
     def test_index_width_parity(self):
         test_32_vs_64_bit_parity()
 
+    def test_int32_zero_copy_input(self):
+        from any_gram.core import _to_u32
+        docs = np.array([[0, 1, 2, 0, 1, 3], [2, 1, 0, 3, 3, 0]], dtype=np.int32)
+        flat = docs.ravel()
+        lens = np.array([6, 6], dtype=np.int32)
+        viewed = _to_u32(flat)
+        assert viewed.dtype == np.uint32 and np.shares_memory(viewed, flat)
+        lm32 = AnyGram(order='inf', n_threads=2).fit((flat, lens), vocab_size=4)
+        lm64 = AnyGram(order='inf', n_threads=2).fit(docs.astype(np.uint32), vocab_size=4)
+        for probe in (flat[::2], flat.astype(np.int64), docs):
+            assert lm32.score(probe) == lm64.score(probe)
+        neg = np.array([-1, 0], dtype=np.int32)
+        pos = np.array([0, 1], dtype=np.int32)
+        l2 = np.array([2], dtype=np.int32)
+        neg_lens = np.array([-1, 3], dtype=np.int32)
+        bad_calls = [
+            lambda: AnyGram().fit((neg, l2), 4),
+            lambda: AnyGram().fit((neg, l2)),
+            lambda: AnyGram().fit((pos, neg_lens), 4),
+            lambda: lm32.score(neg),
+            lambda: lm32.score_delete_words((neg, l2), [(0, (1, 2))]),
+        ]
+        for bad in bad_calls:
+            try:
+                bad()
+                raise AssertionError('negative int32 input should raise ValueError')
+            except ValueError:
+                pass
+        lm32.free()
+        lm64.free()
+
     def test_verbose_logging(self):
         import os
         rfd, wfd = os.pipe()

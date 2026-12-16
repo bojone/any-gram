@@ -42,6 +42,7 @@
 - **每状态统计与闭式回退权重**：`len`、`occ`、`cstar`、`tot_cs` 全部只在 `S_rep` 上维护，压缩后均为 `SparseU8`；`deg_non_sep(v)` 与有效文档内频次 `eff_count(v) = occ(v) - occ_any(sep_dst(v))` 均内联现算（`SEP = V` 为最大 ID，若存在必在边表最末位 `ee - 1`，`sep_dst` 为 $`O(1)`$）。约 84% 重复状态的 `gamma_cont` 精确等于闭式 `closed_gamma(tot, deg, D)`（`tot == deg` 时为 $`D_{L+1,1}`$，`deg == 1` 时为 $`D_{L+1}(\mathrm{tot})/\mathrm{tot}`$）；`compact()` 逐比特核对，仅将剩余约 16% 例外通过 `RankBits gamma_idx` 存入 `gamma_vals`。
 - **折扣表与区间乘积缓存**：`D_glob[3]` 与变长 `D_cont`（下标 `k - 2` 对应阶数 `k`，末行恒为全局先验 `D_glob`）。取后缀最小值后，末尾与先验完全相等的冗余行会被裁掉（10 GB 模型仅保留 2～6 阶共 5 行），常驻 L1 缓存。`prepare_products()` 在构建与加载时重建 32 项分块前缀积 `prefix_products` 与 `long double` 对数前缀和 `prefix_logs`（不入盘），`interval_product(a, b)` 同块用商、跨块或下溢风险时用 `exp(A(b) - A(a-1))` 精确 $`O(1)`$ 返回。
 - **懒加载有限阶顶层缓存**：`top_idx`（`RankBits`）、`top_vals` 与 `D_top[3]` 不序列化，仅当首次以有限阶 `q_order >= 2` 查询时由 `prepare_top(q_order)` 在 `S_rep` 上按需构建。
+- **大数组操作系统直管分配与零拷贝输入**：单块 $`\ge 1`$ MiB 的构建期临时数组与持久化容器 `Vec<T>`（`BigVec`）通过 `mmap`（Linux/macOS）或 `VirtualAlloc`（Windows）直接向操作系统申请，释放时立即 `munmap` / `VirtualFree` 归还内核，避免滞留在多线程 `malloc` arena 中推高进程峰值 RSS；Linux 下通过 `madvise(MADV_HUGEPAGE)` 自动启用透明大页（THP），降低大数组扫描与随机后缀跳转的 TLB 缺失与缺页开销。Python 输入层对连续的 `int32` token 数组（如 BytePiece `encode_batch_flat` 的直接输出）通过 `view(np.uint32)` 零拷贝复用，负值与越界均由 `vocab_size` 上界校验严格拦截。
 - **统一编译期访问视图 `View<Compact>`**：`Compact = true` 读取 `mmap` 紧凑容器，`Compact = false` 读取 `FlatNode` 平铺数组；所有查询/打分/采样代码写一套模板，零运行时分支开销。
 
 ---

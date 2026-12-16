@@ -6,7 +6,7 @@ any-gram 是一个统一的**任意阶 Modified Kneser-Ney（MKN）语言模型*
 
 > **当前定位**：`any-gram` 目前采用单机全内存并行构建，定位为面向**数十 GB 至数百 GB 级语料**的快速实验与评测工具（如分词器全阶 BPB 评测、无界统计语言模型研究等），暂时还不算面向 TB 级外存或分布式部署的工业级库；未来如有必要，可基于现有按首词分桶天然解耦的结构向外存分片构建等工业级方向拓展。
 
-**最新动态（`0.1.2`）**：① 新增内存直建平铺视图（`fit(..., compact=False)`）与任意 $`k \ge 2`$ 段替换的文档级 LOO 删除微扰引擎（`score_delete_words(docs, splits, order=None, loo=1.0)`），单遍零重训评估删词对任意阶 NLL 的一阶影响（300 MB 吞吐达 **96～108 MB/s** @ 32T、**161～166 MB/s** @ 64T）；② 自适应多档索引位宽使大规模构建峰值内存全程平稳保持在 **37～42 B/token**，10 GB 纯构建仅需 **1.4 min / 76.2 GB**，30 GB 悟道仅需 **5.3 min / 267.3 GB**；③ 文档级 LOO 与防污染引擎大幅提速，300 MB 干净测试集 `loo=1` 达 **580 MB/s（追平关闭 LOO）**，训练集 `loo=1` 达 **218 MB/s（32T）/ 407 MB/s（64T）**（详见[更新日志](https://github.com/bojone/any-gram/blob/main/docs/CHANGELOG.md)）。
+**最新动态（`0.1.3` 开发中）**：① 为大数组（$`\ge 1`$ MiB）引入操作系统直管分配器（`mmap` / `VirtualAlloc` + Linux 透明大页），释放即归还内核，900 MB 语料平铺构建峰值内存降低 **14.5%**（6.82 → **5.83 GB**），10 GB 默认构建加存盘提速 **7.0%**（122.6 → **114.0 s**）、平铺构建提速 **14.2%**（110.7 → **94.9 s**），反复构建释放不残留进程内存；② Python 输入层支持连续 `int32` token 数组零拷贝传入（直接对接 BytePiece `encode_batch_flat`），全阶打分严格逐位等价（详见[更新日志](https://github.com/bojone/any-gram/blob/main/docs/CHANGELOG.md)）。
 
 ## 文档
 

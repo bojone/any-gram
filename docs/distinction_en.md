@@ -7,7 +7,7 @@
 `any-gram` started from a concrete evaluation question: **as context order $`n`$ grows from $`1`$ to $`\infty`$, how does language-model cross-entropy (BPB) change across tokenizers, vocab sizes, and domains?** Answering this requires an $`n`$-gram model that is *simultaneously* unbounded in order, strictly smoothed, and defined by one consistent formula across all orders. Existing tools each cover part of this space:
 
 - **KenLM** (Heafield, 2011/2013) is the industry standard for large **fixed-order** MKN models, but: (1) it is capped at order 6 unless recompiled with a larger `KENLM_MAX_ORDER`; (2) every order requires a separate training + ARPA conversion pass; (3) naively extending per-order Good-Turing discounts to high orders degenerates ($`D_{k,1} \to 1`$ as almost all long $`k`$-grams become singletons, zeroing out their probability mass); and (4) its Python API is read-only—training goes through on-disk text and large ARPA intermediate files.
-- **Official infini-gram** (Liu et al., COLM 2024) builds an unsmoothed suffix-array index for exact unbounded substring retrieval at trillion-token scale. Without neural interpolation, however, **56–59% of positions in a deduplicated heldout set receive zero probability**, so standalone perplexity / BPB is $`+\infty`$.
+- **Official infini-gram** (Liu et al., COLM 2024) builds an unsmoothed suffix-array index for exact unbounded substring retrieval at trillion-token scale. Without neural interpolation, however, **56–59% of positions in a deduplicated held-out set receive zero probability**, so standalone perplexity / BPB is $`+\infty`$.
 
 `any-gram` fills the remaining gap—a **strictly unified, smoothed any-order MKN model served by a single index**:
 
@@ -82,7 +82,7 @@ The 96M / 300M / 900M experiments use **publicly available open corpora** (Chine
 
 ## 4. Inference (Scoring) Throughput & Load Latency
 
-Steady-state throughput on **mixed heldout document prefixes** (ZH + EN + Code; a shared document-count cap targeting at most 32 MB per domain, identical token streams for all engines), best of 2 (`1T`) or 3 (`32T`) timed runs after one warm-up pass (`any-gram` scored with `unpack=True` flat arrays). MB/s uses each full domain’s average bytes/token to estimate prefix bytes; M tok/s uses exact token counts. `1T` = single thread; `32T` = 32 threads. Load latency measures only opening and mapping the file in a fresh process, not faulting every model page into RAM.
+Steady-state throughput on **mixed held-out document prefixes** (ZH + EN + Code; a shared document-count cap targeting at most 32 MB per domain, identical token streams for all engines), best of 2 (`1T`) or 3 (`32T`) timed runs after one warm-up pass (`any-gram` scored with `unpack=True` flat arrays). MB/s uses each full domain’s average bytes/token to estimate prefix bytes; M tok/s uses exact token counts. `1T` = single thread; `32T` = 32 threads. Load latency measures only opening and mapping the file in a fresh process, not faulting every model page into RAM.
 
 | Scale / Tokenizer | Engine & Order | Load (ms) ↓ | 1T (MB/s) ↑ | 32T (MB/s) ↑ | 32T (M tok/s) ↑ |
 | :--- | :--- | ---: | ---: | ---: | ---: |

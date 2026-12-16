@@ -41,6 +41,7 @@
 #include <functional>
 #include <limits>
 #include <mutex>
+#include <new>
 #include <thread>
 #include <type_traits>
 #include <unordered_map>
@@ -94,17 +95,66 @@ void log_stage(int verbose, const char* stage, double t0) {
 
 constexpr char MAGIC[8] = {'A', 'N', 'Y', 'G', 'R', 'A', 'M', '1'};
 
+// OS-backed allocator for large arrays (>= 1 MiB): every deallocation returns pages directly
+// to the kernel instead of lingering in per-thread malloc arenas, and on Linux enables
+// Transparent Huge Pages for large anonymous mappings. Small allocations use std::allocator.
+template <typename T>
+struct BigAlloc {
+    using value_type = T;
+    static constexpr size_t kThreshold = 1u << 20;
+
+    BigAlloc() = default;
+    template <typename U>
+    BigAlloc(const BigAlloc<U>&) noexcept {}
+
+    T* allocate(size_t n) {
+        if (n > SIZE_MAX / sizeof(T)) throw std::bad_alloc();
+        const size_t bytes = n * sizeof(T);
+        if (bytes < kThreshold) return std::allocator<T>{}.allocate(n);
+#ifdef _WIN32
+        void* p = VirtualAlloc(nullptr, bytes, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+        if (!p) throw std::bad_alloc();
+        return static_cast<T*>(p);
+#else
+        void* p = mmap(nullptr, bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        if (p == MAP_FAILED) throw std::bad_alloc();
+#ifdef MADV_HUGEPAGE
+        madvise(p, bytes, MADV_HUGEPAGE);
+#endif
+        return static_cast<T*>(p);
+#endif
+    }
+
+    void deallocate(T* p, size_t n) noexcept {
+        const size_t bytes = n * sizeof(T);
+        if (bytes < kThreshold) { std::allocator<T>{}.deallocate(p, n); return; }
+#ifdef _WIN32
+        VirtualFree(p, 0, MEM_RELEASE);
+#else
+        munmap(p, bytes);
+#endif
+    }
+
+    template <typename U>
+    bool operator==(const BigAlloc<U>&) const noexcept { return true; }
+    template <typename U>
+    bool operator!=(const BigAlloc<U>&) const noexcept { return false; }
+};
+
+template <typename T>
+using BigVec = std::vector<T, BigAlloc<T>>;
+
 // Vector during construction; zero-copy view into an mmap region after load().
 template <typename T>
 struct Vec {
-    std::vector<T> storage;
+    BigVec<T> storage;
     const T* ptr = nullptr;
     size_t len = 0;
 
     void assign(size_t n, const T& v) { storage.assign(n, v); ptr = nullptr; }
     void assign(const T* first, const T* last) { storage.assign(first, last); ptr = nullptr; }
     void resize(size_t n) { storage.resize(n); ptr = nullptr; }
-    void release() { std::vector<T>().swap(storage); ptr = nullptr; len = 0; }
+    void release() { BigVec<T>().swap(storage); ptr = nullptr; len = 0; }
     void own() {
         if (ptr) { storage.assign(ptr, ptr + len); ptr = nullptr; }
     }
@@ -639,8 +689,8 @@ void pack_edges6(Vec<uint64_t>& td, Vec<uint8_t>& p6, uint32_t V, size_t max_dst
 
 // Group states 1..n by key_of(v) in [0, n_buckets) (key < 0 skips the state) into CSR arrays.
 template <typename IdxT, typename KeyFn>
-void group_by_key(size_t n, size_t n_buckets, KeyFn key_of, std::vector<IdxT>& head,
-                  std::vector<IdxT>& arr) {
+void group_by_key(size_t n, size_t n_buckets, KeyFn key_of, BigVec<IdxT>& head,
+                  BigVec<IdxT>& arr) {
     head.assign(n_buckets + 1, 0);
     for (size_t v = 1; v <= n; ++v) {
         int64_t k = key_of(v);
@@ -648,7 +698,7 @@ void group_by_key(size_t n, size_t n_buckets, KeyFn key_of, std::vector<IdxT>& h
     }
     for (size_t b = 1; b <= n_buckets; ++b) head[b] += static_cast<uint64_t>(head[b - 1]);
     arr.resize(static_cast<size_t>(head[n_buckets]));
-    std::vector<IdxT> cur(head.begin(), head.end() - 1);
+    BigVec<IdxT> cur(head.begin(), head.end() - 1);
     for (size_t v = 1; v <= n; ++v) {
         int64_t k = key_of(v);
         if (k >= 0) arr[static_cast<size_t>(cur[static_cast<size_t>(k)]++)] = static_cast<IdxT>(v);
@@ -658,10 +708,10 @@ void group_by_key(size_t n, size_t n_buckets, KeyFn key_of, std::vector<IdxT>& h
 // Parallel counting sort of indices 0..n-1 into buckets [0, n_buckets); key_of(i) < 0 skips i.
 template <typename IdxT, typename KeyFn>
 void parallel_bucket_sort(size_t n, size_t n_buckets, int n_threads, KeyFn key_of,
-                          std::vector<IdxT>& off, std::vector<IdxT>& out) {
+                          BigVec<IdxT>& off, BigVec<IdxT>& out) {
     const int nt = (n_buckets > 262144) ? std::min(worker_count(n, n_threads), 8)
                                         : worker_count(n, n_threads);
-    std::vector<IdxT> cnt(size_t(nt) * n_buckets, 0);
+    BigVec<IdxT> cnt(size_t(nt) * n_buckets, 0);
     parallel_for(n, nt, [&](size_t lo, size_t hi, int t) {
         IdxT* c = cnt.data() + size_t(t) * n_buckets;
         for (size_t i = lo; i < hi; ++i) {
@@ -697,9 +747,9 @@ void parallel_bucket_sort(size_t n, size_t n_buckets, int n_threads, KeyFn key_o
 // (uint16_t) or 3-token (uint32_t) bucket pass + depth-32 tie-breaker, then runs O(M log M)
 // parallel prefix doubling only on residual ties.
 template <typename PosT, typename TokT>
-void parallel_sa_lcp(const std::vector<TokT>& T, size_t M, uint32_t alpha, int n_threads,
-                     std::vector<PosT>& sa, std::vector<PosT>& b_off, size_t& rank_of_last,
-                     std::vector<PosT>& lcp) {
+void parallel_sa_lcp(const BigVec<TokT>& T, size_t M, uint32_t alpha, int n_threads,
+                     BigVec<PosT>& sa, BigVec<PosT>& b_off, size_t& rank_of_last,
+                     BigVec<PosT>& lcp) {
     const TokT* tp = T.data();
     const size_t NB = size_t(alpha) + 1;
     const int nt = worker_count(M, n_threads);
@@ -710,7 +760,7 @@ void parallel_sa_lcp(const std::vector<TokT>& T, size_t M, uint32_t alpha, int n
     PosT* sap = sa.data();
 
     // 2. Parallel per-bucket 5/3-token refinement + depth-32 quick compare for small ties
-    std::vector<PosT> isa(M);
+    BigVec<PosT> isa(M);
     PosT* isap = isa.data();
     struct Unres { PosT lo, hi; };
     std::vector<std::vector<Unres>> unres_t(nt);
@@ -718,7 +768,7 @@ void parallel_sa_lcp(const std::vector<TokT>& T, size_t M, uint32_t alpha, int n
     tasks.reserve(NB);
     const size_t split_thresh = std::max<size_t>(262144, M / std::max<size_t>(1, size_t(nt)));
     {
-        std::vector<PosT> sub_off, sub_idx, tmp;
+        BigVec<PosT> sub_off, sub_idx, tmp;
         for (size_t b = 0; b < NB; ++b) {
             size_t lo = static_cast<size_t>(b_off[b]), hi = static_cast<size_t>(b_off[b + 1]), len = hi - lo;
             if (len == 0) continue;
@@ -759,7 +809,7 @@ void parallel_sa_lcp(const std::vector<TokT>& T, size_t M, uint32_t alpha, int n
     };
     std::atomic<size_t> next_b{0};
     parallel_for(nt, nt, [&](size_t, size_t, int tid) {
-        std::vector<std::pair<uint64_t, PosT>> buf;
+        BigVec<std::pair<uint64_t, PosT>> buf;
         auto& uq = unres_t[tid];
         while (true) {
             size_t bi = next_b.fetch_add(1, std::memory_order_relaxed);
@@ -831,7 +881,7 @@ void parallel_sa_lcp(const std::vector<TokT>& T, size_t M, uint32_t alpha, int n
                 return (uint64_t(a.hi) - uint64_t(a.lo)) > (uint64_t(b.hi) - uint64_t(b.lo));
             });
         }
-        auto process_block = [&](const Unres& blk, std::vector<std::pair<uint64_t, PosT>>& buf,
+        auto process_block = [&](const Unres& blk, BigVec<std::pair<uint64_t, PosT>>& buf,
                                  std::vector<Unres>& nl, std::vector<Unres>& ns,
                                  std::vector<std::pair<PosT, PosT>>& up) {
             size_t lo = static_cast<size_t>(blk.lo), hi = static_cast<size_t>(blk.hi), len = hi - lo;
@@ -887,7 +937,7 @@ void parallel_sa_lcp(const std::vector<TokT>& T, size_t M, uint32_t alpha, int n
         };
         std::atomic<size_t> nxt_l{0}, nxt_s{0};
         parallel_for(nt, nt, [&](size_t, size_t, int tid) {
-            std::vector<std::pair<uint64_t, PosT>> buf;
+            BigVec<std::pair<uint64_t, PosT>> buf;
             auto& nl = next_l[tid];
             auto& ns = next_s[tid];
             auto& up = upd_t[tid];
@@ -1232,9 +1282,9 @@ struct AnyGramModel : ModelBase {
     };
 
     template <typename PosT, typename StateT>
-    void estimate_discounts(const std::vector<PosT>& sa, const std::vector<StateT>& leaf_parent,
-                            const std::vector<StateT>& st_link, const std::vector<PosT>& st_len,
-                            const std::vector<uint32_t>& st_cstar, int n_threads) {
+    void estimate_discounts(const BigVec<PosT>& sa, const BigVec<StateT>& leaf_parent,
+                            const BigVec<StateT>& st_link, const BigVec<PosT>& st_len,
+                            const BigVec<uint32_t>& st_cstar, int n_threads) {
         const size_t S_rep = st_len.size(), M = sa.size();
         const int nt = worker_count(M, n_threads);
         std::vector<size_t> maxima(nt, 1);
@@ -3546,11 +3596,11 @@ struct AnyGramModel : ModelBase {
 // leaf count = occ, non-EOS branch count = cstar. Releases lcp once built and returns
 // the exact maximum topological tree depth, or SIZE_MAX if S_rep overflows StateT.
 template <typename PosT, typename StateT, uint64_t MaxStates>
-size_t build_suffix_tree(const std::vector<PosT>& sa, const std::vector<PosT>& b_off,
-                         std::vector<PosT>& lcp, int n_threads,
-                         std::vector<StateT>& st_link, std::vector<PosT>& st_len,
-                         std::vector<PosT>& st_occ, std::vector<uint32_t>& st_cstar,
-                         std::vector<StateT>& leaf_parent) {
+size_t build_suffix_tree(const BigVec<PosT>& sa, const BigVec<PosT>& b_off,
+                         BigVec<PosT>& lcp, int n_threads,
+                         BigVec<StateT>& st_link, BigVec<PosT>& st_len,
+                         BigVec<PosT>& st_occ, BigVec<uint32_t>& st_cstar,
+                         BigVec<StateT>& leaf_parent) {
     const size_t M = sa.size();
     struct Range { size_t lo, hi; };
     const int st_nt = worker_count(M, n_threads);
@@ -3568,9 +3618,9 @@ size_t build_suffix_tree(const std::vector<PosT>& sa, const std::vector<PosT>& b
         if (cur_lo < M) st_chunks.push_back({cur_lo, M});
     }
     struct ChunkST {
-        std::vector<StateT> link;
-        std::vector<PosT> len, occ;
-        std::vector<uint32_t> cstar;
+        BigVec<StateT> link;
+        BigVec<PosT> len, occ;
+        BigVec<uint32_t> cstar;
         size_t max_depth = 1;
     };
     const size_t n_chunks = st_chunks.size();
@@ -3652,7 +3702,7 @@ size_t build_suffix_tree(const std::vector<PosT>& sa, const std::vector<PosT>& b
             }
         });
     }
-    std::vector<PosT>().swap(lcp);
+    BigVec<PosT>().swap(lcp);
 
     std::vector<size_t> chunk_base(n_chunks + 1, 1);
     size_t max_depth = 1;
@@ -3687,10 +3737,10 @@ size_t build_suffix_tree(const std::vector<PosT>& sa, const std::vector<PosT>& b
                     ocp[base + j] = src.occ[j];
                     csp[base + j] = src.cstar[j];
                 }
-                std::vector<StateT>().swap(src.link);
-                std::vector<PosT>().swap(src.len);
-                std::vector<PosT>().swap(src.occ);
-                std::vector<uint32_t>().swap(src.cstar);
+                BigVec<StateT>().swap(src.link);
+                BigVec<PosT>().swap(src.len);
+                BigVec<PosT>().swap(src.occ);
+                BigVec<uint32_t>().swap(src.cstar);
                 if (shift) {
                     for (size_t i = st_chunks[c].lo; i < st_chunks[c].hi; ++i)
                         if (size_t lp_i = static_cast<size_t>(lpp[i])) lpp[i] = static_cast<StateT>(lp_i + shift);
@@ -3703,14 +3753,14 @@ size_t build_suffix_tree(const std::vector<PosT>& sa, const std::vector<PosT>& b
 
 // Heavy-Light Decomposition on ST(T^R), invoked only for pathological trees with depth > 512.
 template <typename StateT>
-void build_hld(const std::vector<StateT>& st_link, std::vector<StateT>& hld_top) {
+void build_hld(const BigVec<StateT>& st_link, BigVec<StateT>& hld_top) {
     const size_t S_rep = st_link.size();
     hld_top.assign(S_rep, 0);
-    std::vector<StateT> c_head, c_arr;
+    BigVec<StateT> c_head, c_arr;
     group_by_key(S_rep - 1, S_rep,
                  [&](size_t v) -> int64_t { return static_cast<int64_t>(static_cast<uint64_t>(st_link[v])); },
                  c_head, c_arr);
-    std::vector<StateT> bfs;
+    BigVec<StateT> bfs;
     bfs.reserve(S_rep);
     bfs.push_back(0);
     for (size_t qi = 0; qi < bfs.size(); ++qi) {
@@ -3718,7 +3768,7 @@ void build_hld(const std::vector<StateT>& st_link, std::vector<StateT>& hld_top)
         for (size_t ei = static_cast<size_t>(c_head[u]), ee = static_cast<size_t>(c_head[u + 1]); ei < ee; ++ei)
             bfs.push_back(c_arr[ei]);
     }
-    std::vector<StateT> sz(S_rep, 1), heavy(S_rep, 0);
+    BigVec<StateT> sz(S_rep, 1), heavy(S_rep, 0);
     for (size_t qi = S_rep; qi-- > 1;) {
         size_t v = static_cast<size_t>(bfs[qi]), p = static_cast<size_t>(st_link[v]);
         sz[p] += static_cast<uint64_t>(sz[v]);
@@ -3739,12 +3789,12 @@ void build_hld(const std::vector<StateT>& st_link, std::vector<StateT>& hld_top)
 // in O(E_rep / nt), releasing bwt_pos once scattered. Natural corpora have max depth ~150-220, so
 // 3-line direct-climb LCA needs zero auxiliary memory; pathological deep trees (>512) use HLD.
 template <typename PosT, typename StateT, typename EdgeT, typename IdxT>
-bool build_weiner_links(const std::vector<PosT>& sa, const std::vector<PosT>& b_off,
-                        size_t rank_of_last, const std::vector<PosT>& bwt_off,
-                        std::vector<PosT>& bwt_pos, const std::vector<StateT>& st_link,
-                        const std::vector<PosT>& st_len, const std::vector<StateT>& leaf_parent,
+bool build_weiner_links(const BigVec<PosT>& sa, const BigVec<PosT>& b_off,
+                        size_t rank_of_last, const BigVec<PosT>& bwt_off,
+                        BigVec<PosT>& bwt_pos, const BigVec<StateT>& st_link,
+                        const BigVec<PosT>& st_len, const BigVec<StateT>& leaf_parent,
                         uint32_t vocab_size, size_t max_depth, int n_threads,
-                        std::vector<EdgeT>& edge_head, Vec<uint64_t>& edge_td,
+                        BigVec<EdgeT>& edge_head, Vec<uint64_t>& edge_td,
                         Vec<IdxT>& root_trans) {
     const size_t M = sa.size(), S_rep = st_link.size(), NW = size_t(vocab_size) + 1;
     const uint32_t SEP = vocab_size;
@@ -3807,7 +3857,7 @@ bool build_weiner_links(const std::vector<PosT>& sa, const std::vector<PosT>& b_
             }
         };
 
-        std::vector<std::atomic<uint32_t>> deg_a(S_rep);
+        BigVec<std::atomic<uint32_t>> deg_a(S_rep);
         for (size_t v = 0; v < S_rep; ++v) deg_a[v].store(0, std::memory_order_relaxed);
         const int wn_nt = worker_count(tok_order.size(), n_threads);
         std::atomic<size_t> next_t{0};
@@ -3861,7 +3911,7 @@ bool build_weiner_links(const std::vector<PosT>& sa, const std::vector<PosT>& b_
               return u;
           })
         : [&]() {
-              std::vector<StateT> hld_top;
+              BigVec<StateT> hld_top;
               build_hld<StateT>(st_link, hld_top);
               const StateT* top_p = hld_top.data();
               return run_passes([&](size_t u, size_t v) -> size_t {
@@ -3872,7 +3922,7 @@ bool build_weiner_links(const std::vector<PosT>& sa, const std::vector<PosT>& b_
                   return ln_p[u] < ln_p[v] ? u : v;
               });
           }();
-    std::vector<PosT>().swap(bwt_pos);
+    BigVec<PosT>().swap(bwt_pos);
     if (!ok_edges) return false;
 
     const EdgeT* ehd = edge_head.data();
@@ -3962,8 +4012,8 @@ ModelBase* fit_impl(const uint32_t* tokens, const uint32_t* lens, size_t n_docs,
     // 1. Reversed stream T^R (+1 shifted, 0 sentinel) -> parallel SA + Kasai LCP.
     double t_stage = now_sec();
     const bool use_t16 = (vocab_size < 65535);
-    std::vector<uint16_t> T16;
-    std::vector<uint32_t> T32;
+    BigVec<uint16_t> T16;
+    BigVec<uint32_t> T32;
     auto fill_rev = [&](auto& T) {
         using TokT = typename std::decay_t<decltype(T)>::value_type;
         T.assign(M + 8, 0);
@@ -3980,7 +4030,7 @@ ModelBase* fit_impl(const uint32_t* tokens, const uint32_t* lens, size_t n_docs,
         });
         tp[M - 1] = sep_s;
     };
-    std::vector<PosT> sa, b_off, lcp;
+    BigVec<PosT> sa, b_off, lcp;
     size_t rank_of_last = 0;
     if (use_t16) {
         fill_rev(T16);
@@ -3996,9 +4046,9 @@ ModelBase* fit_impl(const uint32_t* tokens, const uint32_t* lens, size_t n_docs,
     constexpr uint64_t kMaxStates = (sizeof(StateT) == 4)
                                         ? (sizeof(IdxT) == 4 ? (1ULL << 31) : (uint64_t(UINT32_MAX) - 1))
                                         : (1ULL << 40);
-    std::vector<StateT> st_link, leaf_parent;
-    std::vector<PosT> st_len, st_occ;
-    std::vector<uint32_t> st_cstar;
+    BigVec<StateT> st_link, leaf_parent;
+    BigVec<PosT> st_len, st_occ;
+    BigVec<uint32_t> st_cstar;
     size_t max_depth = build_suffix_tree<PosT, StateT, kMaxStates>(sa, b_off, lcp, n_threads, st_link,
                                                                    st_len, st_occ, st_cstar, leaf_parent);
     if (max_depth == SIZE_MAX) {
@@ -4012,7 +4062,7 @@ ModelBase* fit_impl(const uint32_t* tokens, const uint32_t* lens, size_t n_docs,
     t_stage = now_sec();
 
     // 3. Parallel BWT bucket sort (then release T) + Parallel Virtual-Tree Weiner Links.
-    std::vector<PosT> bwt_off, bwt_pos;
+    BigVec<PosT> bwt_off, bwt_pos;
     auto run_bwt = [&](auto& T) {
         const auto* tp = T.data();
         const PosT* sap = sa.data();
@@ -4026,7 +4076,7 @@ ModelBase* fit_impl(const uint32_t* tokens, const uint32_t* lens, size_t n_docs,
     };
     if (use_t16) run_bwt(T16);
     else run_bwt(T32);
-    std::vector<EdgeT> st_ehd;
+    BigVec<EdgeT> st_ehd;
     if (!build_weiner_links<PosT, StateT, EdgeT, IdxT>(sa, b_off, rank_of_last, bwt_off, bwt_pos,
                                                        st_link, st_len, leaf_parent, vocab_size,
                                                        max_depth, n_threads, st_ehd,
@@ -4040,8 +4090,8 @@ ModelBase* fit_impl(const uint32_t* tokens, const uint32_t* lens, size_t n_docs,
 
     m->estimate_discounts(sa, leaf_parent, st_link, st_len, st_cstar, n_threads);
     // Release SA and leaf_parent immediately before allocating corpus/FlatNodes.
-    std::vector<PosT>().swap(sa);
-    std::vector<StateT>().swap(leaf_parent);
+    BigVec<PosT>().swap(sa);
+    BigVec<StateT>().swap(leaf_parent);
 
     // Store raw stream SEP doc_0 SEP ... doc_{D-1} SEP in parallel for O(1) unique-suffix continuation.
     m->corpus_len = M;
@@ -4092,8 +4142,8 @@ ModelBase* fit_impl(const uint32_t* tokens, const uint32_t* lens, size_t n_docs,
     // Fused single pass: per-state continuation sums tot_cs[v] and gamma_cont[v] on S_rep.
     // In trainer_mode (compact=False), write FlatNodes directly without allocating tot/gamma arrays.
     FlatNode<IdxT>* fn = nullptr;
-    std::vector<PosT> st_tot;
-    std::vector<double> st_gam;
+    BigVec<PosT> st_tot;
+    BigVec<double> st_gam;
     if (trainer_mode) {
         m->flat_nodes.resize(S_rep + 1);
         fn = m->flat_nodes.storage.data();

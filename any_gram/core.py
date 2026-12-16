@@ -40,6 +40,8 @@ def _to_u32(arr, name: str = 'token IDs') -> np.ndarray:
     if raw.size:
         if not np.issubdtype(raw.dtype, np.integer):
             raise ValueError(f'{name} must be non-negative integers, got dtype={raw.dtype}.')
+        if raw.dtype == np.int32 and raw.flags.c_contiguous and name == 'token IDs':
+            return raw.view(np.uint32).ravel()
         if raw.dtype != np.uint32 and (int(raw.min()) < 0 or int(raw.max()) > 0xFFFFFFFF):
             raise ValueError(f'{name} must be integers in [0, 2^32 - 1].')
     return np.asarray(raw, dtype=np.uint32).ravel()

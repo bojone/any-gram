@@ -6,6 +6,17 @@ This file records any-gram releases starting from the initial release **`0.1.0`*
 
 ---
 
+## [0.1.3] - In Development
+
+### Performance
+- **OS-backed large allocator and zero-copy contiguous `int32` token input (bit-equivalent; zero public API or `ANYGRAM1` changes)**:
+  - **OS-backed large allocator (`BigAlloc` / `BigVec`)**: Large build-time buffers and persistent `Vec<T>` storage ($`\ge 1`$ MiB per block) are allocated directly from the OS via `mmap` (Linux/macOS) or `VirtualAlloc` (Windows) and returned immediately to the kernel on deallocation instead of lingering in per-thread `malloc` arenas; on Linux, `madvise(MADV_HUGEPAGE)` enables Transparent Huge Pages (THP) to reduce TLB misses and page-fault overhead during large scans and suffix jumps;
+  - **Zero-copy contiguous `int32` token input**: Contiguous 1D/2D `int32` token arrays (such as the direct output of BytePiece `encode_batch_flat`) are viewed as `uint32` without copying, eliminating multi-GB copies on large corpora while `vocab_size` upper-bound checks strictly reject negative or out-of-range IDs;
+  - **Measured impact**: On 900 MB (`compact=False`), fit peak RSS drops from **6.82 GB to 5.83 GB (-14.5%)** and fit time from **5.78 s to 5.35 s (-7.4%)**; on 10 GB (2.06B tokens, 64 threads), default fit + save drops from **122.6 s to 114.0 s (-7.0%)** and flat fit from **110.7 s to 94.9 s (-14.2%)**; repeated fit/free cycles retain zero residual RSS, with bit-equivalent scores across all orders.
+- **Docs & tests**: Adds measured `mmap` (`unpack=False`) vs `unpack=True` scoring throughput numbers (**2.0–2.4×** at 32T) to `docs/guide*.md` and documents large-array allocation + zero-copy input in `docs/implementation*.md`; adds contiguous `int32` zero-copy and negative-input rejection regression tests in `tests/test_any_gram.py`.
+
+---
+
 ## [0.1.2] - 2026-12-15
 
 ### Added
@@ -55,7 +66,7 @@ This file records any-gram releases starting from the initial release **`0.1.0`*
 - **Strictly unified any-order Shrinkage-MKN**: One mathematical definition and one index support every order $`1 \le n \le \infty`$ (derivations in [algorithm_en.md](algorithm_en.md) Sections 1–2):
   - **Corpus-wide prior & empirical-Bayes shrinkage**: Pools per-order histograms weighted by effective sample size $`n_{k,2}`$ to estimate a shared global prior $`\bar{D} = (\bar{D}_1, \bar{D}_2, \bar{D}_3)`$, shrinks each order's Chen & Goodman discounts toward $`\bar{D}`$ by $`n_{k,r+1}`$, and takes the suffix minimum capped at $`\bar{D}`$, eliminating both high-order Good-Turing singleton degeneration ($`D_1 \to 1`$) and mid-to-high-order non-monotone humps without any fixed order cutoff or bucket;
   - **Fit once, query any order**: The global prior, continuation discounts, and repeat-only suffix automaton depend only on the corpus, never on $`n`$. Fitting `AnyGram(order='inf')` once answers any finite-order query via `score(docs, order=n)` bit-identically to fitting order $`n`$ separately, and converges strictly to $`\infty`$ once $`n - 1`$ exceeds the longest matched context;
-  - **Strictly positive normalized distributions**: Produces valid positive probabilities at every order and context with built-in `ppl` and `bpb` (overcoming raw infini-gram's 56–59% zero-probability rate on deduplicated heldout sets).
+  - **Strictly positive normalized distributions**: Produces valid positive probabilities at every order and context with built-in `ppl` and `bpb` (overcoming raw infini-gram's 56–59% zero-probability rate on deduplicated held-out sets).
 
 ### Indexing Engine, Scoring & Storage Format
 - **Suffix-automaton / suffix-tree duality & parallel construction**: Exploiting Blumer's duality ($`S_{\mathrm{rep}} \cong \mathrm{ST}(T^R)`$ internal nodes; forward transitions == Weiner links of $`\mathrm{ST}(T^R)`$), combines a parallel reversed suffix array (5/3-token bucketing + lock-free batched prefix doubling + parallel Kasai LCP), zero-coupling `lcp == 0` parallel suffix-tree construction, and `ISA`-free order-preserving LF mapping with 3-line direct-climb virtual-tree Weiner links (automatic HLD fallback above depth 512) to build the repeat-only sub-automaton directly in $`O(M)`$ linear space—never materializing the ~77% unique-prefix states.

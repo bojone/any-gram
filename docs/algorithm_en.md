@@ -28,7 +28,7 @@ $$
 Two equivalent cross-entropy metrics (both lower-is-better) are commonly used to evaluate a model:
 
 - **Perplexity (PPL)**: $`2^{-\frac{1}{N_{\mathrm{eval}}} \sum \log_2 P(w_i \mid w_{ < i })}`$, the effective branching factor per token;
-- **Bits per byte (BPB)**: $`-\frac{1}{N_{\mathrm{bytes}}} \sum \log_2 P(w_i \mid w_{ < i })`$, where $`N_{\mathrm{bytes}}`$ is the total UTF-8 byte length of the heldout text. Because different tokenizers split text into different token counts, normalizing by UTF-8 bytes makes BPB directly comparable across tokenizers.
+- **Bits per byte (BPB)**: $`-\frac{1}{N_{\mathrm{bytes}}} \sum \log_2 P(w_i \mid w_{ < i })`$, where $`N_{\mathrm{bytes}}`$ is the total UTF-8 byte length of the held-out text. Because different tokenizers split text into different token counts, normalizing by UTF-8 bytes makes BPB directly comparable across tokenizers.
 
 An **$`n`$-gram model** approximates $`P(w_i \mid w_{1:i-1})`$ using only the preceding $`n-1`$ tokens. More generally, at position $`i \ge 1`$, there are $`i - 1`$ preceding tokens; denote the length-$`k`$ context suffix ($`0 \le k \le i - 1`$) by
 
