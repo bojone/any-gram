@@ -6,7 +6,7 @@ This file records any-gram releases starting from the initial release **`0.1.0`*
 
 ---
 
-## [0.1.3] - In Development
+## [0.1.3] - 2026-12-16
 
 ### Performance
 - **OS-backed large allocator and zero-copy contiguous `int32` token input (bit-equivalent; zero public API or `ANYGRAM1` changes)**:

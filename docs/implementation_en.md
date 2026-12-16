@@ -2,7 +2,7 @@
 
 # Implementation Walkthrough
 
-This document maps each subsystem of `any-gram` directly to the source code (`any_gram/_core.cpp`, 4,352 lines; `any_gram/core.py`, 380 lines; `any_gram/_binding.py`, 143 lines), covering key engineering details and edge cases. For mathematical derivations, see [Algorithm & Mathematical Principles](algorithm_en.md).
+This document maps each subsystem of `any-gram` directly to the source code (`any_gram/_core.cpp`, 4,402 lines; `any_gram/core.py`, 382 lines; `any_gram/_binding.py`, 143 lines), covering key engineering details and edge cases. For mathematical derivations, see [Algorithm & Mathematical Principles](algorithm_en.md).
 
 ---
 
@@ -188,4 +188,4 @@ On 900M (100k, 2.8 GB model ≫ LLC), single-thread `unpack=True` reaches **16.9
 | 10 GB / 50k (Tier 0 fit, 64T) | `47.0 min` → **1.4 min** (33.7×) | `389.9 GB` → **76.2 GB** (-80%) | `0.000e+00` |
 | 30 GB / 20k (Tier 2 fit, 64T) | `251.7 min` → **5.3 min** (47.2×) | `1,255.5 GB` → **267.3 GB** (-79%) | `0.000e+00` |
 
-The single-file C++17 core totals **4,352 lines** (~3,515 lines for the core build/scoring/LOO engine plus ~835 lines for the perturbation engine).
+The single-file C++17 core totals **4,402 lines** (~3,565 lines for the core build/scoring/LOO engine plus ~835 lines for the perturbation engine).
