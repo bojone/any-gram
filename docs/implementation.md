@@ -57,7 +57,9 @@
 
 ## 3. 构建流程（`ag_fit` → `fit_impl`）
 
-![any-gram 全并行后缀树对偶构建与任意阶推理架构](assets/architecture.svg)
+![any-gram 的并行索引构建、任意阶推理与在线文档缓存](assets/architecture.svg)
+
+打分时，各线程共享训练好的索引。开启[在线文档缓存](#44-在线文档缓存)后，各线程独立复用自己的 `PrefixCache`，在每篇文档开始时清空计数。
 
 `fit_impl<IdxT>` 先并行校验全部 `tokens[i] < vocab_size`；若 `order == 1` 或语料为空（`N + n_docs == 0`），直接走 `init_trivial()` 建立单根占位模型后 `compact()` 返回，保证后续存取路径完全一致。一般情形下执行五个清晰阶段：
 

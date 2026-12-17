@@ -57,7 +57,9 @@ The builder promotes tier 0 if edge offsets overflow. On 30 GB, tiers 2 and 3 pe
 
 ## 3. Build Pipeline (`ag_fit` → `fit_impl`)
 
-![any-gram Parallel Suffix-Tree Duality and Any-Order Inference Architecture](assets/architecture_en.svg)
+![Parallel index construction, any-order inference and the online document cache in any-gram](assets/architecture_en.svg)
+
+Scoring threads share the trained index. With the [online document cache](#44-online-document-cache) enabled, each thread reuses its own `PrefixCache` and clears the counts at the start of each document.
 
 `fit_impl<IdxT>` validates all `tokens[i] < vocab_size` in parallel. For `order == 1` or empty corpora (`N + n_docs == 0`), `init_trivial()` creates a single-root placeholder and runs `compact()` so persistence stays uniform. Otherwise five stages run:
 

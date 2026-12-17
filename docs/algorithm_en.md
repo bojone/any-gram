@@ -224,7 +224,9 @@ The first term fits local evidence; the second penalizes deviation from the prio
 
 ## 3. Linear-space index
 
-![any-gram Parallel Suffix-Tree Duality and Any-Order Inference Architecture](assets/architecture_en.svg)
+![any-gram builds its index in parallel via suffix-tree duality and can use the online document cache at any order](assets/architecture_en.svg)
+
+All orders share one index. The [online document cache](#7-online-document-cache-cache) refines the global prediction using the current document’s prefix. Even when [leave-one-out scoring](#5-document-level-leave-one-out-scoring) excludes that document from the training counts, the cache can still use the prefix.
 
 Storing every $`k`$-gram of all lengths in a hash table would take $`O(N^2)`$ space—completely infeasible at gigabyte scale. `any-gram` uses **suffix-automaton / suffix-tree duality** and the **non-longest-suffix lemma** to compute exact $`c(s)`$ and $`c^\ast(s)`$ for arbitrary lengths in linear space $`O(M)`$ and full multi-core parallelism.
 
