@@ -108,13 +108,15 @@ Ordinary and leave-one-out scoring share `score_step`. The latter builds a tempo
 
 **Exact distribution & autoregressive sampling (`ag_next_probs` / `ag_generate` → `sample_impl`)**: Unified behind a single virtual `ModelBase::sample` and `sample_impl`. After advancing `prefix`, `out_probs != nullptr` calls `fill_next_probs` (accumulating non-`SEP` edges along the suffix chain onto `prod * p1[w]`) for a normalized `float64[V]` (summing to 1 within ~$`10^{-16}`$ floating-point rounding); otherwise it generates up to `max_tokens` supporting greedy (`temperature=0`), exact (`temperature=1`), or numerically stable `pow(p / pmax, 1/T)` sampling with a deterministic `SplitMix64` PRNG, stopping early on `eos_token`.
 
+For finite order $`n`$, `sample_impl` validates the entire prefix but advances the global cursor over at most the last $`n - 1`$ tokens. Unbounded queries use the full prefix. At every order, the optional cache counts tokens from the entire prefix.
+
 ### 4.4 Online document cache
 
-Each thread reuses a `PrefixCache`. At each document boundary, `reset()` clears counts but keeps the allocated storage. `uni_idx` locates token counts, `trie_edge` maps `(parent << 24) | tok` to a context, and `foll` holds follower counts for each node.
+At each document boundary, `PrefixCache::reset()` clears counts and reuses the allocated storage. `uni_idx` stores token counts directly, so the number of occupied slots gives the number of distinct tokens. `trie_edge` maps `(parent << 24) | tok` to a context, and `foll` holds follower counts for each node.
 
 | Operation | Entry point | Key step |
 | :--- | :--- | :--- |
-| Scoring | `mix_and_update` | Mix probabilities using backoff mass `prod` from `score_step`, then update counts. |
+| Scoring | `mix_and_update` | Mix probabilities using backoff mass `prod` from `score_step` and the pre-update counts. Read and increment the count in one pass over each matched node’s follower list. |
 | Distribution and generation | `mix_probs` | Combine scale factors in reverse and add local counts to the vocabulary distribution. |
 | Deletion perturbation | `query_only` / `update_only` | Separate queries from updates so candidates share the same prefix. |
 

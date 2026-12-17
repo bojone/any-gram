@@ -19,6 +19,8 @@ The experiments in Sections 2 and 3 use **publicly available open corpora** (Chi
 
 Each BytePiece 0.9.3 (L2R) configuration uses one unbounded model fitted with 48 threads. Build time includes saving. Load time is in milliseconds. Scoring throughput is in MB/s on one thread (1T) or 32 threads (32T).
 
+Throughput in this section uses the same subset of documents as the [engine comparison](distinction_en.md). Section 3 uses the full held-out sets for both BPB and [online document cache](#online-document-cache) throughput.
+
 | Corpus | Vocab | Build (s) | Peak (GB) | File (MB) | Load (ms) |
 | :--- | ---: | ---: | ---: | ---: | ---: |
 | 96 MB | 16k | 1.4 | 1.08 | 320 | 3.2 |
@@ -98,36 +100,43 @@ Column headings give the tokenizer and vocabulary size. BytePiece uses 0.9.3 (L2
 
 ### Online document cache
 
-This separate experiment uses 900 MB of training text, a 50k vocabulary, and **24 MB held out** (8 MB each of Chinese, English, and code). We scored the same flat model on 32 threads with `cache` off and on. Compare within this experiment: both vocabulary and test set differ from the table above.
+**Which vocabulary works best with caching?** On the same 900 MB training set and independent 900 MB held-out set as above, 100k has the lowest mixed BPB at orders 1–4. The 16k vocabulary leads from order 5 onward. At unbounded order, 16k gives the lowest BPB (**1.3585**), while 100k scores fastest.
 
-![Unbounded BPB by domain with and without caching](assets/document_cache.svg)
+Each cell shows mixed BPB (cache off → on). Bold marks the lowest cached BPB in each row. Across all 27 combinations, caching reduced BPB by **15.4–21.4%**.
 
-| Order | BPB (off) | BPB (on) | BPB change | MB/s (off) | MB/s (on) |
-| :--- | ---: | ---: | ---: | ---: | ---: |
-| 1 | 2.7138 | **2.2832** | -0.4305 (-15.9%) | 6681 | 3031 |
-| 2 | 1.9705 | **1.5803** | -0.3902 (-19.8%) | 621 | 284 |
-| 3 | 1.6788 | **1.3717** | -0.3072 (-18.3%) | 379 | 186 |
-| 4 | 1.6012 | **1.3204** | -0.2808 (-17.5%) | 323 | 171 |
-| 6 | 1.5801 | **1.3068** | -0.2733 (-17.3%) | 318 | 162 |
-| ∞ | 1.5627 | **1.2914** | -0.2713 (-17.4%) | 349 | 151 |
+| Order | BytePiece 100k | BytePiece 16k | BytePiece 8k |
+| :--- | ---: | ---: | ---: |
+| 1 | 2.6608 → **2.2218** | 3.1117 → 2.6071 | 3.3695 → 2.8460 |
+| 2 | 2.0211 → **1.5979** | 2.2503 → 1.7701 | 2.4076 → 1.8918 |
+| 3 | 1.8051 → **1.4419** | 1.8724 → 1.4972 | 1.9510 → 1.5621 |
+| 4 | 1.7405 → **1.4014** | 1.7303 → 1.4121 | 1.7655 → 1.4531 |
+| 5 | 1.7268 → 1.3935 | 1.6778 → **1.3820** | 1.6886 → 1.4104 |
+| 6 | 1.7238 → 1.3920 | 1.6612 → **1.3728** | 1.6600 → 1.3948 |
+| 8 | 1.7212 → 1.3904 | 1.6527 → **1.3686** | 1.6440 → 1.3865 |
+| 12 | 1.7181 → 1.3880 | 1.6481 → **1.3662** | 1.6375 → 1.3835 |
+| ∞ | 1.7110 → 1.3803 | 1.6383 → **1.3585** | 1.6262 → 1.3758 |
 
-Mixed BPB fell by **15.9–19.8%** across the six orders tested.
+![Unbounded BytePiece 100k BPB falls by 15.4% for Chinese, 10.8% for English and 37.1% for code](assets/document_cache.svg)
+
+**Trade-offs at unbounded order.** Throughput in MB/s for the optimized version, with the cache off → on:
+
+| Vocabulary | BPB reduction | 1T throughput | 32T throughput |
+| :--- | ---: | ---: | ---: |
+| 100k | 19.3% | 12.64 → 8.47 | 438.0 → 227.0 |
+| 16k | 17.1% | 7.51 → 5.54 | 251.4 → 142.4 |
+| 8k | 15.4% | 6.13 → 4.65 | 202.5 → 123.0 |
+
+[Full results (CSV)](../benchmarks/cache_900m.csv) · BPB by domain and order, plus full-set throughput for both versions, cache settings and thread counts.
 
 <details>
-<summary>BPB by domain: off → on</summary>
+<summary>Protocol, version comparison and leave-one-out scoring</summary>
 
-| Order | Chinese | English | Code |
-| :--- | ---: | ---: | ---: |
-| 1 | 3.0107 → 2.5972 | 2.7055 → 2.4264 | 2.4245 → 1.8256 |
-| 2 | 2.1388 → 1.8176 | 1.9706 → 1.7247 | 1.8020 → 1.1983 |
-| 3 | 1.8758 → 1.6161 | 1.7217 → 1.5346 | 1.4386 → 0.9639 |
-| 4 | 1.8266 → 1.5807 | 1.6724 → 1.4990 | 1.3044 → 0.8810 |
-| 6 | 1.8134 → 1.5711 | 1.6626 → 1.4928 | 1.2640 → 0.8560 |
-| ∞ | 1.8094 → 1.5683 | 1.6610 → 1.4919 | 1.2172 → 0.8135 |
+- **Data:** 900,019,660 training bytes and 900,037,372 held-out bytes in 338,385 test documents. Both versions trained once per vocabulary on 48 threads. The two index files for each vocabulary had identical SHA-256 hashes. Total bits per domain matched exactly across versions and thread counts.
+- **Timing:** With `unpack=True`, we warmed up each configuration, scored each full domain once and alternated which version ran first across domains. We ran the 32T cases sequentially. The 1T cases ran concurrently on the other CPU socket, each pinned to a separate physical core.
+- **Versions:** In the CSV, `baseline` refers to `ee7d1d3` and `optimized` to this revision. For each cache setting and thread count, we computed the throughput change relative to the baseline for each vocabulary and order, then took the median across all 27 pairs. With caching, the medians were **+9.1% / +18.7%** (1T / 32T). Without caching, they were **−0.8% / −1.8%**.
+- **Leave-one-out:** At unbounded order with 100k and `loo=1.0`, BPB with the cache off → on was 1.7117 → **1.3807** on the full held-out set and 1.5275 → **1.2414** on the full training set.
 
 </details>
-
-Combined with `loo=1.0` (`order='inf'`, 32 threads): the 24 MB held-out set drops from `1.5640` (`302 MB/s`) to **`1.2922`** (`216 MB/s`), and a 10k training-document slice drops from `1.5354` (`86.8 MB/s`) to **`1.2628`** (`60.7 MB/s`).
 
 ## 4. Large corpora
 
@@ -149,7 +158,7 @@ On post-train 16 MB SHA256-disjoint slices, the 10 GB model has BPB-3/6/inf of *
 
 Registry keys used by the scripts: `bp_0.9.3_l2r` = BytePiece 0.9.3 L2R main tier (50k at 96M/300M, 100k at 900M); `bp_0.9.3_small_16k` and `bp_0.9.3_ladder_8k` = BytePiece 0.9.3 L2R at 16k and 8k vocab.
 
-These commands illustrate the main 900 MB runs. Configure the local paths in the scripts and prepare the corpora, vocabularies, and comparison engines first. The cache experiment is separate.
+These commands illustrate the main 900 MB runs. Configure the local paths in the scripts and prepare the corpora, vocabularies, and comparison engines first. To reproduce the cache comparison, use all three domains returned by `tokenize_large_eval` in `run_bpb.py`. Call `score()` on each domain with `cache=False` and again with `cache=True`. For each setting, divide total bits by total bytes for mixed BPB, and total megabytes by the sum of the three scoring times for throughput.
 
 ```bash
 python3 benchmarks/run_bpb.py --suite 900m \

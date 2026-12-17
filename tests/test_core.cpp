@@ -8,6 +8,10 @@ void check_owned_unpack(uint32_t V) {
     auto* m = static_cast<AnyGramModel<IdxT>*>(
         fit_impl<IdxT>(tokens, lens, 2, V, 0, 1e5, 1e-4, 4, 0));
     assert(m);
+    uint32_t bad_prefix[] = {V, 0, 1, 2};
+    std::vector<double> probs(V);
+    assert(ag_next_probs(m, bad_prefix, 4, 3, 1, probs.data()) < 0);
+    assert(ag_next_probs_cache(m, bad_prefix, 4, 3, 1, probs.data()) < 0);
     const int orders[] = {1, 3, 0};
     double expected[3][12], actual[12];
     for (int i = 0; i < 3; ++i)

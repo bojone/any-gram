@@ -76,7 +76,7 @@ The benchmark used 48 threads for building and 32 for scoring. The infini-gram e
 
 ### Online document cache
 
-In a separate 900 MB experiment (50k vocabulary, 24 MB held out), enabling the cache reduced unbounded BPB by **17.4%**. Throughput fell from 349 to 151 MB/s on 32 threads. Code saw the largest drop in BPB.
+On the full **900 MB held-out set**, enabling the cache for the 100k model above reduced unbounded BPB from 1.7110 to **1.3803** (down 19.3%). Throughput on 32 threads fell from 438 to 227 MB/s. Code saw the largest BPB reduction at **37.1%**.
 
 ![Effect of the online document cache on Chinese, English, and code BPB](https://raw.githubusercontent.com/bojone/any-gram/main/docs/assets/document_cache.svg)
 

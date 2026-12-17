@@ -546,6 +546,19 @@ class TestAnyGram(unittest.TestCase):
             for m in models[1:]:
                 m.free()
 
+    def test_finite_order_long_prefix(self):
+        # Force both cache tables to grow, then revisit tokens from before the last n - 1.
+        prefix = np.tile(np.arange(3000, dtype=np.int32), 2)
+        with AnyGram(n_threads=2).fit([prefix], vocab_size=3001) as lm:
+            for n in (1, 2, 6):
+                suffix = prefix[len(prefix) - n + 1:]
+                np.testing.assert_array_equal(lm.next_probs(prefix, n), lm.next_probs(suffix, n))
+                probs = lm.next_probs(prefix, n, cache=True)
+                self.assertAlmostEqual(probs.sum(), 1.0, places=12)
+                self.assertGreater(probs[0], lm.next_probs(suffix, n, cache=True)[0])
+                bits = lm.scores([np.append(prefix, 0)], n, cache=True)[0][-1]
+                self.assertAlmostEqual(bits, -math.log2(probs[0]), places=11)
+
     def test_prefix_cache(self):
         rng = np.random.default_rng(202617)
         docs = [

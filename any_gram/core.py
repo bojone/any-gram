@@ -51,15 +51,15 @@ def _pack_docs(docs) -> tuple[np.ndarray, np.ndarray]:
     """Pack an iterable of 1D token-ID sequences (or a (flat, lens) pair) into contiguous buffers."""
     if isinstance(docs, tuple) and len(docs) == 2:
         flat_raw, lens_raw = docs
-        flat = np.ascontiguousarray(_to_u32(flat_raw, 'token IDs'))
-        lens = np.ascontiguousarray(_to_u32(lens_raw, 'document lengths'))
-        if int(lens.sum(dtype=np.int64)) != len(flat):
-            raise ValueError(f'sum(lens) ({int(lens.sum(dtype=np.int64))}) must equal '
-                             f'len(flat) ({len(flat)}).')
+        flat = _to_u32(flat_raw)
+        lens = _to_u32(lens_raw, 'document lengths')
+        total = int(lens.sum(dtype=np.int64))
+        if total != len(flat):
+            raise ValueError(f'sum(lens) ({total}) must equal len(flat) ({len(flat)}).')
         return flat, lens
     if isinstance(docs, np.ndarray) and docs.ndim == 2:
         lens = np.full(docs.shape[0], docs.shape[1], dtype=np.uint32)
-        return np.ascontiguousarray(_to_u32(docs)), lens
+        return _to_u32(docs), lens
     chunks, lens = [], []
     for doc in docs:
         arr = _to_u32(doc)
@@ -129,14 +129,13 @@ class AnyGram:
 
     def fit(self, docs, vocab_size: int | None = None, compact: bool = True) -> 'AnyGram':
         flat, lens = _pack_docs(docs)
-        if vocab_size is None:
-            if len(flat) == 0:
-                raise ValueError('vocab_size must be specified when fitting on empty documents.')
-            vocab_size = int(flat.max()) + 1
-        vocab_size = int(vocab_size)
+        if vocab_size is None and not len(flat):
+            raise ValueError('vocab_size must be specified when fitting on empty documents.')
+        max_id = int(flat.max()) if len(flat) else -1
+        vocab_size = max_id + 1 if vocab_size is None else int(vocab_size)
         if vocab_size < 1 or vocab_size > MAX_VOCAB_SIZE:
             raise ValueError(f'vocab_size must be in [1, {MAX_VOCAB_SIZE}], got {vocab_size}')
-        if len(flat) and int(flat.max()) >= vocab_size:
+        if max_id >= vocab_size:
             raise ValueError('token ID exceeds vocab_size - 1')
         self.free()
         fn = self._lib.ag_fit if compact else self._lib.ag_fit_trainer
@@ -200,20 +199,20 @@ class AnyGram:
             raise ValueError('invalid query order or token ID out of vocabulary range.')
         return float(bits)
 
+    def _pack_prefix(self, prefix) -> np.ndarray:
+        pref = _to_u32(prefix)
+        if pref.size and int(pref.max()) >= self.vocab_size:
+            raise ValueError('prefix token ID exceeds vocab_size - 1')
+        return pref
+
     def next_probs(self, prefix=(), order=None, cache: bool = False) -> np.ndarray:
         """Return the exact next-token probability distribution P(. | prefix) as float64[V]."""
         q_order = self._resolve_query_order(order)
         use_cache = self._normalize_cache(cache)
-        pref = np.ascontiguousarray(_to_u32(prefix, 'prefix token IDs'))
-        if pref.size and int(pref.max()) >= self.vocab_size:
-            raise ValueError('prefix token ID exceeds vocab_size - 1')
+        pref = self._pack_prefix(prefix)
         out = np.empty(self.vocab_size, dtype=np.float64)
-        if use_cache:
-            rc = self._lib.ag_next_probs_cache(self._handle, pref, len(pref), q_order,
-                                               self.n_threads, out.ctypes.data)
-        else:
-            rc = self._lib.ag_next_probs(self._handle, pref, len(pref), q_order, self.n_threads,
-                                         out.ctypes.data)
+        fn = self._lib.ag_next_probs_cache if use_cache else self._lib.ag_next_probs
+        rc = fn(self._handle, pref, len(pref), q_order, self.n_threads, out.ctypes.data)
         if rc != 0:
             raise ValueError('invalid query order or prefix token ID out of vocabulary range.')
         return out
@@ -242,19 +241,14 @@ class AnyGram:
         eos = -1 if eos_token is None else int(eos_token)
         if eos_token is not None and not (0 <= eos < self.vocab_size):
             raise ValueError(f'eos_token must be in [0, {self.vocab_size - 1}], got {eos_token}')
-        pref = np.ascontiguousarray(_to_u32(prefix, 'prefix token IDs'))
-        if pref.size and int(pref.max()) >= self.vocab_size:
-            raise ValueError('prefix token ID exceeds vocab_size - 1')
+        pref = self._pack_prefix(prefix)
         if max_tokens == 0:
             return []
         seed_u64 = secrets.randbits(64) if seed is None else (int(seed) & ((1 << 64) - 1))
         out = np.empty(max_tokens, dtype=np.uint32)
-        if use_cache:
-            n = self._lib.ag_generate_cache(self._handle, pref, len(pref), max_tokens, q_order,
-                                            temperature, eos, seed_u64, self.n_threads, out)
-        else:
-            n = self._lib.ag_generate(self._handle, pref, len(pref), max_tokens, q_order,
-                                      temperature, eos, seed_u64, self.n_threads, out)
+        fn = self._lib.ag_generate_cache if use_cache else self._lib.ag_generate
+        n = fn(self._handle, pref, len(pref), max_tokens, q_order, temperature, eos, seed_u64,
+               self.n_threads, out)
         if n < 0:
             raise RuntimeError('ag_generate failed (invalid arguments or token ID out of range).')
         return out[:n].tolist()
@@ -349,14 +343,9 @@ class AnyGram:
         cc = np.zeros(n, dtype=np.uint64)
         if n == 0:
             return lg, rg, cc
-        if use_cache:
-            rc = self._lib.ag_score_delete_words_cache(self._handle, flat, lens, len(lens), cw,
-                                                       stoks, soffs, n, q_order, loo_thr,
-                                                       self.n_threads, lg, rg, cc)
-        else:
-            rc = self._lib.ag_score_delete_words(self._handle, flat, lens, len(lens), cw, stoks,
-                                                 soffs, n, q_order, loo_thr, self.n_threads, lg, rg,
-                                                 cc)
+        fn = self._lib.ag_score_delete_words_cache if use_cache else self._lib.ag_score_delete_words
+        rc = fn(self._handle, flat, lens, len(lens), cw, stoks, soffs, n, q_order, loo_thr,
+                self.n_threads, lg, rg, cc)
         if rc != 0:
             raise ValueError('ag_score_delete_words failed.')
         return lg, rg, cc

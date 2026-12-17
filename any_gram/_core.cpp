@@ -265,8 +265,8 @@ void parallel_for(size_t n, int n_threads, const std::function<void(size_t, size
 // length, or documents of heterogeneous length). Each item is still processed independently.
 void parallel_dynamic(size_t n, size_t block, int n_threads,
                       const std::function<void(size_t, size_t)>& fn) {
-    n_threads = worker_count(n, n_threads);
-    if (n_threads == 1 || n <= block) {
+    n_threads = worker_count(n / block + (n % block != 0), n_threads);
+    if (n_threads == 1) {
         fn(0, n);
         return;
     }
@@ -1753,16 +1753,14 @@ struct AnyGramModel : ModelBase {
     struct PrefixCache {
         struct TrieNode { uint32_t Z, U; int32_t fhead; };
         struct Foll { uint32_t tok, cnt; int32_t next; };
-        FlatMap<uint32_t, 1024> uni_idx;
-        std::vector<uint32_t> uni_toks, uni_cnts;
-        uint32_t total = 0;
+        FlatMap<uint32_t> uni_idx;
         FlatMap<uint64_t, 4096> trie_edge;
         std::vector<TrieNode> nodes;
         std::vector<Foll> foll;
         std::vector<uint32_t> matched;
 
         void reset() {
-            uni_idx.clear(); uni_toks.clear(); uni_cnts.clear(); total = 0;
+            uni_idx.clear();
             trie_edge.clear(); nodes.clear(); foll.clear();
         }
         static inline uint64_t make_key(uint32_t parent, uint32_t tok) {
@@ -1771,11 +1769,8 @@ struct AnyGramModel : ModelBase {
         static inline uint32_t max_depth_for(int32_t q_order) {
             return q_order == 0 ? UINT32_MAX : static_cast<uint32_t>(q_order - 1);
         }
-        inline uint32_t uni_count(uint32_t w) const {
-            uint32_t k = uni_idx.get(w);
-            return k ? uni_cnts[k - 1] : 0u;
-        }
-        inline uint32_t uni_distinct() const { return static_cast<uint32_t>(uni_toks.size()); }
+        inline uint32_t uni_count(uint32_t w) const { return uni_idx.get(w); }
+        inline uint32_t uni_distinct() const { return static_cast<uint32_t>(uni_idx.used.size()); }
         inline uint32_t foll_count(uint32_t nid, uint32_t w) const {
             for (int32_t f = nodes[nid - 1].fhead; f >= 0; f = foll[f].next)
                 if (foll[f].tok == w) return foll[f].cnt;
@@ -1786,26 +1781,15 @@ struct AnyGramModel : ModelBase {
             b = std::max(0.0, b);
             return (double(U) * p_ag + b * double(c)) / (double(U) + b * double(t));
         }
-        inline void update_node(uint32_t nid, uint32_t w) {
-            auto& nd = nodes[nid - 1];
-            nd.Z += 1;
+        inline uint32_t update_node(TrieNode& nd, uint32_t w) {
+            ++nd.Z;
             for (int32_t f = nd.fhead; f >= 0; f = foll[f].next)
-                if (foll[f].tok == w) { foll[f].cnt += 1; return; }
+                if (foll[f].tok == w) return foll[f].cnt++;
             int32_t fid = static_cast<int32_t>(foll.size());
             foll.push_back({w, 1u, nd.fhead});
             nd.fhead = fid;
-            nd.U += 1;
-        }
-        inline void update_uni(uint32_t w) {
-            uint32_t& slot = uni_idx.upsert(w);
-            if (!slot) {
-                slot = static_cast<uint32_t>(uni_toks.size()) + 1;
-                uni_toks.push_back(w);
-                uni_cnts.push_back(1u);
-            } else {
-                uni_cnts[slot - 1] += 1;
-            }
-            total += 1;
+            ++nd.U;
+            return 0;
         }
         inline void query_only(double p_ag, double b, const uint32_t* doc, uint32_t pos,
                                uint32_t w, uint32_t max_depth,
@@ -1813,7 +1797,7 @@ struct AnyGramModel : ModelBase {
                                uint32_t* out_nodes = nullptr, double* out_R_lo = nullptr,
                                double* out_pt_lo = nullptr, uint32_t max_rec = 0,
                                uint32_t* out_depth = nullptr) const {
-            double p1 = mix1_val(p_ag, b, uni_count(w), total, uni_distinct());
+            double p1 = mix1_val(p_ag, b, uni_count(w), pos, uni_distinct());
             out_p1 = p1;
             double p = p1, pt = 1.0, R = 0.0;
             uint32_t depth = 0;
@@ -1842,66 +1826,52 @@ struct AnyGramModel : ModelBase {
             out_pt = pt;
             if (out_depth) *out_depth = depth;
         }
-        inline void update_only(const uint32_t* doc, uint32_t pos, uint32_t w, uint32_t max_depth) {
-            if (pos > 0 && max_depth > 0) {
-                uint32_t lim = std::min(pos, max_depth), cur = 0, miss_tok = UINT32_MAX;
-                matched.clear();
-                for (uint32_t d = 1; d <= lim; ++d) {
-                    uint32_t prev_tok = doc[pos - d];
-                    uint32_t nxt = trie_edge.get(make_key(cur, prev_tok));
-                    if (!nxt) { miss_tok = prev_tok; break; }
-                    matched.push_back(nxt);
-                    cur = nxt;
-                }
-                for (uint32_t nid : matched) update_node(nid, w);
-                if (miss_tok != UINT32_MAX) {
-                    uint32_t& slot = trie_edge.upsert(make_key(cur, miss_tok));
+        // Each suffix visits a distinct node. Use its pre-update counts exactly once.
+        template <bool Mix>
+        inline double update_trie(const uint32_t* doc, uint32_t pos, uint32_t w,
+                                  uint32_t max_depth, double p = 0.0) {
+            uint32_t cur = 0;
+            for (uint32_t d = 1, lim = std::min(pos, max_depth); d <= lim; ++d) {
+                uint32_t& slot = trie_edge.upsert(make_key(cur, doc[pos - d]));
+                if (!slot) {
                     slot = static_cast<uint32_t>(nodes.size()) + 1;
                     int32_t fid = static_cast<int32_t>(foll.size());
                     foll.push_back({w, 1u, -1});
                     nodes.push_back({1u, 1u, fid});
+                    break;
+                }
+                cur = slot;
+                auto& nd = nodes[cur - 1];
+                const uint32_t U = nd.U, Z = nd.Z;
+                const uint32_t count = update_node(nd, w);
+                if constexpr (Mix) {
+                    double alpha = double(U) + 1.0;
+                    p = (alpha * p + double(count)) / (alpha + double(Z));
                 }
             }
-            update_uni(w);
+            return p;
+        }
+        inline void update_only(const uint32_t* doc, uint32_t pos, uint32_t w, uint32_t max_depth) {
+            ++uni_idx.upsert(w);
+            update_trie<false>(doc, pos, w, max_depth);
         }
         inline double mix_and_update(double p_ag, double b, const uint32_t* doc, uint32_t pos,
                                      uint32_t w, uint32_t max_depth) {
-            double p = mix1_val(p_ag, b, uni_count(w), total, uni_distinct());
-            if (pos > 0 && max_depth > 0) {
-                uint32_t lim = std::min(pos, max_depth), cur = 0, miss_tok = UINT32_MAX;
-                matched.clear();
-                for (uint32_t d = 1; d <= lim; ++d) {
-                    uint32_t prev_tok = doc[pos - d];
-                    uint32_t nxt = trie_edge.get(make_key(cur, prev_tok));
-                    if (!nxt) { miss_tok = prev_tok; break; }
-                    const auto& nd = nodes[nxt - 1];
-                    double alpha = double(nd.U) + 1.0;
-                    p = (alpha * p + double(foll_count(nxt, w))) / (alpha + double(nd.Z));
-                    matched.push_back(nxt);
-                    cur = nxt;
-                }
-                for (uint32_t nid : matched) update_node(nid, w);
-                if (miss_tok != UINT32_MAX) {
-                    uint32_t& slot = trie_edge.upsert(make_key(cur, miss_tok));
-                    slot = static_cast<uint32_t>(nodes.size()) + 1;
-                    int32_t fid = static_cast<int32_t>(foll.size());
-                    foll.push_back({w, 1u, -1});
-                    nodes.push_back({1u, 1u, fid});
-                }
-            }
-            update_uni(w);
-            return p;
+            const uint32_t U = uni_distinct();
+            const uint32_t count = uni_idx.upsert(w)++;
+            double p = mix1_val(p_ag, b, count, pos, U);
+            return update_trie<true>(doc, pos, w, max_depth, p);
         }
         inline void mix_probs(double b, const uint32_t* hist, uint32_t pos, uint32_t max_depth,
                               uint32_t V_, double* out) {
-            if (total == 0) return;
+            if (pos == 0) return;
             b = std::max(0.0, b);
             double U1 = double(uni_distinct());
-            double inv1 = 1.0 / (U1 + b * double(total)), keep1 = U1 * inv1, scale1 = b * inv1;
+            double inv1 = 1.0 / (U1 + b * double(pos)), keep1 = U1 * inv1, scale1 = b * inv1;
             for (uint32_t w = 0; w < V_; ++w) out[w] *= keep1;
-            for (size_t j = 0; j < uni_toks.size(); ++j)
-                out[uni_toks[j]] += scale1 * double(uni_cnts[j]);
-            if (pos == 0 || max_depth == 0) return;
+            for (uint32_t i : uni_idx.used)
+                out[uni_idx.skey[i]] += scale1 * double(uni_idx.sval[i]);
+            if (max_depth == 0) return;
             uint32_t lim = std::min(pos, max_depth), cur = 0;
             matched.clear();
             for (uint32_t d = 1; d <= lim; ++d) {
@@ -2923,9 +2893,11 @@ struct AnyGramModel : ModelBase {
         PrefixCache pc;
         std::vector<uint32_t> hist;
         if (use_cache && !out_probs) hist.reserve(prefix_len + max_tokens);
+        // Only the global cursor has a finite horizon. Validation and the cache need every token.
+        const size_t start = q_order > 0 && prefix_len > max_d ? prefix_len - max_d : 0;
         for (size_t i = 0; i < prefix_len; ++i) {
             if (prefix[i] >= V) return -1;
-            st.advance(vw, prefix[i], q_order, corpus_len, V);
+            if (i >= start) st.advance(vw, prefix[i], q_order, corpus_len, V);
             if (use_cache) {
                 pc.update_only(prefix, static_cast<uint32_t>(i), prefix[i], max_d);
                 if (!out_probs) hist.push_back(prefix[i]);

@@ -108,13 +108,15 @@
 
 **精确分布与自回归采样（`ag_next_probs` / `ag_generate` → `sample_impl`）**：合并为单一虚接口 `ModelBase::sample` 与单一 `sample_impl`：推进 `prefix` 后，若 `out_probs != nullptr` 则调用 `fill_next_probs`（沿后缀链稀疏累加全部非 `SEP` 出边并叠加 `prod * p1[w]`）输出归一化的 `float64[V]`（浮点求和与 1 的误差约 $`10^{-16}`$）；否则循环 `max_tokens` 步，支持贪心（`temperature=0`）、原分布（`temperature=1`）或按 `pow(p / pmax, 1/T)` 数值稳定温度缩放后以 `SplitMix64` PRNG 确定性采样，命中 `eos_token` 提前返回。
 
+查询 $`n`$ 阶模型时，`sample_impl` 校验完整前缀，只用末尾至多 $`n - 1`$ 个词推进全局游标。无穷阶使用完整前缀。开启缓存后，各阶都用完整前缀建立文档计数。
+
 ### 4.4 在线文档缓存
 
-每个线程复用一个 `PrefixCache`。`reset()` 在文档开始时清空计数，保留已分配的空间。`uni_idx` 定位词频，`trie_edge` 用 `(parent << 24) | tok` 定位上下文，`foll` 保存各节点的后继计数。
+`PrefixCache` 在每篇文档开始时调用 `reset()` 清空计数，复用已分配的空间。`uni_idx` 直接存储词频，已用槽位数就是不同词的个数。`trie_edge` 用 `(parent << 24) | tok` 定位上下文，`foll` 保存各节点的后继计数。
 
 | 操作 | 入口 | 关键步骤 |
 | :--- | :--- | :--- |
-| 打分 | `mix_and_update` | 用 `score_step` 得到的回退质量 `prod` 混合概率，随后更新计数。 |
+| 打分 | `mix_and_update` | 结合 `score_step` 给出的回退质量 `prod` 和更新前的计数计算概率。每个命中节点的后继链表只遍历一次，查频和更新同时完成。 |
 | 分布与生成 | `mix_probs` | 逆向合并各层缩放系数，将局部计数加到全词表分布上。 |
 | 删词微扰 | `query_only` / `update_only` | 分开查询与更新，让各候选词共享同一份前文。 |
 

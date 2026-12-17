@@ -7,7 +7,7 @@
 **Online document cache** · Predict the next token using words and phrases already seen in the current document. Existing `.agm` files and C interfaces still work without retraining.
 
 - **Usage:** Scoring, generation, and deletion perturbation accept the boolean `cache` option. It defaults to `False` and can be combined with leave-one-out scoring.
-- **Results:** On 900 MB of training data with a 50k vocabulary and 24 MB held out, unbounded BPB fell from 1.5627 to **1.2914**. Throughput on 32 threads fell from 349 to 151 MB/s.
+- **Results:** With 900 MB each for training and held-out evaluation, enabling the cache reduced unbounded BPB for BytePiece 100k from 1.7110 to **1.3803** (down 19.3%). Throughput on 32 threads fell from 438 to 227 MB/s.
 - **Checks:** New tests cover a reference cache, leave-one-out refits, and deletion perturbation. `tests/check_docs.py` checks links and math in both languages.
 
 [Examples](guide_en.md#online-document-cache-cache) · [Derivation](algorithm_en.md#7-online-document-cache-cache) · [Full results](benchmarks_en.md#online-document-cache)
