@@ -1,35 +1,43 @@
-[首页](../README.md) · [与主流区别](distinction.md) · [使用指南](guide.md) · [算法原理](algorithm.md) · [代码实现](implementation.md) · [性能基准](benchmarks.md) · **更新日志** &nbsp;|&nbsp; **中文** / [English](CHANGELOG_en.md)
+[首页](../README.md) · [指南](guide.md) · [原理](algorithm.md) · [实现](implementation.md) · [基准](benchmarks.md) · [对比](distinction.md) · **日志** · [测试](../tests/README.md) &nbsp;|&nbsp; [English](CHANGELOG_en.md)
 
-# 更新日志（Changelog）
-
-本文件记录 any-gram 自首个正式版 **`0.1.0`** 起的版本变更（最新版本在最上方）；后续新版本均在此追加。
-
----
+# 更新日志
 
 ## [0.1.4] - 开发中
 
-### 新增功能
-- **零超参任意阶在线文档缓存（`score / scores / bpb / ppl / next_probs / generate / score_delete_words` 新增 `cache: bool = False`；推导见 [algorithm.md](algorithm.md) 第 7 节）**：
-  - **零超参、零 `.agm` 改动、向后兼容 C ABI**：不修改任何已保存模型格式或既有 C ABI（新增独立符号 `ag_score_cache` / `ag_next_probs_cache` / `ag_generate_cache` / `ag_score_delete_words_cache`，与对应基线符号参数表完全对齐），关闭缓存时不引入额外模板实例；
-  - **分层贝叶斯在线后缀树**：1 阶以全局 `AnyGram` 为先验均值、$`U_t / b(h)`$ 为集中度做 Dirichlet–Witten-Bell 后验预测；$`k = 2 \dots n`$ 阶在当前文档因果前文上维护严格 $`O(L)`$ 的 LZ78 式惰性在线后缀树（每 token 至多新建 1 个节点，纯整数计数），按 $`P^{(k)} = ((1 + U_u) P^{(k-1)} + c_u(w)) / (1 + U_u + Z_u)`$ 逐层叠加短语归纳；严格归一（`next_probs` 求和误差 $`\lt 10^{-12}`$）、支持任意阶（$`1 \le n \le \infty`$）并与 `loo` 机器精度正交（固定折扣下与删文重训误差 $`\lt 10^{-11}`$）；
-  - **缓存感知 $`k \ge 2`$ 删词微扰（`score_delete_words(..., cache=True)`）**：融合左端内部转移计数注入、右端全局 + 局部在线后缀树双桥、链式因子加权活跃子词非线性命中（`C1`）与单遍逆向长度稀释后缀和（`C2`），1,500 篇混合语料暴力重训对拍相关性达 $`r = 0.998 / 0.970 / 0.984 / 0.983`$（`order = 1 / 2 / 4 / 'inf'`，$`n = \infty`$ 时 $`\rho = 0.981`$）；
-  - **900 MB 实测效果**（50k 词表，24 MB 留出集 = 8 MB 中文 + 8 MB 英文 + 8 MB 代码，32 线程平铺视图）：`cache=True` 使全阶 BPB 下降 **15.9%～19.8%**——$`n = 1`$ 由 `2.7138` 降至 **`2.2832`**（`-0.4305`，3,031 MB/s），$`n = 2`$ 由 `1.9705` 降至 **`1.5803`**（`-0.3902`，284 MB/s），$`n = 6`$ 由 `1.5801` 降至 **`1.3068`**（`-0.2733`，162 MB/s），$`n = \infty`$ 由 `1.5627` 降至 **`1.2914`**（`-0.2713`，151 MB/s；中文 `-0.2411`、英文 `-0.1691`、代码 `-0.4037`）。
-- **测试与文档**：`tests/test_any_gram.py` 新增 `test_prefix_cache`（纯 Python 参考全阶对拍、compact / mmap / unpack、`next_probs` / `generate`、LOO + cache 机器精度对拍、缓存感知 `score_delete_words` 后端一致与重训相关性检验，ASan + UBSan 全量通过）；新增零依赖文档检修脚本 `tests/check_docs.py` 并全库规范化 GitHub MathJax 语法；同步更新中英双语全部文档。
+**在线文档缓存** · 预测下一个词时，模型可以利用当前文档中已经出现的词和短语。无需重新训练，已有 `.agm` 文件和 C 接口继续可用。
 
----
+- **用法**：打分、生成和删词微扰新增 `cache` 布尔参数。默认关闭；开启后可与文档级留一法同时使用。
+- **效果**：在 900 MB 训练集、50k 词表和 24 MB 留出集上，无穷阶 BPB 从 1.5627 降至 **1.2914**，32 线程吞吐从 349 降至 151 MB/s。
+- **验证**：增加缓存参考实现、留一重训对照和删词微扰回归测试。新增 `tests/check_docs.py` 检查中英文档链接与数学公式。
+
+[用法示例](guide.md#在线文档缓存cache) · [数学推导](algorithm.md#7-在线文档缓存cache) · [完整数据](benchmarks.md#在线文档缓存)
 
 ## [0.1.3] - 2026-12-16
 
-### 性能优化
-- **大数组操作系统直管分配与连续 `int32` 零拷贝输入（逐位等价，不改公开 API 与 `ANYGRAM1` 格式）**：
-  - **大数组 OS 直管分配（`BigAlloc` / `BigVec`）**：单块 $`\ge 1`$ MiB 的构建期临时数组与持久化容器 `Vec<T>` 改由操作系统直接分配（Linux/macOS 走 `mmap`，Windows 走 `VirtualAlloc`），释放时立即 `munmap` / `VirtualFree` 归还内核，避免滞留在多线程 `malloc` arena 中推高峰值 RSS；Linux 下自动通过 `madvise(MADV_HUGEPAGE)` 开启透明大页（THP），降低大数组扫描与后缀跳转的 TLB 缺失与缺页开销；
-  - **连续 `int32` token 数组零拷贝输入**：Python 输入层对连续一维/二维 `int32` token 数组（如 BytePiece `encode_batch_flat` 的直接输出）以 `view(np.uint32)` 零拷贝传入，省去大规模语料上的整段数组复制，负值与越界均由 `vocab_size` 上界校验严格拦截；
-  - **实测效果**：900 MB 语料平铺构建（`compact=False`）峰值 RSS 由 **6.82 GB 降至 5.83 GB（-14.5%）**、耗时由 **5.78 s 降至 5.35 s（-7.4%）**；10 GB 语料（20.6 亿 tokens，64 线程）默认构建加存盘由 **122.6 s 降至 114.0 s（-7.0%）**，平铺构建由 **110.7 s 降至 94.9 s（-14.2%）**；反复构建释放不残留进程内存，全阶打分逐位等价。
+**构建与输入** · 大数组由操作系统直接分配，连续 `int32` 数组可零拷贝传入。公开接口和文件格式不变，打分结果逐位一致。
+
+| 测试 | 此前 | 0.1.3 | 降幅 |
+| :--- | ---: | ---: | ---: |
+| 900 MB · 平铺构建峰值内存 | 6.82 GB | 5.83 GB | 14.5% |
+| 900 MB · 平铺构建 | 5.78 s | 5.35 s | 7.4% |
+| 10 GB · 构建与保存 | 122.6 s | 114.0 s | 7.0% |
+| 10 GB · 平铺构建 | 110.7 s | 94.9 s | 14.2% |
+
+<details>
+<summary>实现与测试</summary>
+
+- **大数组 OS 直管分配（`BigAlloc` / `BigVec`）**：单块 $`\ge 1`$ MiB 的构建期临时数组与持久化容器 `Vec<T>` 改由操作系统直接分配（Linux/macOS 走 `mmap`，Windows 走 `VirtualAlloc`），释放时立即 `munmap` / `VirtualFree` 归还内核，避免滞留在多线程 `malloc` arena 中推高峰值 RSS；Linux 下自动通过 `madvise(MADV_HUGEPAGE)` 开启透明大页（THP），降低大数组扫描与后缀跳转的 TLB 缺失与缺页开销；
+- **连续 `int32` token 数组零拷贝输入**：Python 输入层对连续一维/二维 `int32` token 数组（如 BytePiece `encode_batch_flat` 的直接输出）以 `view(np.uint32)` 零拷贝传入，省去大规模语料上的整段数组复制，负值与越界均由 `vocab_size` 上界校验严格拦截；
 - **文档与测试**：中英文 `docs/guide*.md` 补充 `mmap`（`unpack=False`）与 `unpack=True` 推理吞吐对照（32 线程快约 **2.0～2.4 倍**），`docs/implementation*.md` 补充大数组分配与零拷贝实现说明；`tests/test_any_gram.py` 新增连续 `int32` 零拷贝及全入口负值拒绝回归测试。
 
----
+</details>
 
 ## [0.1.2] - 2026-12-15
+
+新增平铺训练视图与删词微扰引擎。按字段选择索引位宽，降低大语料的构建峰值内存。
+
+<details>
+<summary>完整更新记录</summary>
 
 ### 新增功能
 - **内存直建平铺视图（`AnyGram.fit(..., compact=False)` / C API `ag_fit_trainer`）**：在回退权重计算同一趟内直接融合写入 32/64 字节对齐的 `FlatNode` 查询视图并立即释放构建期数组，省去 `tot_cs / gamma_cont` 分配及紧凑/解包往返（300 MB 语料拟合 32 线程约 1.5 s、64 线程约 1.3 s）；若后续调用 `save()`，仍自动从 `FlatNode` 原地压缩写出标准 `ANYGRAM1` 文件，零格式变更。
@@ -52,9 +60,14 @@
   - **单步函数抽取与多核扩展**：抽取共用 `score_step<Compact, LOO>` 并将每祖先排除表查询由 5 次压至 2 次（回退缓存按需惰性计算）；多线程上限由 `64` 放宽至 `256`；
   - **实测吞吐**：300 MB 开源语料（32 线程，`unpack=True`）上，`loo=1` 训练集吞吐由 **85～106 MB/s 提升至 160～167 MB/s**（全量留一约 1.8 秒）、测试集 **183～186 MB/s**，`loo=0.5` 训练集 **162～163 MB/s**、测试集 **174～176 MB/s**；同一语料下扩展至 64 / 92 线程时，`loo=1` 训练集全量留一分别降至 **1.10 秒（271.5 MB/s）** 与 **0.95 秒（315.9 MB/s）**。新增伪训练流冲突集与长重复/空文档回归测试（ASan + UBSan 全量通过）。
 
----
+</details>
 
 ## [0.1.1] - 2026-12-13
+
+新增文档级留一法与近重复检测。修复单词表打分时的浮点舍入问题。
+
+<details>
+<summary>完整更新记录</summary>
 
 ### 新增功能
 - **单模型零重训文档级留一法（LOO）与防污染打分（`score / scores / bpb / ppl` 新增 `loo` 参数）**：在不修改 `.agm` 索引与存盘格式（0 字节额外存储）的前提下，用统一数值参数 `loo`（默认 `-1.0`，负数关闭，`[0, 1]` 为重叠率阈值；要求模型以 `order >= 2` 或 `'inf'` 训练）同时支持训练集交叉验证与未知测试集防污染评测（推导见 [algorithm.md](algorithm.md) 第 5 节）：
@@ -70,9 +83,14 @@
 - **数学与代码精简**：显式补全折扣函数 $`D(0) = 0`$ 定义，将根节点（$`k = 0`$）1 阶续接与各阶转移的 $`c^\ast`$ 查询统一为同一个 `cstar_ext<LOO>` 模板；C++17 单文件核心仅 **2,882 行**（编译产物约 **707 KB**）。
 - **测试与文档**：新增 LOO 全阶机器精度对拍、阈值语义与单调性、100% 摘录与近重复污染、非法参数及 $`V = 1`$ 回归测试（ASan + UBSan / TSan 全量通过）；中英双语文档同步补充完整推导、API 说明与实测数据。
 
----
+</details>
 
 ## [0.1.0] - 2026-12-12
+
+首次发布。一个收缩 MKN 模型支持从 1 到无穷的任意阶查询，并提供 `.agm` 存储与自回归生成。
+
+<details>
+<summary>完整更新记录</summary>
 
 ### 核心算法与数学模型
 - **任意阶严格统一的收缩 MKN（Shrinkage-MKN）**：用同一个数学定义与同一个索引支持 $`1 \le n \le \infty`$ 的任意阶统计语言模型（推导见 [algorithm.md](algorithm.md) 第 1～2 节）：
@@ -91,3 +109,5 @@
   - **96 MB / 300 MB / 900 MB 开源混合语料**：900 MB（100k 词表）训练加保存仅 **7.2 s / 6.69 GB 峰值内存**（比 KenLM-6 probing / trie-q8 快 **82× / 117×**，比仅建后缀数组的官方 infini-gram 快 **29×**），模型体积 **2.81 GB**，32 线程打分 **273～303 MB/s**；6 阶 BPB 与 KenLM-6 相差仅 0.01%～0.11%，同索引下 $`n = \infty`$ 在全部 6 组设置中均优于 KenLM-6（混合 BPB 降 **0.25%～1.31%**，代码 BPB 降 **0.8%～4.4%**）；
   - **10 GB / 30 GB 大规模验证**：10 GB 中英代码混合（20.6 亿 tokens，64 线程）构建 **2.1 min / 118.5 GB**，模型 **28.4 GB**，BPB-6 / BPB-inf 为 `1.1820 / 1.1535`；30 GB 悟道中文（69.4 亿 tokens，64 线程）构建 **7.6 min / 390.6 GB**，模型 **109.8 GB**，BPB-6 / BPB-inf 为 `1.3247 / 1.2786`。
 - **测试套件、双语文档与跨平台发布**：内置纯 Python 暴力枚举参考逐词对拍（误差 `< 1e-14`）、32/64 位与紧凑/平铺逐位一致校验、超长文档并发排序、深度 > 512 的 HLD 兜底与 ASan + UBSan / TSan 检查；提供全套中英双语文档及基于 `cibuildwheel` 的 Linux / macOS / Windows 预编译 wheels 与 PyPI 自动发布。
+
+</details>

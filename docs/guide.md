@@ -1,11 +1,27 @@
-[首页](../README.md) · [与主流区别](distinction.md) · **使用指南** · [算法原理](algorithm.md) · [代码实现](implementation.md) · [性能基准](benchmarks.md) · [更新日志](CHANGELOG.md) &nbsp;|&nbsp; **中文** / [English](guide_en.md)
+[首页](../README.md) · **指南** · [原理](algorithm.md) · [实现](implementation.md) · [基准](benchmarks.md) · [对比](distinction.md) · [日志](CHANGELOG.md) · [测试](../tests/README.md) &nbsp;|&nbsp; [English](guide_en.md)
 
 # 使用指南与 API 速查
+
+第一次使用？从[训练与打分](#2-训练与打分)开始。已有模型可以直接看[保存与加载](#3-模型保存与加载)。
+
+### 安装
+
+正式版只依赖 NumPy。在线文档缓存需要 0.1.4 开发版，请选用第二条命令。
+
+```bash
+# 正式版
+pip install any-gram
+
+# 开发版（需 C++17 编译器）
+pip install git+https://github.com/bojone/any-gram.git
+```
 
 ## 1. 核心类 `AnyGram`
 
 ```python
-AnyGram(order='inf', m_prior=1e5, eps=1e-4, n_threads=32, verbose=False)
+from any_gram import AnyGram
+
+lm = AnyGram(order='inf', m_prior=1e5, eps=1e-4, n_threads=32, verbose=False)
 ```
 
 | 参数 | 默认值 | 说明 |
@@ -18,48 +34,76 @@ AnyGram(order='inf', m_prior=1e5, eps=1e-4, n_threads=32, verbose=False)
 
 ### 方法与属性速查
 
-| 接口 | 说明 |
+| 接口 | 用途 |
 | :--- | :--- |
-| `fit(docs, vocab_size=None, compact=True)` | 在语料上训练模型并返回 `self`。`docs` 支持嵌套列表、二维 NumPy 数组或零拷贝 `(flat, lens)`（`flat` 支持连续 `uint32` 或 `int32`，`lens` 为 `uint32`）；`compact=False` 跳过紧凑编码直建内存平铺视图（可随时再 `save()`）。 |
-| `score(docs, order=None, loo=-1.0, cache=False)` | 返回 `(total_bits, total_tokens)`，即 $`-\sum \log_2 P(w_i \mid w_{ \lt i })`$ 与总 token 数；`order=None` 沿用训练阶，`loo < 0` 关闭，`[0, 1]` 为留一重叠率阈值；`cache=True` 开启零超参任意阶在线文档缓存。 |
-| `scores(docs, order=None, loo=-1.0, cache=False)` | 返回 `list[np.ndarray]`，每篇文档一个 `float64` 逐 token 比特数（$`-\log_2 P`$）数组，求和严格等于 `score()` 的总比特数。 |
-| `ppl(docs, order=None, loo=-1.0, cache=False)` | 返回逐 token 困惑度 $`2^{\text{total\_bits} / \text{total\_tokens}}`$。 |
-| `bpb(docs, byte_lens, order=None, loo=-1.0, cache=False)` | 返回每字节比特数 $`\text{total\_bits} / \sum \text{byte\_lens}`$。 |
-| `score_delete_words(docs, splits, order=None, loo=1.0, cache=False)` | 一阶微扰评估将每个候选词 $`w`$ 全局替换为 $`(a_0, \dots, a_{k-1})`$（$`k \ge 2`$）的 $`n`$ 阶 NLL 变化，`loo` 口径与 `score()` 统一（默认 `1.0`），`cache=True` 开启任意阶在线文档缓存，返回 `(left_gain, right_gain, counts)`（删除损失为 `-(left_gain + right_gain)`）。 |
-| `next_probs(prefix=(), order=None, cache=False)` | 返回给定 `prefix`（可为空）的精确下一词分布 `float64[V]`（归一化，浮点求和与 `1` 的误差约 $`10^{-16}`$）；支持 `cache=True`。 |
-| `generate(prefix=(), max_tokens=64, order=None, temperature=1.0, eos_token=None, seed=None, cache=False)` | 自回归采样最多 `max_tokens` 个新 token ID（`temperature=0` 为贪心；支持 `cache=True`）。 |
-| `save(path)` / `AnyGram.load(path, n_threads=32, unpack=False)` | 保存或零拷贝 `mmap` 加载 `.agm`（`ANYGRAM1`）；`unpack=True` 展开为内存平铺视图以获得更高打分吞吐。 |
-| `free()` / `with AnyGram.load(...) as lm:` | 显式释放底层 C++ 内存与 `mmap` 句柄（也支持上下文管理器自动释放）。 |
-| `order` / `vocab_size` / `global_discount` | 只读属性：训练阶数（`'inf'` 或整数）、词表大小、全局先验折扣三元组 $`(\bar{D}_1, \bar{D}_2, \bar{D}_3)`$。 |
+| `fit()` | 训练并返回模型本身。`compact=False` 直接构建平铺视图。 |
+| `score()` | 总比特数与 token 总数。 |
+| `scores()` | 每篇文档一个数组，逐词记录 $`-\log_2 P`$。 |
+| `ppl()` | 每个 token 的困惑度。 |
+| `bpb()` | 原文每字节的平均比特数。 |
+| `score_delete_words()` | 估计拆分各候选词对总损失的影响。 |
+| `next_probs()` | 给定前缀的下一词概率分布。 |
+| `generate()` | 只返回新生成的 token ID。 |
+| `save()` / `load()` | 保存模型或从 `.agm` 文件加载。 |
+| `free()` | 释放内存和文件映射，也可以使用 `with`。 |
+| `order` / `vocab_size` / `global_discount` | 训练阶数、词表大小与全局先验折扣。 |
+
+<details>
+<summary>查看完整方法签名与默认值</summary>
+
+```text
+fit(docs, vocab_size=None, compact=True)
+score(docs, order=None, loo=-1.0, cache=False)
+scores(docs, order=None, loo=-1.0, cache=False)
+ppl(docs, order=None, loo=-1.0, cache=False)
+bpb(docs, byte_lens, order=None, loo=-1.0, cache=False)
+score_delete_words(docs, splits, order=None, loo=1.0, cache=False)
+next_probs(prefix=(), order=None, cache=False)
+generate(prefix=(), max_tokens=64, order=None, temperature=1.0,
+         eos_token=None, seed=None, cache=False)
+save(path)
+AnyGram.load(path, n_threads=32, unpack=False)
+free()
+```
+
+</details>
 
 ## 2. 训练与打分
+
+下面的例子用字节作为 token。换成自己的分词器时，`vocab_size` 要覆盖训练集与测试集中的所有 ID；省略时默认为训练集最大 ID 加一。
 
 ```python
 from any_gram import AnyGram
 
-train_docs = [[10, 25, 300, 10, 25], [25, 300, 4000]]
-test_docs = [[10, 25, 300, 4000], [10, 9999]]
+train_docs = [list(b'abcabc'), list(b'abdc')]
+test_docs = [list(b'abcab'), list(b'abd')]
+train_byte_lens = [len(doc) for doc in train_docs]
+test_byte_lens = [len(doc) for doc in test_docs]
+lm = AnyGram(order='inf').fit(train_docs, vocab_size=256)
 
-# vocab_size 须覆盖训练与测试中的最大 token ID；不传时默认取训练集 max_id + 1
-lm = AnyGram(order='inf', n_threads=32).fit(train_docs, vocab_size=10000)
-
-# 一次训练，任意阶评测
-for n in (2, 3, 6, 12, 'inf'):
-    bpb = lm.bpb(test_docs, byte_lens=[24, 12], order=n)
+for n in (1, 2, 3, 6, 'inf'):
+    bpb = lm.bpb(test_docs, test_byte_lens, order=n)
     ppl = lm.ppl(test_docs, order=n)
     print(f'n={n}: BPB={bpb:.4f}, PPL={ppl:.2f}')
 
-# 获取总比特数与逐 token 比特数（-log2 P）
-bits, n_tokens = lm.score(test_docs, order=6)
-token_bits = lm.scores(test_docs)  # list[np.ndarray]，每篇文档一个 float64 数组，求和等于总 bits
-
-# 查询下一词精确概率分布 P(. | prefix)（返回 float64[V]，归一化，浮点求和误差约 1e-16）
-probs = lm.next_probs(prefix=[10, 25], order='inf')
-
-# 给定 prefix（可为空）自回归采样生成新 token
-gen = lm.generate(prefix=[10, 25], max_tokens=32, order='inf',
-                  temperature=0.8, eos_token=None, seed=42)
+bits, n_tokens = lm.score(test_docs)
+token_bits = lm.scores(test_docs)
 ```
+
+`order=None` 沿用训练阶数。无界模型可查询任意阶；有限阶模型只能查询不超过训练阶数的阶。
+
+- **BPB** 为 $`\text{bits} / \sum_i \text{byte_lens}_i`$。比较不同分词器时，应使用同一批原文的 UTF-8 字节数。
+- **PPL** 为 $`2^{\text{bits} / \text{n_tokens}}`$。它依赖分词方式，适合在固定分词器下比较模型。
+
+### 下一词预测与生成
+
+```python
+prefix = list(b'ab')
+probs = lm.next_probs(prefix)
+gen = lm.generate(prefix, max_tokens=32, temperature=0.8, seed=42)
+```
+
+`next_probs()` 返回长度为 `vocab_size` 的 `float64` 数组，概率之和为 1。
 
 `generate()` 的参数与特性：
 - `prefix`：上下文 token 序列，可为空 `()`（从文档首词分布 $`P_{\mathrm{emp}}`$ 起采样）；返回值仅包含新生成的 token ID 列表（若遇到 `eos_token` 则包含该 token 并提前停止）。
@@ -71,12 +115,8 @@ gen = lm.generate(prefix=[10, 25], max_tokens=32, order='inf',
 `score()`、`scores()`、`bpb()` 与 `ppl()` 均接受可选参数 `loo`，无需重训、也不增加任何 `.agm` 存盘开销（要求模型以 `order >= 2` 或 `'inf'` 训练）：
 
 ```python
-# 1. 100% 匹配文档级留一（loo=1：固定全局折扣下精确扣减匹配的训练文档；干净测试集上自动不扣减）
-train_loo_bpb = lm.bpb(train_docs, train_byte_lens, order='inf', loo=1)
-
-# 2. 未知测试集防污染打分（0 <= loo <= 1：如 0.5 拦截近重复，0 总是扣减最相近训练文档）
-eval_clean_bpb = lm.bpb(test_docs, test_byte_lens, order='inf', loo=0.5)
-eval_closest_bpb = lm.bpb(test_docs, test_byte_lens, order='inf', loo=0)
+train_bpb = lm.bpb(train_docs, train_byte_lens, loo=1)
+eval_bpb = lm.bpb(test_docs, test_byte_lens, loo=0.5)
 ```
 
 | `loo` 取值 | 适用场景 | 行为说明 |
@@ -86,73 +126,86 @@ eval_closest_bpb = lm.bpb(test_docs, test_byte_lens, order='inf', loo=0)
 | $`0 \lt \tau \lt 1`$（如 `0.5`） | 来源未知、可能混有近重复的测试集 | 计算待测文档 $`d`$ 与各训练文档 $`d'`$ 的**唯一匹配区间并集覆盖率** $`\mathrm{overlap}(d, d') \in [0, 1]`$；当最大覆盖率 $`\ge \tau`$ 时动态扣减最相近的训练文档 $`d^\ast`$，干净文档自动走标准打分。 |
 | `0` / `0.0` | 最严防污染探针 | 只要存在任意唯一叶子命中（$`\mathrm{overlap} \gt 0`$），**总是**扣减最相近的那篇训练文档 $`d^\ast`$。 |
 
+两点边界说明：(1) 所有频次、$`c^\ast`$ 与回退权重均精确动态扣减，仅全局折扣 $`\hat{D}_k`$ 固定为全语料估计值（若连折扣一起重估，差异为单篇文档长度占比 $`O(L_d / N)`$）；(2) 防污染模式每次至多扣减重合度最高的一篇训练文档，且依赖全语料唯一匹配（`occ == 1`）定位重合片段，数学细节见[算法文档 §5](algorithm.md#5-文档级留一法与防污染打分)。
+
+<details>
+<summary>300 MB 语料上的耗时与防污染效果</summary>
+
 300 MB 开源语料（32 线程，内存平铺视图 `compact=False`）上，`loo=1` 在训练集上吞吐达 **218 MB/s**（全量 300 MB 留一仅 1.38 s；64 线程达 **407 MB/s**）、在干净测试集上达 **580 MB/s**（基本追平关闭 LOO，干净中文/英文 BPB 变动均为 `0.0000`）；`loo=0.5` 在干净测试集上达 **498 MB/s**，可将 90%～100% 近重复污染样本拉回正常留出水平（98% 重合从 `0.3631` 恢复至 `1.6229`），干净中文 / 英文变动仅 `+0.002`～`+0.005`。
 
-两点边界说明：(1) 所有频次、$`c^\ast`$ 与回退权重均精确动态扣减，仅全局折扣 $`\hat{D}_k`$ 固定为全语料估计值（若连折扣一起重估，差异为单篇文档长度占比 $`O(L_d / N)`$）；(2) 防污染模式每次至多扣减重合度最高的一篇训练文档，且依赖全语料唯一匹配（`occ == 1`）定位重合片段，数学细节见[算法文档 §5](algorithm.md#5-单模型零重训文档级留一法loo与防污染打分)。
+</details>
 
-### 任意阶在线文档缓存（`cache`）
+### 在线文档缓存（`cache`）
 
-`score()`、`scores()`、`bpb()`、`ppl()`、`next_probs()`、`generate()` 与 `score_delete_words()` 均接受可选布尔参数 `cache: bool = False`（零额外超参），无需重新训练、不修改 `.agm` 文件，可直接用于任何已有模型与任意阶数（$`1 \le n \le \infty`$），并与 `loo` 及删词微扰完全正交：
+一篇文章初次提到的人名，或一段程序新定义的变量，往往很快就会再次出现。`cache=True` 让模型在预测下一个词时参考这篇文档里已经出现过的词和短语。**先预测，再更新；换篇即清空。**
 
 ```python
-# 开启零超参任意阶在线文档缓存（自动匹配查询阶数 order=1..inf）
-eval_bpb = lm.bpb(test_docs, test_byte_lens, order='inf', cache=True)
+base = lm.bpb(test_docs, test_byte_lens)
+adapted = lm.bpb(test_docs, test_byte_lens, cache=True)
+held_out = lm.bpb(train_docs, train_byte_lens, loo=1, cache=True)
 
-# 与留一法、精确分布、自回归采样及删词微扰自由组合
-loo_cache_bpb = lm.bpb(train_docs, train_byte_lens, order='inf', loo=1, cache=True)
-probs = lm.next_probs(prefix=[10, 25, 300], order='inf', cache=True)
-gen = lm.generate(prefix=[10, 25, 300], max_tokens=32, seed=42, cache=True)
-lg, rg, cc = lm.score_delete_words(train_docs, [(300, (10, 25))], order='inf', loo=1, cache=True)
+prefix = list(b'abcab')
+probs = lm.next_probs(prefix, cache=True)
+gen = lm.generate(prefix, max_tokens=32, seed=42, cache=True)
 ```
 
-开启后，当前文档的因果前文在 1 阶上通过 Dirichlet–Witten-Bell 后验预测（先验集中度 $`U_t / b(h)`$）融合全局 `AnyGram`，在 $`k = 2 \dots n`$ 阶上通过惰性在线后缀树（每 token 至多生长 1 个节点，严格 $`O(L)`$ 空间）逐层叠加文档内短语归纳，全程纯整数计数、严格归一。
+- **打分**：`score()`、`scores()`、`bpb()` 和 `ppl()` 默认关闭缓存。比较两组结果时，保持文档边界和 `cache` 设置一致。
+- **生成**：每次调用都从 `prefix` 开始。`generate()` 会把刚生成的词加入本次缓存，不保留到下次调用。
+- **留一**：`loo` 从训练统计中扣除匹配文档，缓存仍可使用正在打分的文档前文。两者都不改动模型文件。
 
-900 MB 混合语料（50k 词表，24 MB 留出集 = 8 MB 中文 + 8 MB 英文 + 8 MB 代码，32 线程平铺视图）实测：`cache=True` 在全阶显著降熵——$`n = 1`$ 由 `2.7138` 降至 **`2.2832`**（`-0.4305` / `-15.9%`，3,031 MB/s），$`n = 2`$ 由 `1.9705` 降至 **`1.5803`**（`-0.3902` / `-19.8%`，284 MB/s），$`n = 6`$ 由 `1.5801` 降至 **`1.3068`**（`-0.2733` / `-17.3%`，162 MB/s），$`n = \infty`$ 由 `1.5627` 降至 **`1.2914`**（`-0.2713` / `-17.4%`，151 MB/s；其中中文 `-0.2411`、英文 `-0.1691`、代码 `-0.4037`），详见[算法文档 §7](algorithm.md#7-任意阶在线文档缓存cache)与[性能基准](benchmarks.md)。
+缓存需要额外的打分时间。详见[缓存原理](algorithm.md#7-在线文档缓存cache)与[实测结果](benchmarks.md#在线文档缓存)。
+
+### 删词微扰
+
+如果把词表中的一个词拆成几个子词，总损失会怎样变化？`score_delete_words()` 可同时估计多个候选词的影响。下面分别把 `c` 拆为 `ab`、把 `d` 拆为 `abc`，仅用于演示 ID 的写法。
+
+```python
+splits = [(99, (97, 98)), (100, (97, 98, 99))]
+left, right, counts = lm.score_delete_words(train_docs, splits, cache=True)
+delete_loss = -(left + right)
+```
+
+`splits` 也可以是每行包含三个 ID 的二维数组。损失越小，越值得拆分。该方法默认 `loo=1.0`；它和留一打分都要求模型以 `order >= 2` 或 `'inf'` 训练。
 
 ### 大规模语料零拷贝输入
 
-对于数百 MB～数十 GB 的语料，推荐预先拼接为连续一维 `uint32` 或 `int32` token 数组（如 BytePiece `encode_batch_flat` 的直接输出）与 `uint32` 文档长度数组（支持 `numpy.memmap` 映射磁盘文件），零拷贝传入：
+`docs` 除了接受嵌套列表或二维 NumPy 数组，还接受 `(flat, lens)`。`flat` 是连续的一维 `uint32` 或 `int32` 数组，`lens` 是每篇文档的 token 数（`uint32`），不要与原文字节数混淆。
+
+下面的函数需要已加载的 BytePiece 分词器 `tok`。`compact=False` 可跳过紧凑编码，适合反复打分，之后仍可保存。
 
 ```python
-# BytePiece 示例：零拷贝编码后直接训练 any-gram
-from bytepiece import Tokenizer
-from any_gram import AnyGram
-
 def encode_flat(tok, texts):
     ids, offsets = tok.encode_batch_flat(texts, num_threads=32)
     return ids, (offsets[1:] - offsets[:-1]).astype('uint32')
 
-tok = Tokenizer('bytepiece.bpk')
-lm = AnyGram(order='inf', n_threads=32).fit(encode_flat(tok, train_texts),
-                                           vocab_size=tok.vocab_size)
-byte_lens = [len(t.encode('utf-8')) for t in eval_texts]
-print('BPB-inf:', lm.bpb(encode_flat(tok, eval_texts), byte_lens))
-```
 
-```python
-# 内存直建平铺视图（跳过紧凑编码，适合高频迭代；需要落盘时仍可直接 lm.save()）
-lm = AnyGram(order='inf', n_threads=32).fit(train_docs, vocab_size=10000, compact=False)
-
-# 任意 k >= 2 段替换的 LOO 删除微扰：支持 (w, u, v) 二维数组或 (w, (a_0, ..., a_{k-1})) 变长序列
-splits = [(300, (10, 25)), (4000, (10, 25, 300))]
-left_gain, right_gain, counts = lm.score_delete_words(train_docs, splits, order='inf', loo=1.0)
-deletion_loss = -(left_gain + right_gain)  # 越小（或越负）越值得删除该 token
+def evaluate(tok, train_texts, test_texts):
+    docs = encode_flat(tok, train_texts)
+    sizes = [len(text.encode('utf-8')) for text in test_texts]
+    with AnyGram().fit(docs, vocab_size=tok.vocab_size, compact=False) as model:
+        return model.bpb(encode_flat(tok, test_texts), sizes)
 ```
 
 ## 3. 模型保存与加载
 
 ```python
 lm.save('model.agm')
-with AnyGram.load('model.agm', n_threads=32) as lm2:
-    assert lm2.order == lm.order and lm2.vocab_size == lm.vocab_size
-lm3 = AnyGram.load('model.agm', n_threads=32, unpack=True)  # 内存充裕时展开为平铺数组，吞吐更高
+with AnyGram.load('model.agm') as restored:
+    assert restored.score(test_docs) == lm.score(test_docs)
 ```
 
-`.agm` 为单一二进制文件（`ANYGRAM1`），采用无损重复状态紧凑布局（仅存 `occ >= 2` 重复子自动机 + 原始语料流 + 闭式还原回退权重，体积约为平铺存储的 15%～20%，仅 12～17 B/token，打分结果与平铺逐位一致）。默认 `load()` 采用 `mmap` 只读零拷贝映射紧凑数组，无需解压，GB 级模型冷加载仅需数毫秒，多进程加载同一文件可共享物理内存，模型大于物理内存时亦可运行；若内存充裕且需要反复打分，可传 `unpack=True` 在加载时并行展开为平铺数组以获得最高吞吐（900 MB 模型 32 线程 `order='inf'` 实测：`unpack=False` 中/英/代码为 151 / 132 / 145 MB/s，`unpack=True` 提升至 **299 / 255 / 323 MB/s**，约 **2.0～2.4 倍**）。若训练时指定 `order='inf'`，加载后依然支持 `score(docs, order=n)` 查询任意有限阶。
+一个 `.agm` 文件保存完整索引，加载后可查询的阶数不变。两种加载方式的打分结果一致：
+
+| 加载方式 | 适用场景 | 中文 | 英文 | 代码 |
+| :--- | :--- | ---: | ---: | ---: |
+| `load(path)` | 按需映射，节省内存 | 151 | 132 | 145 |
+| `load(path, unpack=True)` | 内存充足，反复打分 | 299 | 255 | 323 |
+
+表中为 900 MB 模型的打分吞吐（MB/s，32 线程，`order='inf'`）。
 
 ### 内存占用与大规模语料
 
-无界模型（`order='inf'`）的索引与语料 token 数 $`N`$ 近似线性增长。构建引擎按语料规模自适应分档选择索引位宽，0 GB～5 TB 全程峰值内存平稳保持在 **37～42 B/token**；无损紧凑 `ANYGRAM1` 模型体积仅 **12.4～16.9 B/token**，单机可轻松支持数十～上百 GB 级语料：
+构建前可按 token 总数估算内存。下表各档实测峰值约为 **37～42 B/token**，模型文件约为 **12～17 B/token**。
 
 | 语料规模 | Token 数 | 峰值内存 | 模型体积 | 耗时 |
 | :--- | ---: | ---: | ---: | ---: |

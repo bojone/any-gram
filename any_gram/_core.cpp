@@ -1746,7 +1746,7 @@ struct AnyGramModel : ModelBase {
     struct MatchHit { size_t end; uint32_t cnt; int64_t last_end; };
     struct LeafHit { uint32_t i, l; size_t pos; };
 
-    // Zero-hyperparameter any-order online document cache (Dirichlet-Witten-Bell):
+    // Online document cache (Dirichlet-Witten-Bell):
     //   Level 1 (k = 1): P^(1)(w | h) = (U_t * P_AG(w | h) + b(h) * c_t(w)) / (U_t + b(h) * t).
     //   Levels k = 2..n (lazy O(L) online suffix trie, at most 1 new node per token):
     //     P^(k)(w | h) = ((1 + U_u) * P^(k-1)(w | h) + c_u(w)) / (1 + U_u + Z_u).

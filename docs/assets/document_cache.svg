@@ -1,0 +1,54 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="860" height="274" viewBox="0 0 860 274" role="img" aria-labelledby="title desc">
+  <title id="title">Online document cache · BPB at unbounded order</title>
+  <desc id="desc">With caching, BPB falls from 1.8094 to 1.5683 for Chinese, 1.6610 to 1.4919 for English, 1.2172 to 0.8135 for code and 1.5627 to 1.2914 overall.</desc>
+  <style>
+    text { font: 15px -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; font-variant-numeric: tabular-nums; fill: #374258; }
+    .paper { fill: #fafbfe; stroke: #dfe4ef; }
+    .grid { stroke: #dee4ed; }
+    .link { stroke: #ad9bdd; stroke-width: 4; }
+    .on { fill: #6542b7; font-weight: 650; }
+    .off { stroke: #576980; stroke-width: 2.6; fill: #fafbfe; }
+    .gain { fill: #10685e; font-weight: 650; text-anchor: end; }
+    .label { font-weight: 600; }
+    .axis text { fill: #64738a; font-size: 13px; text-anchor: middle; }
+    @media (prefers-color-scheme: dark) {
+      .paper { fill: #171c27; stroke: #333c51; }
+      text { fill: #e4e8f1; }
+      .grid { stroke: #343c51; }
+      .link { stroke: #8771bf; }
+      .on { fill: #c6adff; }
+      .off { fill: #171c27; stroke: #c7d2e5; }
+      .gain { fill: #67d7c3; }
+      .axis text { fill: #abb8ce; }
+    }
+  </style>
+  <rect class="paper" x=".5" y=".5" width="859" height="273" rx="12"/>
+  <text class="label" x="25" y="34">BPB-∞  ·  900 MB  /  50k</text>
+  <circle class="on" cx="441" cy="29" r="6"/><text x="455" y="34">Cache on</text>
+  <circle class="off" cx="564" cy="29" r="5.5"/><text x="578" y="34">Cache off</text>
+  <text class="gain" x="832" y="34">Reduction</text>
+  <path class="grid" d="M25 50H835 M176 61V228 M266 61V228 M356 61V228 M446 61V228 M536 61V228 M626 61V228 M716 61V228 M25 184H835"/>
+  <g class="axis" transform="translate(0 253)">
+    <text x="176">0.8</text><text x="266">1.0</text><text x="356">1.2</text><text x="446">1.4</text><text x="536">1.6</text><text x="626">1.8</text><text x="716">2.0</text>
+  </g>
+  <g transform="translate(0 80)">
+    <text class="label" x="25" y="5">Chinese</text><path class="link" d="M521.7 0H630.2"/>
+    <circle class="on" cx="521.7" r="6"/><text class="on" x="509" y="5" text-anchor="end">1.5683</text>
+    <circle class="off" cx="630.2" r="5.5"/><text x="643" y="5">1.8094</text><text class="gain" x="832" y="5">13.3%</text>
+  </g>
+  <g transform="translate(0 120)">
+    <text class="label" x="25" y="5">English</text><path class="link" d="M487.4 0H563.5"/>
+    <circle class="on" cx="487.4" r="6"/><text class="on" x="475" y="5" text-anchor="end">1.4919</text>
+    <circle class="off" cx="563.5" r="5.5"/><text x="576" y="5">1.6610</text><text class="gain" x="832" y="5">10.2%</text>
+  </g>
+  <g transform="translate(0 160)">
+    <text class="label" x="25" y="5">Code</text><path class="link" d="M182.1 0H363.7"/>
+    <circle class="on" cx="182.1" r="6"/><text class="on" x="170" y="5" text-anchor="end">0.8135</text>
+    <circle class="off" cx="363.7" r="5.5"/><text x="376" y="5">1.2172</text><text class="gain" x="832" y="5">33.2%</text>
+  </g>
+  <g transform="translate(0 209)">
+    <text class="label" x="25" y="5">Mixed</text><path class="link" d="M397.1 0H519.2"/>
+    <circle class="on" cx="397.1" r="6"/><text class="on" x="385" y="5" text-anchor="end">1.2914</text>
+    <circle class="off" cx="519.2" r="5.5"/><text x="532" y="5">1.5627</text><text class="gain" x="832" y="5">17.4%</text>
+  </g>
+</svg>

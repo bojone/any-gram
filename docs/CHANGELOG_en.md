@@ -1,35 +1,43 @@
-[Home](../README_en.md) · [Distinction](distinction_en.md) · [User Guide](guide_en.md) · [Algorithm](algorithm_en.md) · [Implementation](implementation_en.md) · [Benchmarks](benchmarks_en.md) · **Changelog** &nbsp;|&nbsp; [中文](CHANGELOG.md) / **English**
+[Home](../README_en.md) · [Guide](guide_en.md) · [Algorithm](algorithm_en.md) · [Implementation](implementation_en.md) · [Benchmarks](benchmarks_en.md) · [Comparison](distinction_en.md) · **Changelog** · [Tests](../tests/README_en.md) &nbsp;|&nbsp; [中文](CHANGELOG.md)
 
 # Changelog
 
-This file records any-gram releases starting from the initial release **`0.1.0`** (newest first). All future releases will be logged here.
-
----
-
 ## [0.1.4] - In Development
 
-### Added
-- **Zero-hyperparameter any-order online document cache (`cache: bool = False` on `score / scores / bpb / ppl / next_probs / generate / score_delete_words`; derivations in [algorithm_en.md](algorithm_en.md) Section 7)**:
-  - **Zero hyperparameters, zero `.agm` changes, backwards-compatible C ABI**: Works on any existing `.agm` model and preserves all existing C ABI symbols (adding `ag_score_cache`, `ag_next_probs_cache`, `ag_generate_cache`, `ag_score_delete_words_cache` with matching signatures) without adding extra `Cache` template instantiations;
-  - **Hierarchical Bayesian online suffix trie**: Order 1 applies a Dirichlet–Witten-Bell posterior predictive centered at global `AnyGram` with concentration $`U_t / b(h)`$; orders $`k = 2 \dots n`$ maintain an $`O(L)`$ LZ78-style lazy online suffix trie over the causal prefix (at most 1 new node per token, exact integer counts) via $`P^{(k)} = ((1 + U_u) P^{(k-1)} + c_u(w)) / (1 + U_u + Z_u)`$. Strictly normalized (`next_probs` sums to 1 within $`\lt 10^{-12}`$), unified across all orders ($`1 \le n \le \infty`$), and exact under `loo` (`loo=1.0` + `cache=True` matches leave-one-out retraining + `cache=True` to $`\lt 10^{-11}`$ under fixed discounts);
-  - **Cache-aware $`k \ge 2`$ deletion perturbation (`score_delete_words(..., cache=True)`)**: Combines left-side split-transition injection, right-side global SAM + local causal suffix-trie dual bridges, chain-weighted active-piece nonlinear hits (`C1`), and a single reverse prefix-length dilution suffix sum (`C2`), achieving $`r = 0.998 / 0.970 / 0.984 / 0.983`$ across `order = 1 / 2 / 4 / 'inf'` ($`\rho = 0.981`$ at $`n = \infty`$) against brute-force replace-and-refit on 1,500 mixed-domain documents;
-  - **900 MB measured impact** (50k vocab, 24 MB held-out = 8 MB ZH + 8 MB EN + 8 MB code, 32 threads, flat view): `cache=True` lowers BPB by **15.9%–19.8%** across every order—$`n = 1`$: `2.7138 → 2.2832` (`-0.4305`, 3,031 MB/s), $`n = 2`$: `1.9705 → 1.5803` (`-0.3902`, 284 MB/s), $`n = 6`$: `1.5801 → 1.3068` (`-0.2733`, 162 MB/s), $`n = \infty`$: `1.5627 → 1.2914` (`-0.2713`, 151 MB/s; ZH `-0.2411`, EN `-0.1691`, code `-0.4037`).
-- **Tests & docs**: Adds `test_prefix_cache` in `tests/test_any_gram.py` (exact pure-Python reference parity across orders, compact/mmap/unpack, `next_probs`/`generate`, exact LOO + cache parity, cache-aware `score_delete_words` backend parity & refit correlation, and `bool` validation; passes ASan + UBSan); adds zero-dependency `tests/check_docs.py` linter and normalizes GitHub MathJax syntax across all bilingual docs.
+**Online document cache** · Predict the next token using words and phrases already seen in the current document. Existing `.agm` files and C interfaces still work without retraining.
 
----
+- **Usage:** Scoring, generation, and deletion perturbation accept the boolean `cache` option. It defaults to `False` and can be combined with leave-one-out scoring.
+- **Results:** On 900 MB of training data with a 50k vocabulary and 24 MB held out, unbounded BPB fell from 1.5627 to **1.2914**. Throughput on 32 threads fell from 349 to 151 MB/s.
+- **Checks:** New tests cover a reference cache, leave-one-out refits, and deletion perturbation. `tests/check_docs.py` checks links and math in both languages.
+
+[Examples](guide_en.md#online-document-cache-cache) · [Derivation](algorithm_en.md#7-online-document-cache-cache) · [Full results](benchmarks_en.md#online-document-cache)
 
 ## [0.1.3] - 2026-12-16
 
-### Performance
-- **OS-backed large allocator and zero-copy contiguous `int32` token input (bit-equivalent; zero public API or `ANYGRAM1` changes)**:
-  - **OS-backed large allocator (`BigAlloc` / `BigVec`)**: Large build-time buffers and persistent `Vec<T>` storage ($`\ge 1`$ MiB per block) are allocated directly from the OS via `mmap` (Linux/macOS) or `VirtualAlloc` (Windows) and returned immediately to the kernel on deallocation instead of lingering in per-thread `malloc` arenas; on Linux, `madvise(MADV_HUGEPAGE)` enables Transparent Huge Pages (THP) to reduce TLB misses and page-fault overhead during large scans and suffix jumps;
-  - **Zero-copy contiguous `int32` token input**: Contiguous 1D/2D `int32` token arrays (such as the direct output of BytePiece `encode_batch_flat`) are viewed as `uint32` without copying, eliminating multi-GB copies on large corpora while `vocab_size` upper-bound checks strictly reject negative or out-of-range IDs;
-  - **Measured impact**: On 900 MB (`compact=False`), fit peak RSS drops from **6.82 GB to 5.83 GB (-14.5%)** and fit time from **5.78 s to 5.35 s (-7.4%)**; on 10 GB (2.06B tokens, 64 threads), default fit + save drops from **122.6 s to 114.0 s (-7.0%)** and flat fit from **110.7 s to 94.9 s (-14.2%)**; repeated fit/free cycles retain zero residual RSS, with bit-equivalent scores across all orders.
+**Build and input** · Large arrays use OS-backed allocation. Contiguous `int32` input no longer requires a copy. Public interfaces, file format, and scores are unchanged.
+
+| Measurement | Before | 0.1.3 | Reduction |
+| :--- | ---: | ---: | ---: |
+| 900 MB · peak RAM, flat fit | 6.82 GB | 5.83 GB | 14.5% |
+| 900 MB · flat fit | 5.78 s | 5.35 s | 7.4% |
+| 10 GB · fit and save | 122.6 s | 114.0 s | 7.0% |
+| 10 GB · flat fit | 110.7 s | 94.9 s | 14.2% |
+
+<details>
+<summary>Implementation and tests</summary>
+
+- **OS-backed large allocator (`BigAlloc` / `BigVec`)**: Large build-time buffers and persistent `Vec<T>` storage ($`\ge 1`$ MiB per block) are allocated directly from the OS via `mmap` (Linux/macOS) or `VirtualAlloc` (Windows) and returned immediately to the kernel on deallocation instead of lingering in per-thread `malloc` arenas; on Linux, `madvise(MADV_HUGEPAGE)` enables Transparent Huge Pages (THP) to reduce TLB misses and page-fault overhead during large scans and suffix jumps;
+- **Zero-copy contiguous `int32` token input**: Contiguous 1D/2D `int32` token arrays (such as the direct output of BytePiece `encode_batch_flat`) are viewed as `uint32` without copying, eliminating multi-GB copies on large corpora while `vocab_size` upper-bound checks strictly reject negative or out-of-range IDs;
 - **Docs & tests**: Adds measured `mmap` (`unpack=False`) vs `unpack=True` scoring throughput numbers (**2.0–2.4×** at 32T) to `docs/guide*.md` and documents large-array allocation + zero-copy input in `docs/implementation*.md`; adds contiguous `int32` zero-copy and negative-input rejection regression tests in `tests/test_any_gram.py`.
 
----
+</details>
 
 ## [0.1.2] - 2026-12-15
+
+Added flat-view fitting and deletion perturbation. Per-field index widths reduce peak memory on large corpora.
+
+<details>
+<summary>Full release notes</summary>
 
 ### Added
 - **In-memory flat view fit (`AnyGram.fit(..., compact=False)` / C API `ag_fit_trainer`)**: Fuses 32/64-byte cache-line-aligned `FlatNode` population directly into the backoff pass and immediately frees build-time arrays, skipping `tot_cs / gamma_cont` allocation and compact/`unpack()` roundtrips (~1.5 s at 32T / ~1.3 s at 64T on 300 MB); calling `save()` later still compacts in place to the standard `ANYGRAM1` format with zero format changes.
@@ -52,9 +60,14 @@ This file records any-gram releases starting from the initial release **`0.1.0`*
   - **Shared `score_step` & many-core scaling**: Extracts `score_step<Compact, LOO>` and reduces per-ancestor exclusion lookups from 5 to 2 (with lazy backoff-cache updates); raises the internal thread cap from `64` to `256`;
   - **Measured throughput**: On the 300 MB open corpus (32 threads, `unpack=True`), `loo=1` rises from **85–106 MB/s to 160–167 MB/s** on training documents (~1.8 s for a full 300 MB LOO pass) and **183–186 MB/s** on eval, while `loo=0.5` reaches **162–163 MB/s** on training and **174–176 MB/s** on eval; scaling the same corpus to 64 / 92 threads cuts the full 300 MB training LOO pass to **1.10 s (271.5 MB/s)** and **0.95 s (315.9 MB/s)** respectively. Adds adversarial same-length non-training and long duplicate/empty document regression tests (ASan + UBSan clean).
 
----
+</details>
 
 ## [0.1.1] - 2026-12-13
+
+Added document-level leave-one-out scoring and near-duplicate detection. Fixed rounding for single-token vocabularies.
+
+<details>
+<summary>Full release notes</summary>
 
 ### Added
 - **Zero-retrain document-level leave-one-out (LOO) & anti-contamination scoring (`loo` parameter on `score / scores / bpb / ppl`)**: Without changing the `.agm` index or adding a single byte of storage, a unified numeric `loo` argument (default `-1.0`; negative disables LOO, `[0, 1]` sets the overlap threshold; requires a model fitted with `order >= 2` or `'inf'`) serves both in-corpus cross-validation and contamination-aware evaluation of unknown test sets (derivations in [algorithm_en.md](algorithm_en.md) Section 5):
@@ -70,9 +83,14 @@ This file records any-gram releases starting from the initial release **`0.1.0`*
 - **Mathematical & code unification**: Explicitly defines $`D(0) = 0`$ for the discount function and unifies root-level ($`k = 0`$) unigram and higher-order transition $`c^\ast`$ lookups into a single `cstar_ext<LOO>` template; the single-file C++17 core is **2,882 lines** (~**707 KB** compiled).
 - **Tests & documentation**: Adds all-order machine-precision LOO parity checks, threshold monotonicity, 100% excerpt and near-duplicate contamination tests, invalid-input and $`V = 1`$ regressions (ASan + UBSan / TSan clean); bilingual docs updated with full derivations, API notes, and benchmarks.
 
----
+</details>
 
 ## [0.1.0] - 2026-12-12
+
+Initial release. One Shrinkage-MKN model supports orders from 1 to infinity, `.agm` storage, and autoregressive generation.
+
+<details>
+<summary>Full release notes</summary>
 
 ### Core Algorithm & Mathematical Model
 - **Strictly unified any-order Shrinkage-MKN**: One mathematical definition and one index support every order $`1 \le n \le \infty`$ (derivations in [algorithm_en.md](algorithm_en.md) Sections 1–2):
@@ -91,3 +109,5 @@ This file records any-gram releases starting from the initial release **`0.1.0`*
   - **96 MB / 300 MB / 900 MB open mixed corpora**: 900 MB (100k vocab) trains and saves in **7.2 s / 6.69 GB peak RSS** (**82× / 117×** faster than KenLM-6 probing / trie-q8 and **29×** faster than official infini-gram's SA indexer) with a **2.81 GB** model and **273–303 MB/s** 32-thread throughput; BPB-6 matches KenLM-6 within 0.01%–0.11%, while $`n = \infty`$ on the same index beats KenLM-6 across all six settings (**0.25%–1.31%** lower mixed BPB, **0.8%–4.4%** lower code BPB);
   - **10 GB / 30 GB scaling**: 10 GB mixed ZH/EN/code (2.06B tokens, 64 threads) builds in **2.1 min / 118.5 GB** with a **28.4 GB** model (`1.1820 / 1.1535` BPB-6 / BPB-inf); 30 GB WuDao Chinese (6.94B tokens, 64 threads) builds in **7.6 min / 390.6 GB** with a **109.8 GB** model (`1.3247 / 1.2786` BPB-6 / BPB-inf).
 - **Test suite, bilingual docs & cross-platform wheels**: Independent pure-Python brute-force enumeration parity (`< 1e-14`), 32/64-bit and compact/`mmap`/`unpack` roundtrip checks, long-document parallel sorting, depth->512 HLD fallback, and ASan + UBSan / TSan verification; full bilingual documentation and `cibuildwheel` Linux / macOS / Windows wheels with automated PyPI publishing.
+
+</details>

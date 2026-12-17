@@ -1,20 +1,18 @@
-[Home](../README_en.md) · [Distinction](distinction_en.md) · [User Guide](guide_en.md) · [Algorithm](algorithm_en.md) · **Implementation** · [Benchmarks](benchmarks_en.md) · [Changelog](CHANGELOG_en.md) &nbsp;|&nbsp; [中文](implementation.md) / **English**
+[Home](../README_en.md) · [Guide](guide_en.md) · [Algorithm](algorithm_en.md) · **Implementation** · [Benchmarks](benchmarks_en.md) · [Comparison](distinction_en.md) · [Changelog](CHANGELOG_en.md) · [Tests](../tests/README_en.md) &nbsp;|&nbsp; [中文](implementation.md)
 
 # Implementation Walkthrough
 
-This document maps each subsystem of `any-gram` directly to the source code (`any_gram/_core.cpp`, 4,402 lines; `any_gram/core.py`, 382 lines; `any_gram/_binding.py`, 143 lines), covering key engineering details and edge cases. For mathematical derivations, see [Algorithm & Mathematical Principles](algorithm_en.md).
-
----
+A call to `fit()` or `score()` passes through the Python API, the C bindings, and the C++ engine. The source files below follow that path. For the derivations, see [Algorithm](algorithm_en.md).
 
 ## 1. Module Map & Core Primitives
 
-`any-gram` has zero third-party C++ dependencies and depends only on `numpy` at runtime:
+| Source | Entry point | Responsibility |
+| :--- | :--- | :--- |
+| [`core.py`](../any_gram/core.py) | `AnyGram` | Validate arguments, prepare inputs, and manage resources. |
+| [`_binding.py`](../any_gram/_binding.py) | `ctypes` | Load the matching shared library or compile it from source. |
+| [`_core.cpp`](../any_gram/_core.cpp) | `AG_API` | Expose construction, scoring, sampling, and storage via a C interface. |
 
-- `any_gram/_core.cpp`: Complete C++17 engine covering indexing, discount estimation, scoring, probability lookup, sampling, compaction, and binary I/O, exporting a pure C ABI via `AG_API` (`__declspec(dllexport)` on Windows, `visibility("default")` on POSIX).
-- `any_gram/_binding.py`: Thin `ctypes` loader preferring the ABI-matched prebuilt `_core{EXT_SUFFIX}` extension via `sysconfig.get_config_var('EXT_SUFFIX')`, with automatic fallback compilation (`g++`/`clang++`/`cl`) to a writable directory or temp directory (cleaning up partial outputs on failure).
-- `any_gram/core.py`: Thin Python front end (`AnyGram`) handling argument normalization, defensive validation, and resource lifetime.
-
-Core reusable building blocks inside `_core.cpp`:
+### Shared components
 
 | Primitive | Purpose & Details |
 | :--- | :--- |
@@ -27,25 +25,35 @@ Core reusable building blocks inside `_core.cpp`:
 | `CompactCSR` | One exact 64-bit base `blk_off` per 256 states + `uint16_t` local offsets (~2.03 B/state); rare blocks spanning $`\ge 65536`$ edges set a bit in `heavy_blk` and store 257 exact 64-bit offsets in `heavy_off`. |
 | `FlatNode<IdxT>` | Cache-line-aligned AoS state for `unpack=True`: `alignas(32/64)` packing `edge_begin / link / len / occ / tot_cs / cstar / gamma` (`static_assert` enforces 32 B for 32-bit, 64 B for 64-bit), collapsing 5–7 array misses per hop into 1 cache line. |
 
----
+## 2. Index layout
 
-## 2. Index Representation (`SAM<IdxT>` & `AnyGramModel<IdxT>`)
+### 2.1 Per-field widths
 
-- **Smooth 4-tier per-field index widths + 5-byte `U40`**: `fit_dispatch` decouples build arrays by actual value range into position/length/count `PosT` (`sa / isa / lcp / bwt_pos / st_len / st_occ / st_tot`), repeated-state ID `StateT` (`leaf_parent / st_link`), and edge offset `EdgeT` (`st_ehd`), replacing monolithic 8-byte `uint64_t` arrays above 32 bits with byte-aligned 5-byte unsigned 40-bit integers `struct U40` (`sizeof == 5, alignof == 1`, zero word-tearing races under parallel scatter writes, covering up to $`2^{40} \approx 1.1 \times 10^{12}`$):
-  - Tier 0 ($`M \lt 2^{31} - 64`$, 0–10 GB): `IdxT=u32, PosT=u32, StateT=u32, EdgeT=u32` (**37.0 B/token** on 10 GB; auto-fallback on `E_rep` overflow);
-  - Tier 1 ($`M \lt 2^{32} - 64`$, 10–20 GB): `IdxT=u64, PosT=u32, StateT=u32, EdgeT=U40` (**38.2 B/token** on 10 GB, only +3.2% across 10 GB);
-  - Tier 2 ($`M \ge 2^{32} - 64`$ and $`S_{\mathrm{rep}} \lt 2^{32} - 1`$, 20–60 GB): `IdxT=u64, PosT=U40, StateT=u32, EdgeT=U40` (**38.5 B/token** on 30 GB; **39.7 B/token** on 10 GB);
-  - Tier 3 ($`S_{\mathrm{rep}} \ge 2^{32} - 1`$, 60 GB–5 TB): `IdxT=u64, PosT=U40, StateT=U40, EdgeT=U40` (**40.3 B/token** on 30 GB; **41.6 B/token** on 10 GB, flat up to 5 TB).
-  `compact_from` encodes `ANYGRAM1` directly from these narrow build arrays without materializing 8-byte intermediates, keeping the binary format 100% unchanged (header `flags` bit 0 records `IdxT` width).
+`fit_dispatch` selects separate widths for positions and counts (`PosT`), repeated-state IDs (`StateT`), and edge offsets (`EdgeT`). `U40` stores an unsigned integer in five bytes, so crossing a limit in one field does not force every array to 64 bits.
+
+Here $`M`$ is the length of the stream including separators, and $`S_{\mathrm{rep}}`$ counts repeated states. Use the first tier that fits. The last column uses the same 10 GB corpus throughout.
+
+| Tier | Condition | `IdxT` | `PosT` | `StateT` | `EdgeT` | B/token |
+| :--- | :--- | ---: | ---: | ---: | ---: | ---: |
+| 0 | $`M \lt 2^{31}-64`$ | 32 | 32 | 32 | 32 | 37.0 |
+| 1 | $`M \lt 2^{32}-64`$ | 64 | 32 | 32 | 40 | 38.2 |
+| 2 | $`S_{\mathrm{rep}} \lt 2^{32}-1`$ | 64 | 40 | 32 | 40 | 39.7 |
+| 3 | Otherwise | 64 | 40 | 40 | 40 | 41.6 |
+
+The builder promotes tier 0 if edge offsets overflow. On 30 GB, tiers 2 and 3 peaked at 38.5 and 40.3 B/token. `compact_from` writes `ANYGRAM1` directly from build arrays; the low bit of `flags` records the `IdxT` width.
+
+### 2.2 States and transitions
+
 - **Packed edges & vocab cap $`V \lt 2^{23}`$**: `SAM<IdxT>` packs each edge as `(uint64_t(w) << TOK_SHIFT) | uint64_t(dst)` with `TOK_SHIFT = 32` (32-bit) or `40` (64-bit, supporting up to $`2^{40}`$ states and leaving 24 high bits for token IDs + `SEP = V`, hence $`V \lt 2^{23}`$ ≈ 8.38M). Sorting `uint64_t` orders edges by token directly; lookups scan linearly for out-degree $`\le 8`$ and binary-search above.
 - **Repeat-only sub-automaton (`S_rep`) + raw stream (`corpus`)**: ~77% of full SAM states are `occ == 1` unique prefixes. `AnyGramModel` **never materializes unique-prefix states**, keeping only root `0` and repeated states `1..S_rep-1` (~23% of states, ~53% of edges). Edges targeting a unique prefix at position `pos` encode target `S_rep + pos`, paired with the raw stream `corpus = SEP doc_0 SEP ... SEP` (`uint16_t` when $`V \lt 65535`$, `uint32_t` otherwise).
 - **Per-state stats & closed-form backoff weights**: `len`, `occ`, `cstar`, and `tot_cs` live only on `S_rep` as `SparseU8`; `deg_non_sep(v)` and `eff_count(v) = occ(v) - occ_any(sep_dst(v))` are computed inline in $`O(1)`$ (since `SEP = V` is the largest ID, any `SEP` edge is always the last edge `ee - 1`). ~84% of `gamma_cont` values match the exact closed form `closed_gamma(tot, deg, D)` ($`D_{L+1,1}`$ when `tot == deg`, or $`D_{L+1}(\mathrm{tot})/\mathrm{tot}`$ when `deg == 1`); `compact()` checks bit-equality and stores only the ~16% exceptions via `RankBits gamma_idx` + `gamma_vals`.
+
+### 2.3 Discounts, caches, and views
+
 - **Discount table & interval-product cache**: `D_glob[3]` and trimmed variable-length `D_cont` (index `k - 2` = order `k`, final row = `D_glob`; trailing rows equal to `D_glob` are popped so high-order lookups stay in L1 cache—e.g. only 5 rows on 10 GB). `prepare_products()` rebuilds 32-entry block-local `prefix_products` and `long double` `prefix_logs` on fit/load (not serialized), giving $`O(1)`$ underflow-safe `interval_product(a, b)`.
 - **Lazy finite-order top cache**: `top_idx` (`RankBits`), `top_vals`, and `D_top[3]` are not serialized and are built on demand by `prepare_top(q_order)` over `S_rep` on first finite-order query.
 - **OS-backed large allocations & zero-copy input**: Large build-time buffers and persistent `Vec<T>` storage (`BigVec`, blocks $`\ge 1`$ MiB) are allocated directly from the OS via `mmap` (Linux/macOS) or `VirtualAlloc` (Windows) and returned immediately to the kernel on deallocation instead of lingering in per-thread `malloc` arenas; on Linux, `madvise(MADV_HUGEPAGE)` enables Transparent Huge Pages (THP) to reduce TLB misses and page-fault overhead during large scans and suffix jumps. Contiguous `int32` token arrays (such as the direct output of BytePiece `encode_batch_flat`) are viewed as `uint32` without copying, while `vocab_size` upper-bound checks strictly reject negative or out-of-range IDs.
 - **Compile-time `View<Compact>`**: `Compact = true` reads succinct `mmap` containers, `Compact = false` reads `FlatNode` arrays—one unified implementation across scoring, `next_probs`, and `generate` with zero runtime layout branches.
-
----
 
 ## 3. Build Pipeline (`ag_fit` → `fit_impl`)
 
@@ -53,34 +61,62 @@ Core reusable building blocks inside `_core.cpp`:
 
 `fit_impl<IdxT>` validates all `tokens[i] < vocab_size` in parallel. For `order == 1` or empty corpora (`N + n_docs == 0`), `init_trivial()` creates a single-root placeholder and runs `compact()` so persistence stays uniform. Otherwise five stages run:
 
-1. **Reversed stream & parallel SA + Kasai LCP (`parallel_sa_lcp`)**:
-   - Build reversed stream $`T^R`$ in parallel across documents (values shifted by `+1`, padded with eight `0` sentinels; stored as `uint16_t` when $`V \lt 65535`$ to halve memory, else `uint32_t`).
-   - Run `parallel_bucket_sort` for 1-gram buckets, split oversized 1-gram buckets ($`\gt \max(2^{18}, M / P)`$) in parallel by their 2nd token to eliminate many-core stragglers, then refine tasks largest-first via lock-free work stealing with **5-token** (`uint16_t`: 4 tokens packed into `uint64_t`) or **3-token** (`uint32_t`: 2 tokens) sorting, resolving ties $`\le 64`$ up to depth 32 via `cmp32`.
-   - Split residual ties into `large` (`> 64`, single-block stealing) and `small` (`<= 64`, 512-batched stealing to eliminate atomic contention) for $`O(M \log M)`$ parallel prefix doubling: 2-item direct compare, stack insertion sort for $`\le 16`$, and `isa` updates only on split sub-blocks. Record `rank_of_last = isa[M - 1]`, compute `lcp` in parallel via Kasai in $`O(M / P)`$, and release `isa`.
-2. **Zero-coupling parallel reversed suffix tree (`build_suffix_tree`)**:
-   - Every 1-gram bucket boundary `b_off[b]` strictly has `lcp[b_off[b]] == 0`, decomposing $`\mathrm{ST}(T^R)`$ below root `0` into disjoint subtrees. Consecutive 1-gram buckets are greedily grouped into ~`2 * nt` balanced ranges; worker threads run independent monotonic stacks (reserving `(hi - lo) / 3 + 16`, tracking exact tree `max_depth`), release `lcp`, and copy results with global ID offsets into `st_link / st_len / st_occ / st_cstar` and `leaf_parent` while freeing local chunks.
-3. **BWT bucketing & parallel virtual-tree Weiner links (`build_weiner_links`)**:
-   - Run `parallel_bucket_sort` by right-extension token $`w = T^R[\mathrm{SA}_R[i] - 1] - 1`$ to build `bwt_off / bwt_pos`, then release $`T^R`$.
-   - Natural corpora have average $`\mathrm{ST}(T^R)`$ depth ~3.5–4.5 (max ~150–220). Whenever `max_depth <= 512`, HLD is skipped in favor of a zero-memory 3-line direct-climb `lca(u, v)`; pathological deep trees (`max_depth > 512`) automatically invoke `build_hld` (`group_by_key` + BFS + heavy chains) for strict $`O(\log S_{\mathrm{rep}})`$ worst-case bounds.
-   - Process non-empty token buckets largest-first in two lock-free passes: Pass 1 (`need_dst = false`) counts degrees skipping all `lf_of` and target `lca` calls; after prefix-summing `edge_head`, Pass 2 (`need_dst = true`) scatters packed edges via `ISA`-free LF mapping and releases `bwt_pos`. `parallel_dynamic` sorts per-state edges (`<= 32` insertion sort, else `std::sort`), and `b_off` populates `root_trans`.
-4. **Full-order discounts, raw corpus, backoff weights & 1st-order base (`estimate_discounts`)**:
-   - `estimate_discounts` accumulates full-order $`c^\ast`$ histograms in parallel over `S_rep` and `(sa, leaf_parent)`: orders `< hot` (`hot = 256`) use thread-local counters while longer orders use shared atomics; suffix differences recover singleton counts `n[0]`, followed by `D_glob`, shrinkage + suffix-minimum `D_cont`, interval-product caches, and **immediate release of `sa` and `leaf_parent`** (reclaiming peak memory before allocating `corpus` or `FlatNode`).
-   - Write `corpus16` / `corpus32` in parallel across documents; build `p_emp` and `p1` from `root_trans`; then compute `tot_cs` and `gamma_cont` in one parallel pass over `S_rep` (when `compact=False`, fuse directly into `FlatNode` writes and immediately release `link/len/occ/edge_head/cstar`, eliminating `tot_cs / gamma_cont` allocation and the second copy pass).
-5. **In-place compaction (`compact()`)**:
-   - Build `gamma_idx / gamma_vals`, adaptive 32-bit `link32` / `root32` (`build_slim32`), four `SparseU8` tables, and `CompactCSR`. When $`V \lt 65535`$ and $`S_{\mathrm{rep}} + M \le 2^{32}`$, `pack_edges6` packs 6-byte edges forward in place within the 8-byte `edge_td` buffer (reclaiming tail pages via `madvise(MADV_DONTNEED)` on Linux), releasing all wide build arrays.
+### 3.1 Reversed stream & parallel SA + Kasai LCP (`parallel_sa_lcp`)
 
----
+- Build reversed stream $`T^R`$ in parallel across documents (values shifted by `+1`, padded with eight `0` sentinels; stored as `uint16_t` when $`V \lt 65535`$ to halve memory, else `uint32_t`).
+- Run `parallel_bucket_sort` for 1-gram buckets, split oversized 1-gram buckets ($`\gt \max(2^{18}, M / P)`$) in parallel by their 2nd token to eliminate many-core stragglers, then refine tasks largest-first via lock-free work stealing with **5-token** (`uint16_t`: 4 tokens packed into `uint64_t`) or **3-token** (`uint32_t`: 2 tokens) sorting, resolving ties $`\le 64`$ up to depth 32 via `cmp32`.
+- Split residual ties into `large` (`> 64`, single-block stealing) and `small` (`<= 64`, 512-batched stealing to eliminate atomic contention) for $`O(M \log M)`$ parallel prefix doubling: 2-item direct compare, stack insertion sort for $`\le 16`$, and `isa` updates only on split sub-blocks. Record `rank_of_last = isa[M - 1]`, compute `lcp` in parallel via Kasai in $`O(M / P)`$, and release `isa`.
+
+### 3.2 Zero-coupling parallel reversed suffix tree (`build_suffix_tree`)
+
+- Every 1-gram bucket boundary `b_off[b]` strictly has `lcp[b_off[b]] == 0`, decomposing $`\mathrm{ST}(T^R)`$ below root `0` into disjoint subtrees. Consecutive 1-gram buckets are greedily grouped into ~`2 * nt` balanced ranges; worker threads run independent monotonic stacks (reserving `(hi - lo) / 3 + 16`, tracking exact tree `max_depth`), release `lcp`, and copy results with global ID offsets into `st_link / st_len / st_occ / st_cstar` and `leaf_parent` while freeing local chunks.
+
+### 3.3 BWT bucketing & parallel virtual-tree Weiner links (`build_weiner_links`)
+
+- Run `parallel_bucket_sort` by right-extension token $`w = T^R[\mathrm{SA}_R[i] - 1] - 1`$ to build `bwt_off / bwt_pos`, then release $`T^R`$.
+- Natural corpora have average $`\mathrm{ST}(T^R)`$ depth ~3.5–4.5 (max ~150–220). Whenever `max_depth <= 512`, HLD is skipped in favor of a zero-memory 3-line direct-climb `lca(u, v)`; pathological deep trees (`max_depth > 512`) automatically invoke `build_hld` (`group_by_key` + BFS + heavy chains) for strict $`O(\log S_{\mathrm{rep}})`$ worst-case bounds.
+- Process non-empty token buckets largest-first in two lock-free passes: Pass 1 (`need_dst = false`) counts degrees skipping all `lf_of` and target `lca` calls; after prefix-summing `edge_head`, Pass 2 (`need_dst = true`) scatters packed edges via `ISA`-free LF mapping and releases `bwt_pos`. `parallel_dynamic` sorts per-state edges (`<= 32` insertion sort, else `std::sort`), and `b_off` populates `root_trans`.
+
+### 3.4 Full-order discounts, raw corpus, backoff weights & 1st-order base (`estimate_discounts`)
+
+- `estimate_discounts` accumulates full-order $`c^\ast`$ histograms in parallel over `S_rep` and `(sa, leaf_parent)`: orders `< hot` (`hot = 256`) use thread-local counters while longer orders use shared atomics; suffix differences recover singleton counts `n[0]`, followed by `D_glob`, shrinkage + suffix-minimum `D_cont`, interval-product caches, and **immediate release of `sa` and `leaf_parent`** (reclaiming peak memory before allocating `corpus` or `FlatNode`).
+- Write `corpus16` / `corpus32` in parallel across documents; build `p_emp` and `p1` from `root_trans`; then compute `tot_cs` and `gamma_cont` in one parallel pass over `S_rep` (when `compact=False`, fuse directly into `FlatNode` writes and immediately release `link/len/occ/edge_head/cstar`, eliminating `tot_cs / gamma_cont` allocation and the second copy pass).
+
+### 3.5 In-place compaction (`compact()`)
+
+- Build `gamma_idx / gamma_vals`, adaptive 32-bit `link32` / `root32` (`build_slim32`), four `SparseU8` tables, and `CompactCSR`. When $`V \lt 65535`$ and $`S_{\mathrm{rep}} + M \le 2^{32}`$, `pack_edges6` packs 6-byte edges forward in place within the 8-byte `edge_td` buffer (reclaiming tail pages via `madvise(MADV_DONTNEED)` on Linux), releasing all wide build arrays.
 
 ## 4. Streaming Scoring, Next-Token Probabilities & Sampling
+
+### 4.1 State transitions and batch scoring
 
 - **Shared state machine `Cursor`**: Tracks `(v_rep, l_rep, in_leaf, leaf_pos, l)` with inline `leaf_next`, `apply_hits`, and `advance`, shared across `score_impl`, `fill_next_probs`, and `sample_impl`. On a unique leaf, advancing checks `corpus[leaf_pos + 1] == w`; mismatching falls straight back to `v_rep`.
 - **Batch scoring (`ag_score` → `score_impl`)**: Documents are sorted longest-first, scored via `parallel_dynamic` (blocks of 8, or 4 under LOO), and reduced deterministically in document order. Walking `S_rep` ancestors calls **`trans(cur, w)` at most once per ancestor**—combining maximal `cstar`, non-maximal `interval_product`, and recording the first any-edge and repeat-edge hits into `Hit{dst, rep, len, rep_len}` while prefetching the next `FlatNode`—then advances via `st.apply_hits(...)` with zero duplicate edge lookups.
 - **Lazy finite-order preparation (`prepare_top_impl`)**: `resolve_query_order` validates the query order and triggers `prepare_top(order)`. It scans `S_rep` only, recovers exact raw singletons via $`n_1^{\mathrm{raw}}(n) = (M - n + 1) - \sum \mathrm{occ}[v]`$ to compute `D_top`, and populates sparse `top_vals` indexed by `RankBits top_idx` for repeated states covering length `order - 1`.
-- **Zero-retrain document-level LOO & anti-contamination scoring (`ag_score_loo` → `score_impl` → `score_doc<Compact, LOO>` / `score_step<Compact, LOO>`)**: Standard and LOO scoring share one templated per-token routine `score_step<Compact, LOO>` and `Cursor::apply_hits<Compact, LOO>`; `if constexpr` compiles `LOO=false` down to the zero-overhead native hot loop. On first LOO call, `loo_total_tokens` and `loo_tot_c1` are computed lazily once (zero `.agm` format change). Each worker thread reuses one `ExclTable` across documents (unified open-addressing `FlatMap<K>` replacing per-document `std::unordered_map` allocations, POD `ExclNode`s with an inlined first continuation edge `tok0 / cnt0`, and a flat `std::vector<ExclEdge>` overflow pool): when parallel slice verification confirms the query matches the stored training stream `SEP · d_0 · SEP · ... · SEP`, per-document lookups are skipped and prefix uniqueness (`leaf_from`) is derived once from lexicographically adjacent document LCPs; otherwise `find_exact_doc` tests exact `SEP · d · SEP` membership (recording `leaf_from`), falling back to `find_matched_doc` which maintains one `last_end` per candidate document to accumulate unique-span union coverage `[i - st.l + 1, i]` in $`O(1)`$/step and deducts the top document iff `best.cnt > 0 && best.cnt >= threshold * L`. `build_excl_table` records only each position's representative state `st.v_rep` and merges counts and outgoing edges bottom-up in $`O(|T|)`$ via Kahn topological order on the induced suffix-link tree (also propagating `eff_e` and `d_cstar` directly along cached local `parent[vi]` indices). The scoring loop probes the exclusion map once per ancestor, filters dead states via `alive_dst` / `cstar_at`, and lazily updates backoff weights via `ensure_cont_cache` / `top_gamma_loo` (with `disc_of(0) = 0`). On 300 MB (32 threads, `compact=False`), `loo=1` reaches **218 MB/s** on training documents (1.38 s for a full 300 MB LOO pass; **407 MB/s** at 64 threads) and **580 MB/s** on clean eval (matching non-LOO), while `loo=0.5` reaches **498 MB/s** on clean eval. Out-of-vocabulary tokens set an independent `std::atomic<int> bad_tok` flag (never overloading negative `doc_bits` sentinels), and per-token bits are floored at `0.0` so 1-ulp overshoot (`p = 1 + ulp` on $`V = 1`$ corpora) never yields negative bits.
-- **Exact distribution & autoregressive sampling (`ag_next_probs` / `ag_generate` → `sample_impl`)**: Unified behind a single virtual `ModelBase::sample` and `sample_impl`. After advancing `prefix`, `out_probs != nullptr` calls `fill_next_probs` (accumulating non-`SEP` edges along the suffix chain onto `prod * p1[w]`) for a normalized `float64[V]` (summing to 1 within ~$`10^{-16}`$ floating-point rounding); otherwise it generates up to `max_tokens` supporting greedy (`temperature=0`), exact (`temperature=1`), or numerically stable `pow(p / pmax, 1/T)` sampling with a deterministic `SplitMix64` PRNG, stopping early on `eos_token`.
-- **Zero-hyperparameter any-order online document cache (`PrefixCache`, C API `ag_score_cache` / `ag_next_probs_cache` / `ag_generate_cache` / `ag_score_delete_words_cache`)**: Each worker thread reuses one L1/L2-resident `PrefixCache` combining an exact integer order-1 `FlatMap<uint32_t, 1024>` with an injective `(parent << 24) | tok` lazy online suffix trie (at most 1 new node per token, strictly $`O(L)`$ memory). `score_step<Compact, LOO, RecordTail>` (with optional outputs packed into `StepOut`) reuses the exact backoff mass `prod` via `pc->mix_and_update` (single `pc == nullptr` check when disabled, zero extra template instantiations); `fill_next_probs` passes `prod` via `out_prod` and `pc.mix_probs` applies a single backward scaling pass in $`O(V)`$ for exact `next_probs / generate`; `score_delete_words_impl<Compact, LOO>` reuses `PrefixCache` (left split-transition injection, inline causal local trie bridge, active-piece pool `active_head / active_pool`, and a single reverse length-dilution suffix sum) in $`O(L)`$. All existing C ABI symbols remain unchanged.
 
----
+### 4.2 Document-level leave-one-out
+
+Ordinary and leave-one-out scoring share `score_step`. The latter builds a temporary exclusion table for each document without modifying the shared index.
+
+1. **Locate the document.** `find_exact_doc` tries a full match. Otherwise, `find_matched_doc` selects a candidate by unique-span coverage. An exact match to the training stream skips individual lookups.
+2. **Aggregate counts.** `build_excl_table` records each position’s representative state and propagates deductions up suffix links. Each thread reuses one `ExclTable`.
+3. **Score.** `alive_dst` and `cstar_at` filter invalid states. `ensure_cont_cache` and `top_gamma_loo` adjust backoff weights on demand.
+
+### 4.3 Next-token probabilities and sampling
+
+**Exact distribution & autoregressive sampling (`ag_next_probs` / `ag_generate` → `sample_impl`)**: Unified behind a single virtual `ModelBase::sample` and `sample_impl`. After advancing `prefix`, `out_probs != nullptr` calls `fill_next_probs` (accumulating non-`SEP` edges along the suffix chain onto `prod * p1[w]`) for a normalized `float64[V]` (summing to 1 within ~$`10^{-16}`$ floating-point rounding); otherwise it generates up to `max_tokens` supporting greedy (`temperature=0`), exact (`temperature=1`), or numerically stable `pow(p / pmax, 1/T)` sampling with a deterministic `SplitMix64` PRNG, stopping early on `eos_token`.
+
+### 4.4 Online document cache
+
+Each thread reuses a `PrefixCache`. At each document boundary, `reset()` clears counts but keeps the allocated storage. `uni_idx` locates token counts, `trie_edge` maps `(parent << 24) | tok` to a context, and `foll` holds follower counts for each node.
+
+| Operation | Entry point | Key step |
+| :--- | :--- | :--- |
+| Scoring | `mix_and_update` | Mix probabilities using backoff mass `prod` from `score_step`, then update counts. |
+| Distribution and generation | `mix_probs` | Combine scale factors in reverse and add local counts to the vocabulary distribution. |
+| Deletion perturbation | `query_only` / `update_only` | Separate queries from updates so candidates share the same prefix. |
+
+The C entry points are `ag_score_cache`, `ag_next_probs_cache`, `ag_generate_cache`, and `ag_score_delete_words_cache`. See [Algorithm §7](algorithm_en.md#7-online-document-cache-cache).
 
 ## 5. Single-File Binary Format (`ANYGRAM1`) & Zero-Copy `mmap`
 
@@ -99,7 +135,7 @@ An `.agm` file consists of a **64-byte fixed header** followed by **27 length-pr
 | `56..59` | `uint32_t` | `flags` | Bit 0: `0` = 32-bit index (`uint32_t`), `1` = 64-bit index (`uint64_t`) |
 | `60..63` | `uint32_t` | `reserved` | Reserved (must be `0`) |
 
-### 5.2 Blob Sequence (27 Blobs, Each Preceded by `uint64_t count` and Zero-Padded to 8 Bytes)
+### 5.2 Data blocks
 
 | # | Blob | Element Width | Description |
 | ---: | :--- | :--- | :--- |
@@ -125,16 +161,12 @@ An `.agm` file consists of a **64-byte fixed header** followed by **27 length-pr
 - **`unpack=True`, `fit(..., compact=False)` & re-save**: `unpack()` expands `S_rep` in parallel into cache-line-aligned `FlatNode` structs + 8-byte edges + owned `corpus / p_emp / p1 / D_cont`, releasing all compact containers and closing `mmap`; `fit(..., compact=False)` (C API `ag_fit_trainer`) fuses `FlatNode` population directly into the backoff pass and immediately frees build-time arrays, skipping `tot_cs / gamma_cont` and compact/unpack roundtrips. A subsequent `save()` compacts directly from `FlatNode` in place into the standard `ANYGRAM1` layout with zero full-table copy.
 - **General $`k \ge 2`$ deletion perturbation (`score_delete_words_impl`)**: Reuses shared `detect_own_corpus` (parallel first-token bucketing + neighbor-LCP `doc_leaf_from`), compile-time-gated `score_step<Compact, LOO, RecordTail>` exact tail folding `tail_p` and shift-1 right-side upper-segment cache `Up1Slot` (zero instructions in standard scoring when `RecordTail=false`; covers `order='inf'` and `2..9`, sparsely populated via `up_lim` to eliminate repeated downstream upper walks), and precomputed candidate suffix states `suf_dst`. Left $`k`$-step conditional predictions (`del_score_step`, with cross-step `AncCache` caching `cw / par_cs`, precomputed `pair_dst`, `clamp_len`, exact finite-order raw-count top layers, and overlap estimation `est_cap`) run inline in the forward pass, followed by $`(k - 1)`$-layer right backoff-bridge restoration (`del_bridge_layer` advances bridge cursors in place from the same transition lookup, eliminating duplicate `extend_exact` calls); non-standard finite-order top nodes with degree $`\ge 16`$ cache raw discount sums lazily per worker (bounded) with exact LOO deduction.
 
----
-
 ## 6. Python Front End & Input Validation (`core.py`)
 
 - `_normalize_order` accepts positive integers $`n \ge 1`$ and `'inf'` (case-insensitive; also accepts `'infinity'`, `math.inf`, `None`), rejecting booleans, non-integer floats, and invalid strings.
 - `__init__` validates finite positive `m_prior` / `eps` and `n_threads >= 1`; `fit()` enforces $`1 \le V \lt 2^{23}`$ and token range bounds; `_pack_docs` accepts nested Python sequences, 2D NumPy arrays, or zero-copy `(flat, lens)` pairs while verifying non-negative lengths and `lens.sum() == len(flat)` before touching C++.
 - `_resolve_query_order` forbids querying a higher order or `'inf'` on a finite-order model while letting `order=None` default to the fitted order; `_normalize_loo` requires a finite number $`\le 1`$ (negative disables LOO, `[0, 1]` sets threshold) while rejecting booleans, non-numeric values, values `> 1`, and LOO on `order=1` models; `_normalize_cache` strictly requires `bool`.
 - Context-manager hooks (`__enter__ / __exit__`) support deterministic cleanup via `with AnyGram.load(...) as lm:`.
-
----
 
 ## 7. Theoretical Limits & Bottleneck Profile
 

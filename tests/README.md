@@ -1,10 +1,12 @@
-[中文|[English](README_en.md)]
+[首页](../README.md) · [指南](../docs/guide.md) · [原理](../docs/algorithm.md) · [实现](../docs/implementation.md) · [基准](../docs/benchmarks.md) · [对比](../docs/distinction.md) · [日志](../docs/CHANGELOG.md) · **测试** &nbsp;|&nbsp; [English](README_en.md)
 
 # 测试套件
 
 Python 测试仅依赖标准库 `unittest` 与 `numpy`（无需 `pytest`）；原生测试使用 C++17 编译器。
 
-## 运行单元测试
+## 运行测试
+
+在仓库根目录执行。前两条命令分别检查 Python 接口和中英文档，后三条编译并运行原生测试。
 
 ```bash
 python3 tests/test_any_gram.py
@@ -14,22 +16,48 @@ g++ -O2 -std=c++17 -pthread tests/test_core.cpp -o build/test_core
 ./build/test_core
 ```
 
-覆盖内容：
+## 测试覆盖
+
+<details>
+<summary>概率、折扣与生成</summary>
+
 - **独立暴力参考逐词核对**：`order = 1, 2, 3, 4, 6, 8, inf` 在随机与嵌套前缀语料上与纯 Python 字典枚举参考实现逐词对比（最大相对误差 `< 1e-14`）。
 - **$`n \to \infty`$ 收敛与多阶一致性**：验证 `AnyGram(order='inf').score(docs, order=n)` 与单独训练 `AnyGram(order=n)` 逐位一致；当 $`n - 1`$ 超过最长匹配上文长度时与 `inf` 严格相等。
 - **全阶折扣与超长匹配**：独立枚举核对超过 96 阶的折扣和概率；验证回退折扣与有限阶顶层折扣均以全局先验为上界、回退折扣随阶数单调不减，且常数尾部冗余行已裁剪；覆盖分块边界、无证据尾部、乘积下溢，以及有限阶预测只依赖所需后缀的性质。旧格式与非法折扣表明确拒绝加载。
 - **稀疏顶层缓存与多阶一致性**：在 `order = 1..8, inf` 上核对稀疏位图索引的顶层回退权重（`top_vals`）与独立参考逐词一致，并验证同一个无界模型跨多个有限阶连续查询（含 32/64 位路径及 `unpack`）结果逐位不变。
 - **下一词分布与自回归采样**：验证 `next_probs()` 跨 `order = 1, 2, 3, 6, 'inf'`、空/非空前缀及 `mmap` / `unpack` 与 `scores()` 逐词精度一致且严格归一；验证 `generate()` 大样本频率分布、固定 `seed` 确定性复现、`temperature=0` 贪心与温度缩放、`eos_token` 提前停机及非法参数校验。
+
+</details>
+
+<details>
+<summary>留一法、删词微扰与在线文档缓存</summary>
+
+- **单模型零重训 LOO 与防污染打分**：在固定折扣下逐词对拍 `order = 1, 2, 3, 4, 6, inf` 的 `loo=1` 与独立删文档重训参考实现（compact、`mmap` 与 `unpack=True` 误差均 `< 1e-11`）；验证负数关闭等价默认打分、`loo=1` 在干净集上自动退化为不扣减、100% 原文摘录命中、`loo=0` 总是扣减最相近文档，以及非法参数（含 `bool`、越界数）与 `order=1` 拒绝逻辑；另覆盖 $`V = 1`$ 单词表下 `p ≈ 1` 浮点舍入不产生负比特或误报越界、与训练集同文档数同总长的伪训练流冲突集不误入快速路径，以及超长重复文档与空文档混合下的 Kahn 树形聚合一致性。
+- **内存平铺训练视图与任意 $`k \ge 2`$ 删除微扰**：覆盖 `fit(..., compact=False)` 直建 `FlatNode`、`save()/load()` 往返一致，以及 `score_delete_words(docs, splits, order=..., loo=..., cache=...)` 在 `order = 1, 2, 3, 6, 'inf'`、二段与多段（$`k = 3, 4`$）替换、紧凑/平铺视图、数值阈值 `loo = 1.0 / 0.5 / -1.0` 及非法 `loo`（含 `bool`）/ 非法 `splits` / 空文档等全量回归校验。
+- **在线文档缓存（`cache`）**：在 `order = 1, 2, 3, 4, 6, 'inf'`（含重复长短语、空语料、`compact=True/False` / `mmap` / `unpack=True`）上与纯 Python 独立参考逐词对拍（误差 `< 1e-11`）；验证 `cache=False` 逐位等价、`next_probs()` 严格归一及与 `scores()` 逐词一致、`generate()` 贪心与同种子复现、固定折扣下 `loo=1.0 + cache=True` 与逐篇删文重训精确对拍（`< 1e-11`）、缓存下 `score_delete_words(..., cache=True)` 跨后端一致与暴力重训相关性验证，以及全入口非 `bool` 参数校验。
+
+</details>
+
+<details>
+<summary>索引、存储与并行调度</summary>
+
 - **存读一致性与指标**：`.agm` 存读逐位一致、`ppl` / `bpb` 公式核对、元信息完整恢复。
 - **宽数组解包**：覆盖 `link / root` 的全部 4 种窄/宽组合、6/8 字节边与 2/4 字节语料流、`mmap` 解包与重存回读；原生测试另覆盖内存构建后保留的宽数组，检查原缓冲区复用、重复解包及重新紧凑化后的逐位一致性。
 - **大规模索引、四档 `U40` 与紧凑存储**：四档分字段位宽（Tier 0～3，覆盖 32 位与 5 字节 `U40` 全部组合）× `{compact=True, compact=False}` 逐位对拍、长度 $`\ge 2^{18}`$ 的超长文档与超 262k 单桶偏斜语料的并行后缀数组二次分桶及前缀倍增多线程一致性，以及无损重复状态紧凑格式 `ANYGRAM1` 的独立 Python 解码校验、`mmap` 直接加载、`unpack=True` 平铺展开与重存的逐位一致性（含大词表 8 字节边、4 字节语料流与超高出度重块路径）。
 - **超大任务量调度与超深树兜底**：原生测试直接检查超过 $`2^{31}`$、$`2^{32}`$、$`2^{40}`$ 的任务区间划分、线程数和覆盖总量，验证幂等重复 `compact()`，并构造深度超过 $`512`$ 的重复长串专门覆盖 `build_hld` 重链剖分兜底路径。
-- **单模型零重训 LOO 与防污染打分**：在固定折扣下逐词对拍 `order = 1, 2, 3, 4, 6, inf` 的 `loo=1` 与独立删文档重训参考实现（compact、`mmap` 与 `unpack=True` 误差均 `< 1e-11`）；验证负数关闭等价默认打分、`loo=1` 在干净集上自动退化为不扣减、100% 原文摘录命中、`loo=0` 总是扣减最相近文档，以及非法参数（含 `bool`、越界数）与 `order=1` 拒绝逻辑；另覆盖 $`V = 1`$ 单词表下 `p ≈ 1` 浮点舍入不产生负比特或误报越界、与训练集同文档数同总长的伪训练流冲突集不误入快速路径，以及超长重复文档与空文档混合下的 Kahn 树形聚合一致性。
-- **内存平铺训练视图与任意 $`k \ge 2`$ 删除微扰**：覆盖 `fit(..., compact=False)` 直建 `FlatNode`、`save()/load()` 往返一致，以及 `score_delete_words(docs, splits, order=..., loo=..., cache=...)` 在 `order = 1, 2, 3, 6, 'inf'`、二段与多段（$`k = 3, 4`$）替换、紧凑/平铺视图、数值阈值 `loo = 1.0 / 0.5 / -1.0` 及非法 `loo`（含 `bool`）/ 非法 `splits` / 空文档等全量回归校验。
-- **零超参任意阶在线文档缓存（`cache`）**：在 `order = 1, 2, 3, 4, 6, 'inf'`（含重复长短语、空语料、`compact=True/False` / `mmap` / `unpack=True`）上与纯 Python 独立参考逐词对拍（误差 `< 1e-11`）；验证 `cache=False` 逐位等价、`next_probs()` 严格归一及与 `scores()` 逐词一致、`generate()` 贪心与同种子复现、固定折扣下 `loo=1.0 + cache=True` 与逐篇删文重训精确对拍（`< 1e-11`）、缓存感知 `score_delete_words(..., cache=True)` 跨后端一致与暴力重训相关性验证，以及全入口非 `bool` 参数校验。
+
+</details>
+
+<details>
+<summary>参数校验与边界情形</summary>
+
 - **边界情形与输入校验**：空文档、全空语料、未登录词、连续 `int32` 零拷贝输入及其全入口负值拒绝、负长度、不匹配的 `(flat, lens)`、非法超参（`m_prior`、`eps`、`n_threads`、`vocab_size >= 2^23`）报错，以及上下文管理器（`with AnyGram.load(...) as lm:`）自动释放。
 
+</details>
+
 ## Sanitizer 检查
+
+### 内存错误与未定义行为
 
 ```bash
 # ASan + UBSan（Python 全量单测）
@@ -46,8 +74,11 @@ import test_any_gram as t
 res = unittest.TextTestRunner().run(unittest.defaultTestLoader.loadTestsFromModule(t))
 sys.exit(0 if res.wasSuccessful() else 1)
 "
+```
 
-# TSan（多线程数据竞争检查）
+### 多线程数据竞争
+
+```bash
 g++ -O1 -g -std=c++17 -fsanitize=thread -pthread tests/test_core.cpp -o /tmp/test_core_tsan
 /tmp/test_core_tsan
 ```

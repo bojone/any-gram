@@ -4,8 +4,9 @@ Enforces GitHub Flavored Markdown + MathJax safety rules:
   1. Inside ``$$ ... $$`` display math: no ``\\`` + ASCII punctuation except ``\\\\`` immediately
      followed by a newline (GitHub's CommonMark parser unescapes ``\\,`` -> ``,``, ``\\;`` -> ``;``,
      ``\\{`` -> ``{``, ``\\}`` -> ``}``, ``\\!`` -> ``!``, and mid-line ``\\\\`` -> ``\\``; use
-     ``\\thinspace``, ``\\thickspace``, ``\\lbrace``, ``\\rbrace``, and put a newline after ``\\\\``).
-  2. Inside both ``$$ ... $$`` and ``$`...`$`` math: no raw ``<`` or ``>`` (GitHub's
+     ``\\thinspace``, ``\\quad``, ``\\lbrace``, ``\\rbrace``, and put a newline after ``\\\\``).
+  2. Inside both ``$$ ... $$`` and ``$`...`$`` math: no ``\\thickspace`` (unsupported by
+     MathJax) or raw ``<`` or ``>`` (GitHub's
      ``<math-renderer>`` double-escapes inline ``<``/``>`` to ``&amp;lt;``/``&amp;gt;``, causing
      MathJax ``Extra open brace or missing close brace``; always use ``\\lt`` / ``\\gt``).
   3. Inside ``$`...`$`` inline math: no ``\\!``, no ``\\\\``, and no unescaped ``|`` in tables.
@@ -57,6 +58,11 @@ def check_file(path: Path, anchor_cache: dict[Path, set[str]]) -> list[str]:
 
     no_code = re.sub(r'```.*?```', lambda m: '\n' * m.group(0).count('\n'), txt, flags=re.S)
 
+    for m in re.finditer(r'\$\$(.*?)\$\$|\$`(.*?)`\$', no_code, flags=re.S):
+        if r'\thickspace' in m[0]:
+            ln = no_code[:m.start()].count('\n') + 1
+            errs.append(f'{rel}:{ln}: unsupported \\thickspace (use \\thinspace or \\quad)')
+
     # 1. Balanced $$ display blocks.
     fence_lines = [i + 1 for i, l in enumerate(no_code.splitlines()) if l.strip() == '$$']
     if len(fence_lines) % 2 != 0:
@@ -75,7 +81,7 @@ def check_file(path: Path, anchor_cache: dict[Path, set[str]]) -> list[str]:
                 errs.append(f'{rel}:{ln}: mid-line \\\\ inside $$ (put a newline after \\\\)')
             else:
                 errs.append(f'{rel}:{ln}: \\{ch} inside $$ is unescaped by GitHub CommonMark '
-                            f'(use \\thinspace / \\thickspace / \\lbrace / \\rbrace instead)')
+                            f'(use \\thinspace / \\quad / \\lbrace / \\rbrace instead)')
         for cm in re.finditer(r'[<>]', blk):
             ln = line0 + blk[:cm.start()].count('\n')
             errs.append(f'{rel}:{ln}: raw {cm.group(0)!r} inside $$ (use \\lt / \\gt)')

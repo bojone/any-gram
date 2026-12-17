@@ -1,11 +1,27 @@
-[Home](../README_en.md) · [Distinction](distinction_en.md) · **User Guide** · [Algorithm](algorithm_en.md) · [Implementation](implementation_en.md) · [Benchmarks](benchmarks_en.md) · [Changelog](CHANGELOG_en.md) &nbsp;|&nbsp; [中文](guide.md) / **English**
+[Home](../README_en.md) · **Guide** · [Algorithm](algorithm_en.md) · [Implementation](implementation_en.md) · [Benchmarks](benchmarks_en.md) · [Comparison](distinction_en.md) · [Changelog](CHANGELOG_en.md) · [Tests](../tests/README_en.md) &nbsp;|&nbsp; [中文](guide.md)
 
 # User Guide & API Reference
+
+Start with [fitting and scoring](#2-fit--score), or [load an existing model](#3-save--load).
+
+### Installation
+
+NumPy is the only runtime dependency. For the online document cache, use the second command to install the 0.1.4 development version.
+
+```bash
+# Stable
+pip install any-gram
+
+# Development (requires a C++17 compiler)
+pip install git+https://github.com/bojone/any-gram.git
+```
 
 ## 1. `AnyGram`
 
 ```python
-AnyGram(order='inf', m_prior=1e5, eps=1e-4, n_threads=32, verbose=False)
+from any_gram import AnyGram
+
+lm = AnyGram(order='inf', m_prior=1e5, eps=1e-4, n_threads=32, verbose=False)
 ```
 
 | Parameter | Default | Description |
@@ -18,44 +34,76 @@ AnyGram(order='inf', m_prior=1e5, eps=1e-4, n_threads=32, verbose=False)
 
 ### API Quick Reference
 
-| Method / Property | Description |
+| API | Purpose |
 | :--- | :--- |
-| `fit(docs, vocab_size=None, compact=True)` | Fit the model and return `self`. `docs` accepts nested sequences, 2D NumPy arrays, or zero-copy `(flat, lens)` (`flat` as contiguous `uint32` or `int32`, `lens` as `uint32`); `compact=False` skips compact encoding and builds an in-memory flat view directly (still supports `save()`). |
-| `score(docs, order=None, loo=-1.0, cache=False)` | Return `(total_bits, total_tokens)` where bits = $`-\sum \log_2 P(w_i \mid w_{ \lt i })`$; `order=None` uses the fitted order; `loo < 0` disables LOO and `[0, 1]` sets the overlap threshold; `cache=True` enables the zero-hyperparameter any-order online document cache. |
-| `scores(docs, order=None, loo=-1.0, cache=False)` | Return `list[np.ndarray]`, one `float64` array of per-token bits ($`-\log_2 P`$) per document (sums to `score()`'s total bits). |
-| `ppl(docs, order=None, loo=-1.0, cache=False)` | Return per-token perplexity $`2^{\text{total\_bits} / \text{total\_tokens}}`$. |
-| `bpb(docs, byte_lens, order=None, loo=-1.0, cache=False)` | Return bits per byte $`\text{total\_bits} / \sum \text{byte\_lens}`$. |
-| `score_delete_words(docs, splits, order=None, loo=1.0, cache=False)` | First-order perturbation of $`n`$-gram NLL when replacing each candidate $`w \to (a_0, \dots, a_{k-1})`$ ($`k \ge 2`$); `loo` follows the same numeric convention as `score()` (default `1.0`), and `cache=True` enables the any-order online document cache; returns `(left_gain, right_gain, counts)` (deletion loss is `-(left_gain + right_gain)`). |
-| `next_probs(prefix=(), order=None, cache=False)` | Return exact next-token probability distribution `float64[V]` for an optional `prefix` (normalized; sums to `1` up to ~$`10^{-16}`$ floating-point rounding); supports `cache=True`. |
-| `generate(prefix=(), max_tokens=64, order=None, temperature=1.0, eos_token=None, seed=None, cache=False)` | Autoregressively sample up to `max_tokens` new token IDs (`temperature=0` is greedy; supports `cache=True`). |
-| `save(path)` / `AnyGram.load(path, n_threads=32, unpack=False)` | Save or zero-copy `mmap`-load `.agm` (`ANYGRAM1`); `unpack=True` expands to an in-memory flat view for higher scoring throughput. |
-| `free()` / `with AnyGram.load(...) as lm:` | Deterministically release C++ buffers and `mmap` handles (also supported via context manager). |
-| `order` / `vocab_size` / `global_discount` | Read-only properties: fitted order (`'inf'` or int), vocabulary size, and pooled prior tuple $`(\bar{D}_1, \bar{D}_2, \bar{D}_3)`$. |
+| `fit()` | Fit and return the model. `compact=False` builds a flat view. |
+| `score()` | Total bits and token count. |
+| `scores()` | Per-token $`-\log_2 P`$, one array per document. |
+| `ppl()` | Per-token perplexity. |
+| `bpb()` | Average bits per byte of the original text. |
+| `score_delete_words()` | Estimate how each split changes the total loss. |
+| `next_probs()` | Next-token distribution given a prefix. |
+| `generate()` | Return only newly generated token IDs. |
+| `save()` / `load()` | Save or load an `.agm` file. |
+| `free()` | Release memory and mappings. Also supports `with`. |
+| `order` / `vocab_size` / `global_discount` | Fitted order, vocabulary size, and global discounts. |
+
+<details>
+<summary>Method signatures and defaults</summary>
+
+```text
+fit(docs, vocab_size=None, compact=True)
+score(docs, order=None, loo=-1.0, cache=False)
+scores(docs, order=None, loo=-1.0, cache=False)
+ppl(docs, order=None, loo=-1.0, cache=False)
+bpb(docs, byte_lens, order=None, loo=-1.0, cache=False)
+score_delete_words(docs, splits, order=None, loo=1.0, cache=False)
+next_probs(prefix=(), order=None, cache=False)
+generate(prefix=(), max_tokens=64, order=None, temperature=1.0,
+         eos_token=None, seed=None, cache=False)
+save(path)
+AnyGram.load(path, n_threads=32, unpack=False)
+free()
+```
+
+</details>
 
 ## 2. Fit & Score
+
+Here each byte is a token. With your own tokenizer, set `vocab_size` to cover both training and test IDs. The default is the largest training ID plus one.
 
 ```python
 from any_gram import AnyGram
 
-train_docs = [[10, 25, 300, 10, 25], [25, 300, 4000]]
-test_docs = [[10, 25, 300, 4000], [10, 9999]]
+train_docs = [list(b'abcabc'), list(b'abdc')]
+test_docs = [list(b'abcab'), list(b'abd')]
+train_byte_lens = [len(doc) for doc in train_docs]
+test_byte_lens = [len(doc) for doc in test_docs]
+lm = AnyGram(order='inf').fit(train_docs, vocab_size=256)
 
-# vocab_size must cover all train/test token IDs; defaults to max train ID + 1
-lm = AnyGram(order='inf', n_threads=32).fit(train_docs, vocab_size=10000)
+for n in (1, 2, 3, 6, 'inf'):
+    bpb = lm.bpb(test_docs, test_byte_lens, order=n)
+    ppl = lm.ppl(test_docs, order=n)
+    print(f'n={n}: BPB={bpb:.4f}, PPL={ppl:.2f}')
 
-for n in (2, 3, 6, 12, 'inf'):
-    print(f'n={n}: BPB={lm.bpb(test_docs, [24, 12], order=n):.4f}, PPL={lm.ppl(test_docs, order=n):.2f}')
-
-bits, n_tokens = lm.score(test_docs, order=6)
-token_bits = lm.scores(test_docs)  # list[np.ndarray], one float64 per-token-bits array per document
-
-# Exact next-token probability distribution P(. | prefix) as float64[V] (sums to 1 within ~1e-16)
-probs = lm.next_probs(prefix=[10, 25], order='inf')
-
-# Autoregressive sampling from an optional (possibly empty) prefix
-gen = lm.generate(prefix=[10, 25], max_tokens=32, order='inf',
-                  temperature=0.8, eos_token=None, seed=42)
+bits, n_tokens = lm.score(test_docs)
+token_bits = lm.scores(test_docs)
 ```
+
+`order=None` uses the fitted order. An unbounded model supports every order; a finite model supports queries up to its fitted order.
+
+- **BPB** is $`\text{bits} / \sum_i \text{byte_lens}_i`$. Compare tokenizers on the same original texts, using their UTF-8 byte lengths.
+- **PPL** is $`2^{\text{bits} / \text{n_tokens}}`$. It depends on tokenization, so keep the tokenizer fixed when comparing models.
+
+### Prediction and generation
+
+```python
+prefix = list(b'ab')
+probs = lm.next_probs(prefix)
+gen = lm.generate(prefix, max_tokens=32, temperature=0.8, seed=42)
+```
+
+`next_probs()` returns a `float64` array of length `vocab_size` whose probabilities sum to one.
 
 `generate()` highlights:
 - `prefix` may be empty `()` (sampling the first token from $`P_{\mathrm{emp}}`$); returns only newly generated token IDs (including `eos_token` if hit early).
@@ -67,12 +115,8 @@ gen = lm.generate(prefix=[10, 25], max_tokens=32, order='inf',
 `score()`, `scores()`, `bpb()`, and `ppl()` all accept an optional `loo` argument with zero retraining and zero extra `.agm` storage (requires a model fitted with `order >= 2` or `'inf'`):
 
 ```python
-# 1. 100%-match document-level LOO (loo=1: exact deduction under fixed global discounts; no-op on clean test sets)
-train_loo_bpb = lm.bpb(train_docs, train_byte_lens, order='inf', loo=1)
-
-# 2. Anti-contamination scoring (0 <= loo <= 1: e.g. 0.5 catches near-duplicates, 0 deducts closest)
-eval_clean_bpb = lm.bpb(test_docs, test_byte_lens, order='inf', loo=0.5)
-eval_closest_bpb = lm.bpb(test_docs, test_byte_lens, order='inf', loo=0)
+train_bpb = lm.bpb(train_docs, train_byte_lens, loo=1)
+eval_bpb = lm.bpb(test_docs, test_byte_lens, loo=0.5)
 ```
 
 | `loo` | Use case | Behavior |
@@ -82,67 +126,86 @@ eval_closest_bpb = lm.bpb(test_docs, test_byte_lens, order='inf', loo=0)
 | $`0 \lt \tau \lt 1`$ (e.g. `0.5`) | Unknown test sets with possible near-duplicates | Computes each training document $`d'`$'s **unique-span union coverage** $`\mathrm{overlap}(d, d') \in [0, 1]`$; deducts the closest document $`d^\ast`$ iff $`\mathrm{overlap}(d, d^\ast) \ge \tau`$, scoring clean documents natively. |
 | `0` / `0.0` | Strictest anti-contamination probe | **Always** deducts the closest matching training document $`d^\ast`$ whenever any unique match exists ($`\mathrm{overlap} \gt 0`$). |
 
+Two boundary notes: (1) all counts, $`c^\ast`$, and backoff weights are deducted exactly, while global discounts $`\hat{D}_k`$ stay fixed at their full-corpus estimates (differing from discount-refit LOO by the single-document token share $`O(L_d / N)`$); (2) anti-contamination mode deducts at most the single closest training document per input and locates overlap via corpus-unique matches (`occ == 1`)—see [Algorithm §5](algorithm_en.md#5-document-level-leave-one-out-scoring) for details.
+
+<details>
+<summary>Throughput and contamination checks on 300 MB</summary>
+
 On a 300 MB corpus (32 threads, flat view `compact=False`), `loo=1` reaches **218 MB/s** on training documents (1.38 s for a full 300 MB LOO pass; **407 MB/s** at 64 threads) and **580 MB/s** on clean held-out sets (matching non-LOO, with `+0.0000` shift on clean ZH/EN); `loo=0.5` reaches **498 MB/s** on clean eval, recovering held-out BPB across 90%–100% near-duplicates (`0.3631 → 1.6229` at 98% overlap) while shifting clean ZH/EN BPB by only `+0.002`–`+0.005`.
 
-Two boundary notes: (1) all counts, $`c^\ast`$, and backoff weights are deducted exactly, while global discounts $`\hat{D}_k`$ stay fixed at their full-corpus estimates (differing from discount-refit LOO by the single-document token share $`O(L_d / N)`$); (2) anti-contamination mode deducts at most the single closest training document per input and locates overlap via corpus-unique matches (`occ == 1`)—see [Algorithm §5](algorithm_en.md#5-zero-retrain-document-level-loo--anti-contamination-scoring) for details.
+</details>
 
-### Any-Order Online Document Cache (`cache`)
+### Online Document Cache (`cache`)
 
-`score()`, `scores()`, `bpb()`, `ppl()`, `next_probs()`, `generate()`, and `score_delete_words()` all accept a boolean `cache: bool = False` option with zero extra hyperparameters. It requires zero retraining and zero `.agm` format changes, works on any existing model at any order ($`1 \le n \le \infty`$), and composes cleanly with `loo` and deletion perturbation:
+Names introduced in an article and variables defined in a program tend to recur. Set `cache=True` to use words and phrases already seen in the current document. **Predict first, then update. Reset at each document boundary.**
 
 ```python
-# Enable zero-hyperparameter any-order online document cache (matches query order=1..inf)
-eval_bpb = lm.bpb(test_docs, test_byte_lens, order='inf', cache=True)
+base = lm.bpb(test_docs, test_byte_lens)
+adapted = lm.bpb(test_docs, test_byte_lens, cache=True)
+held_out = lm.bpb(train_docs, train_byte_lens, loo=1, cache=True)
 
-# Composable with LOO, exact next-token probabilities, generation, and deletion perturbation
-loo_cache_bpb = lm.bpb(train_docs, train_byte_lens, order='inf', loo=1, cache=True)
-probs = lm.next_probs(prefix=[10, 25, 300], order='inf', cache=True)
-gen = lm.generate(prefix=[10, 25, 300], max_tokens=32, seed=42, cache=True)
-lg, rg, cc = lm.score_delete_words(train_docs, [(300, (10, 25))], order='inf', loo=1, cache=True)
+prefix = list(b'abcab')
+probs = lm.next_probs(prefix, cache=True)
+gen = lm.generate(prefix, max_tokens=32, seed=42, cache=True)
 ```
 
-When enabled, the current document's causal prefix blends with the global `AnyGram` at order 1 via a Dirichlet–Witten-Bell posterior (prior concentration $`U_t / b(h)`$) and layers in-document phrase induction across orders $`k = 2 \dots n`$ via an $`O(L)`$ lazy online suffix trie (at most 1 new node per token), using exact integer counts with strict normalization.
+- **Scoring:** `score()`, `scores()`, `bpb()`, and `ppl()` default to `cache=False`. Keep document boundaries and the cache setting fixed when comparing models.
+- **Generation:** Each call starts from `prefix`. `generate()` adds newly generated tokens to the cache for that call only.
+- **Leave-one-out:** `loo` subtracts a matched document from training counts. The cache still sees the prefix of the document being scored. Neither option modifies the model file.
 
-On a 900 MB mixed corpus (50k vocab, 24 MB held-out = 8 MB ZH + 8 MB EN + 8 MB code, 32 threads, flat view), `cache=True` lowers BPB substantially across every order: $`n = 1`$ drops `2.7138 → 2.2832` (`-0.4305` / `-15.9%`, 3,031 MB/s), $`n = 2`$ drops `1.9705 → 1.5803` (`-0.3902` / `-19.8%`, 284 MB/s), $`n = 6`$ drops `1.5801 → 1.3068` (`-0.2733` / `-17.3%`, 162 MB/s), and $`n = \infty`$ drops `1.5627 → 1.2914` (`-0.2713` / `-17.4%`, 151 MB/s; ZH `-0.2411`, EN `-0.1691`, code `-0.4037`)—see [Algorithm §7](algorithm_en.md#7-any-order-online-document-cache-cache) and [Benchmarks](benchmarks_en.md).
+Caching takes additional scoring time. See the [derivation](algorithm_en.md#7-online-document-cache-cache) and [measurements](benchmarks_en.md#online-document-cache).
 
-### Zero-copy Large Corpora
+### Deletion perturbation
 
-For multi-hundred-MB to multi-GB corpora, pass contiguous 1D `uint32` or `int32` token arrays (such as the direct output of BytePiece `encode_batch_flat`) paired with `uint32` document lengths—including `numpy.memmap` arrays—for zero-copy ingestion:
+How would the total loss change if you split a token into several pieces? `score_delete_words()` estimates this for multiple candidates at once. The toy substitutions `c` → `ab` and `d` → `abc` illustrate the ID format only.
 
 ```python
-from bytepiece import Tokenizer
-from any_gram import AnyGram
-
-tok = Tokenizer('bytepiece.bpk')
-ids, offsets = tok.encode_batch_flat(train_texts, num_threads=32)
-lens = (offsets[1:] - offsets[:-1]).astype('uint32')
-lm = AnyGram(order='inf', n_threads=32).fit((ids, lens), vocab_size=tok.vocab_size)
+splits = [(99, (97, 98)), (100, (97, 98, 99))]
+left, right, counts = lm.score_delete_words(train_docs, splits, cache=True)
+delete_loss = -(left + right)
 ```
 
-```python
-# Build in-memory flat view directly (skips compact encoding; still supports lm.save() later)
-lm = AnyGram(order='inf', n_threads=32).fit(train_docs, vocab_size=10000, compact=False)
+`splits` also accepts a two-dimensional array of ID triples. Smaller losses favor splitting. This method defaults to `loo=1.0`. Both deletion scoring and leave-one-out require a model fitted with `order >= 2` or `'inf'`.
 
-# General k >= 2 token-replacement LOO perturbation: accepts (M, 3) arrays or (w, (a_0, ..., a_{k-1}))
-splits = [(300, (10, 25)), (4000, (10, 25, 300))]
-left_gain, right_gain, counts = lm.score_delete_words(train_docs, splits, order='inf', loo=1.0)
-deletion_loss = -(left_gain + right_gain)  # smaller (or negative) favors deleting the token
+### Zero-copy input for large corpora
+
+Besides nested lists and 2D NumPy arrays, `docs` accepts `(flat, lens)`. Use a contiguous 1D `uint32` or `int32` array for `flat`. The `uint32` array `lens` counts tokens per document, not bytes.
+
+The function below takes a loaded BytePiece tokenizer `tok`. Use `compact=False` to skip compact encoding for repeated scoring. You can still save the model later.
+
+```python
+def encode_flat(tok, texts):
+    ids, offsets = tok.encode_batch_flat(texts, num_threads=32)
+    return ids, (offsets[1:] - offsets[:-1]).astype('uint32')
+
+
+def evaluate(tok, train_texts, test_texts):
+    docs = encode_flat(tok, train_texts)
+    sizes = [len(text.encode('utf-8')) for text in test_texts]
+    with AnyGram().fit(docs, vocab_size=tok.vocab_size, compact=False) as model:
+        return model.bpb(encode_flat(tok, test_texts), sizes)
 ```
 
 ## 3. Save & Load
 
 ```python
 lm.save('model.agm')
-with AnyGram.load('model.agm', n_threads=32) as lm2:
-    assert lm2.order == lm.order and lm2.vocab_size == lm.vocab_size
-lm3 = AnyGram.load('model.agm', n_threads=32, unpack=True)  # flat arrays for max throughput
+with AnyGram.load('model.agm') as restored:
+    assert restored.score(test_docs) == lm.score(test_docs)
 ```
 
-`.agm` is a single binary file (`ANYGRAM1`) using a lossless repeat-only succinct layout (repeated `occ >= 2` sub-automaton + raw token stream + closed-form backoff weights: ~15–20% of flat-array size, or 12–17 B/token, with bit-identical scores). By default, `load()` maps the compact arrays read-only via zero-copy `mmap` with no decompression step, so even multi-GB models load in milliseconds, multiple processes share physical pages, and models larger than RAM still run. When RAM is ample and the model will be scored repeatedly, pass `unpack=True` to expand flat arrays in parallel at load time for maximum throughput (900 MB model, 32 threads, `order='inf'`: `unpack=False` scores 151 / 132 / 145 MB/s on ZH/EN/code vs **299 / 255 / 323 MB/s** with `unpack=True`, a **2.0–2.4×** speedup). A model fitted with `order='inf'` can still be queried at any finite order via `score(docs, order=n)`.
+One `.agm` file stores the index and preserves the available orders. Both loading modes give identical scores:
+
+| Loading mode | Best for | Chinese | English | Code |
+| :--- | :--- | ---: | ---: | ---: |
+| `load(path)` | On-demand mapping, less RAM | 151 | 132 | 145 |
+| `load(path, unpack=True)` | Repeated scoring with ample RAM | 299 | 255 | 323 |
+
+Values are scoring throughput on a 900 MB model (MB/s, 32 threads, `order='inf'`).
 
 ### Memory Footprint & Large Corpora
 
-For `order='inf'`, index memory scales nearly linearly with the token count $`N`$. Adaptive multi-tier indexing keeps peak build memory flat at **37–42 B/token** from 0 GB up to ~5 TB, while the lossless `ANYGRAM1` file is only **12.4–16.9 B/token**, supporting tens to hundreds of GB of text on a single high-memory node:
+Estimate memory from the total token count. In these runs, peak memory was **37–42 B/token** and model files used **12–17 B/token**.
 
 | Corpus | Tokens | Peak RSS | Model Size | Time |
 | :--- | ---: | ---: | ---: | ---: |

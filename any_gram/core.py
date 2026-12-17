@@ -266,7 +266,7 @@ class AnyGram:
         zero-retrain document-level LOO, deducting the closest training document whenever its
         unique-span coverage reaches ``loo`` (``1`` deducts only 100%-matched training documents;
         ``0`` always deducts the closest matching training document).
-        ``cache=True`` enables the zero-hyperparameter any-order online document cache.
+        ``cache=True`` enables the online document cache.
         """
         flat, lens = _pack_docs(docs)
         out = np.zeros(len(flat), dtype=np.float64)
@@ -295,7 +295,7 @@ class AnyGram:
         ``splits`` is either an (M, 3) array of ``(w, u, v)`` triples or a sequence of
         ``(w, (a_0, ..., a_{k-1}))`` pairs with ``k >= 2``.
         ``loo`` follows the same numeric threshold convention as ``score()`` (default ``1.0``),
-        and ``cache=True`` enables the any-order online document cache (default ``False``).
+        and ``cache=True`` enables the online document cache (default ``False``).
         Returns (left_gain, right_gain, counts); total deletion loss is -(left_gain + right_gain).
         """
         flat, lens = _pack_docs(docs)

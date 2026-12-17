@@ -1,19 +1,16 @@
-[首页](../README.md) · [与主流区别](distinction.md) · [使用指南](guide.md) · **算法原理** · [代码实现](implementation.md) · [性能基准](benchmarks.md) · [更新日志](CHANGELOG.md) &nbsp;|&nbsp; **中文** / [English](algorithm_en.md)
+[首页](../README.md) · [指南](guide.md) · **原理** · [实现](implementation.md) · [基准](benchmarks.md) · [对比](distinction.md) · [日志](CHANGELOG.md) · [测试](../tests/README.md) &nbsp;|&nbsp; [English](algorithm_en.md)
 
 # any-gram 的算法与数学原理
 
-本文从 $`n`$-gram 语言模型的基本定义出发，系统推导 `any-gram` 的数学模型与线性空间索引算法：
+**上下文可以无限延长，模型是否也要无限增大？** 本文从平滑概率的定义出发，解释如何用同一个有限索引回答不同阶数的查询。
 
-1. **第 1 节**：$`n`$-gram 语言模型、平滑的动机、Modified Kneser-Ney（MKN）的定义，以及直接令阶数 $`n \to \infty`$ 时的退化问题；
-2. **第 2 节**：**收缩 MKN（Shrinkage-MKN）**如何用一个统一公式消除高阶退化，把有限阶 $`n`$ 与无穷阶 $`\infty`$ 融为一体；
-3. **第 3 节**：如何借助**后缀数组、后缀树、后缀自动机**的对偶关系与**望远镜级数**，在线性空间和全核并行下精确计算任意阶概率；
-4. **第 4 节**：算法复杂度、一次训练多阶查询，以及精确分布与自回归采样；
-5. **第 5 节**：**单模型零重训文档级留一法（LOO）与防污染打分**的精确动态扣减推导；
-6. **第 6 节**：**任意 $`k \ge 2`$ 段替换的文档级 LOO 一阶微扰**推导。
+| 阅读主线 | 章节 |
+| :--- | :--- |
+| 概率模型 | [1. 从语言模型到 MKN](#1-从语言模型到-mkn) · [2. 收缩 MKN](#2-收缩-mkn) |
+| 索引与推理 | [3. 线性空间索引](#3-线性空间索引) · [4. 多阶查询与采样](#4-多阶查询与采样) |
+| 评测与适应 | [5. 文档级留一法与防污染打分](#5-文档级留一法与防污染打分) · [6. 删词微扰](#6-删词微扰) · [7. 在线文档缓存](#7-在线文档缓存cache) |
 
----
-
-## 1. 背景：从 $`n`$-gram 语言模型到 MKN
+## 1. 从语言模型到 MKN
 
 ### 1.1 语言模型、$`n`$-gram 与平滑的必要性
 
@@ -47,9 +44,11 @@ $$
 
 ### 1.2 Modified Kneser-Ney（MKN-$`n`$）的完整定义
 
-在众多平滑算法中，**插值型 Modified Kneser-Ney（MKN，Chen & Goodman 1998）**长期被公认为统计 $`n`$-gram 模型的精度黄金标准。它的两大精妙设计是：
+插值型 Modified Kneser-Ney（Chen & Goodman，1998）有两个关键设计：根据频次决定让出多少概率，再根据左邻的多样性分配这些概率。
 
-1. **三档绝对折扣**：低频词与高频词的过拟合程度不同，因此对每一阶 $`k \ge 2`$ 分别维护三个非负折扣参数 $`D_{k,1}, D_{k,2}, D_{k,3+}`$（分别对应计数恰好为 1、2 和 $`\ge 3`$ 的情况，且满足合法上界 $`0 \le D_{k,1} \le 1,\; 0 \le D_{k,2} \le 2,\; 0 \le D_{k,3+} \le 3`$）。据此定义第 $`k`$ 阶的**绝对折扣函数** $`D_k : \mathbb{Z}_{\ge 0} \to \mathbb{R}_{\ge 0}`$：
+#### 三档绝对折扣
+
+低频词与高频词的过拟合程度不同，因此对每一阶 $`k \ge 2`$ 分别维护三个非负折扣参数 $`D_{k,1}, D_{k,2}, D_{k,3+}`$（分别对应计数恰好为 1、2 和 $`\ge 3`$ 的情况，且满足合法上界 $`D_{k,1} \in [0,1]`$、$`D_{k,2} \in [0,2]`$、$`D_{k,3+} \in [0,3]`$）。据此定义第 $`k`$ 阶的**绝对折扣函数** $`D_k : \mathbb{Z}_{\ge 0} \to \mathbb{R}_{\ge 0}`$：
 
 $$
 D_k(x) = \begin{cases}
@@ -62,13 +61,19 @@ $$
 
 由于 $`0 \le D_k(x) \le x`$，对任意非负整数计数 $`x`$ 恒有 $`\max(x - D_k(x),\, 0) = x - D_k(x)`$。这三个参数的具体估计方法见第 1.3 节与第 2 节。
 
-2. **回退层改用左扩展种类数 $`c^\ast`$（Kneser-Ney 的灵魂）**：举一个经典例子——在英文新闻语料中，词 `"Francisco"` 的原始出现次数 $`c(\text{Francisco})`$ 非常高，但它几乎永远紧跟在 `"San"` 后面。如果我们在某条测试句里遇到一个全新的上文，不得不回退到 1 阶（无上文）分布去猜下一个词，模型显然**不应该**因为 `"Francisco"` 频次高就乱猜它；真正适合在陌生上下文中兜底的，是像 `"the"`、`"of"` 这样**曾出现在成千上万种不同左邻之后**的通用词。为此，对任意序列 $`s`$，定义其**左扩展种类数（continuation count）**为
+#### 左扩展种类数
+
+假设新闻中频繁出现 San Francisco。尽管 Francisco 很常见，它左边的词却几乎总是 San。遇到陌生上文时，比起 Francisco，模型更应该优先考虑 the、of 这类能接在许多不同词之后的词。
+
+因此，回退时不用序列 $`s`$ 的原始频次，而用它的**左扩展种类数**（continuation count）：
 
 $$
 c^\ast(s) = \bigl|\lbrace u \in \mathcal{V} \cup \lbrace\langle \mathrm{s}\rangle\rbrace : c(u s) \gt 0\rbrace\bigr|
 $$
 
 其中 $`u s`$ 表示在序列 $`s`$ **左侧**拼接一个词 $`u`$，$`\langle \mathrm{s}\rangle`$ 表示文档开头标记。换言之，$`c^\ast(s)`$ 数的是“在训练语料中，紧贴在 $`s`$ 左边出现过多少种**不同**的词（位于文档开头算一种左邻 $`\langle \mathrm{s}\rangle`$）”。例如 `"Francisco"` 虽然出现 1,000 次，但左边几乎只有 `"San"`，所以 $`c^\ast(\text{Francisco}) \approx 1`$；而同样出现 1,000 次的通用词左邻可能有几百种，$`c^\ast`$ 也就高得多。
+
+#### 递推定义
 
 下面给出采用单 `<s>` 边界截断（即文档开头之前的上文直接丢弃，不填充多个虚拟句首符）的标准插值 MKN-$`n`$ 的完整递推定义。对文档第 $`i`$ 个词 $`w = w_i`$（上文总长为 $`i - 1`$）：
 
@@ -120,7 +125,7 @@ $$
 
 由数学归纳法立得：因为最底层 $`\sum_{w \in \mathcal{V}} P_{\mathrm{cont}}(w \mid h_0) = 1`$，且每一层的 $`\gamma`$ 都严格守恒概率质量，所以任意阶、任意上下文下，模型输出都是词表 $`\mathcal{V}`$ 上**严格归一、处处为正**的合法概率分布。
 
-### 1.3 字面令 $`n \to \infty`$ 会发生什么？
+### 1.3 直接令 $`n \to \infty`$ 会发生什么？
 
 设测试位置 $`i \ge 2`$ 的上文 $`w_{1:i-1}`$ 在训练语料中能匹配上的最长后缀长度为 $`l`$（$`0 \le l \le i - 1`$）。
 
@@ -138,22 +143,22 @@ $$
 标准 MKN 在每一阶 $`k \ge 2`$ 独立地统计“频数的频数（count-of-counts）”：记 $`n_{k,r}`$ 为训练集中计数恰好等于 $`r`$ 的不同 $`k`$-gram 个数（顶层按原始频次 $`c`$ 统计，回退层按左扩展种类数 $`c^\ast`$ 统计；例如 $`n_{k,1}`$ 就是只出现 1 次的“单例”个数，$`n_{k,2}`$ 是恰好出现 2 次的个数）。Chen & Goodman（基于 Good-Turing 理论）给出的闭式折扣估计为：
 
 $$
-y_k = \frac{n_{k,1}}{n_{k,1} + 2 n_{k,2}}, \qquad
-D_{k,1}^{\mathrm{CG}} = 1 - 2 y_k \frac{n_{k,2}}{n_{k,1}}, \qquad
-D_{k,2}^{\mathrm{CG}} = 2 - 3 y_k \frac{n_{k,3}}{n_{k,2}}, \qquad
-D_{k,3+}^{\mathrm{CG}} = 3 - 4 y_k \frac{n_{k,4}}{n_{k,3}}
+\begin{aligned}
+y_k &= \frac{n_{k,1}}{n_{k,1} + 2 n_{k,2}} \\
+D_{k,1}^{\mathrm{CG}} &= 1 - 2 y_k \frac{n_{k,2}}{n_{k,1}} \\
+D_{k,2}^{\mathrm{CG}} &= 2 - 3 y_k \frac{n_{k,3}}{n_{k,2}} \\
+D_{k,3+}^{\mathrm{CG}} &= 3 - 4 y_k \frac{n_{k,4}}{n_{k,3}}
+\end{aligned}
 $$
 
 工程上的边界兜底规则（与 `any-gram` 实现一致）：若 $`n_{k,1} = 0`$ 或 $`n_{k,2} = 0`$，三档均取默认 $`0.5`$；若 $`n_{k,3} = 0`$ 则令 $`D_{k,2}^{\mathrm{CG}} = D_{k,1}^{\mathrm{CG}}`$；若 $`n_{k,3} = 0`$ 或 $`n_{k,4} = 0`$ 则令 $`D_{k,3+}^{\mathrm{CG}} = D_{k,2}^{\mathrm{CG}}`$；若三档中有任一档超出合法区间 $`(0, 1]`$、$`(0, 2]`$、$`(0, 3]`$，则三档统一回退为 $`y_k`$。
 
 当阶数 $`k`$ 增大时，上述逐阶独立估计会发生致命退化：
 
-1. **高阶单例泛滥导致 $`D_{k,1}^{\mathrm{CG}} \to 1`$**：在长 $`k`$-gram 中，绝大多数串只出现 1 次（$`n_{k,2} / n_{k,1} \to 0`$），代入公式立得 $`y_k \to 1`$ 且 $`D_{k,1}^{\mathrm{CG}} \to 1`$。而对于一个单例续接词（$`c^\ast = 1`$），它能直接保留的分子是 $`1 - D_{k,1}`$——一旦 $`D_{k,1} \to 1`$，高阶层保留的概率质量直接归零、$`\gamma \to 1`$，长上下文完全白匹配，模型退化回低阶！
+1. **高阶单例泛滥导致 $`D_{k,1}^{\mathrm{CG}} \to 1`$**：在长 $`k`$-gram 中，绝大多数串只出现 1 次（$`n_{k,2} / n_{k,1} \to 0`$），代入公式立得 $`y_k \to 1`$ 且 $`D_{k,1}^{\mathrm{CG}} \to 1`$。而对于一个单例续接词（$`c^\ast = 1`$），它能直接保留的分子是 $`1 - D_{k,1}`$——一旦 $`D_{k,1} \to 1`$，高阶层保留的概率质量直接归零、$`\gamma \to 1`$，长上下文不再起作用，模型退回低阶。
 2. **高阶样本枯竭导致剧烈震荡**：$`n_{k,3}, n_{k,4}`$ 很快跌至个位数甚至为 $`0`$，导致 $`D_{k,2}^{\mathrm{CG}}, D_{k,3+}^{\mathrm{CG}}`$ 噪声极大。
 
----
-
-## 2. 统一模型：收缩 MKN（Shrinkage-MKN）
+## 2. 收缩 MKN
 
 为了让**任意有限阶 $`n`$ 与 $`n \to \infty`$ 共用同一个不退化的数学定义**，`any-gram` 只对折扣估计做了一处本质改进：**不再孤立地估计每一阶的折扣，而是按各阶有效样本量，向全语料共享的全局先验做经验贝叶斯收缩，并以该全局先验为上界。**
 
@@ -190,7 +195,7 @@ $$
 为此，令所有 $`j \gt J`$ 处 $`D_{j,r}^{\mathrm{shr}} = \bar{D}_r`$，对收缩曲线取**后缀最小值**作为最终使用的回退折扣：
 
 $$
-\hat{D}_{k,r} = \min_{j \ge k} D_{j,r}^{\mathrm{shr}} \qquad (k \ge 2,\thickspace r \in \lbrace1, 2, 3\rbrace)
+\hat{D}_{k,r} = \min_{j \ge k} D_{j,r}^{\mathrm{shr}} \qquad (k \ge 2,\thinspace r \in \lbrace1, 2, 3\rbrace)
 $$
 
 这一行简洁操作同时达成三个效果，且**不引入任何额外超参数**：
@@ -200,7 +205,7 @@ $$
 3. 查询有限阶 $`n \ge 2`$ 的顶层时，对第 $`n`$ 阶原始频次 $`c`$ 的直方图套用完全相同的收缩公式得到 $`D_{n,r}^{\mathrm{raw,shr}}`$，并同样以全局先验为上界，得到顶层折扣：
 
 $$
-\hat{D}_{n,r}^{\mathrm{raw}} = \min\left(\bar{D}_r,\thickspace D_{n,r}^{\mathrm{raw,shr}}\right) \qquad (r \in \lbrace1, 2, 3\rbrace)
+\hat{D}_{n,r}^{\mathrm{raw}} = \min\left(\bar{D}_r,\thinspace D_{n,r}^{\mathrm{raw,shr}}\right) \qquad (r \in \lbrace1, 2, 3\rbrace)
 $$
 
 **核心理论性质总结**：
@@ -219,9 +224,7 @@ $$
 
 第一项保真本阶数据证据，第二项约束其不要过度偏离全局先验；当证据 $`s = 0`$ 时最优解直接等于 $`\mu`$。需要注意：这里必须先按第 2.1 节固定先验 $`\mu`$、再逐阶求解 $`D_{k,r}^{\mathrm{shr}}`$ 并取后缀最小值；若将 $`\mu`$ 一并纳入目标联合优化，则会抬高 $`\bar{D}_1`$ 并导致各规模 BPB-inf 退步。
 
----
-
-## 3. 核心算法：如何用线性空间精确计算任意阶 $`c^\ast`$？
+## 3. 线性空间索引
 
 ![any-gram 全并行后缀树对偶构建与任意阶推理架构](assets/architecture.svg)
 
@@ -234,7 +237,7 @@ $$
 把全部 $`D`$ 篇训练文档用一个保留的分隔符 token（记作 $`\mathrm{SEP} = V`$，不在词表 $`\mathcal{V}`$ 内）首尾相连拼成一条长度为 $`M = N + D + 1`$ 的单串流：
 
 $$
-T = \mathrm{SEP}\thickspace d_1\thickspace \mathrm{SEP}\thickspace d_2\thickspace \mathrm{SEP}\thickspace \cdots\thickspace d_D\thickspace \mathrm{SEP}
+T = \mathrm{SEP}\thinspace d_1\thinspace \mathrm{SEP}\thinspace d_2\thinspace \mathrm{SEP}\thinspace \cdots\thinspace d_D\thinspace \mathrm{SEP}
 $$
 
 将整条流完全倒序得到反转流 $`T^R`$，满足 $`T^R[j] = T[M - 1 - j]`$（$`0 \le j \lt M`$）。
@@ -269,7 +272,7 @@ $$
 \sum_{w' \in \mathcal{V}} c\big(s_{L_{\max}}(v)\thinspace w'\big) = \mathrm{occ}[v] - \mathrm{occ}\big[\mathrm{trans}_F(v, \mathrm{SEP})\big]
 $$
 
-### 3.3 并行虚树 Weiner 链接：如何全核并行算出全部正向转移边？
+### 3.3 并行构造 Weiner 链接
 
 有了 $`\mathrm{ST}(T^R)`$ 的全部节点，剩下的唯一问题是：**怎么算出每个重复状态 $`v \in S_{\mathrm{rep}}`$ 的正向出边 $`\mathrm{trans}_F(v, w)`$？**
 
@@ -284,11 +287,11 @@ $$
 右扩展后得到的新前缀为 $`T[0..M - p]`$；若它只出现一次，其编码即为 $`S_{\mathrm{rep}} + (M - p)`$。唯一没有右扩展的位置是 $`p = 0`$（对应正向流末位 $`M - 1`$）。
 
 2. **免 `ISA` 的保序 LF 映射**：按右扩展词 $`w = \mathrm{BWT}(T^R)[i]`$ 对所有 $`p = \mathrm{SA}_R[i] \gt 0`$ 的后缀数组下标分桶，得到每个词 $`w`$ 对应的有序下标表 $`i_0 \lt i_1 \lt \cdots \lt i_{m_w - 1}`$。设 $`B[w]`$ 为 $`\mathrm{SA}_R`$ 中所有以词 $`w`$ 开头的后缀桶的起始下标。
-   - **关键直觉（FM-index 保序性）**：既然这 $`m_w`$ 个后缀本身已经按字典序排好了（$`T^R[\mathrm{SA}_R[i_0]..] \lt \cdots \lt T^R[\mathrm{SA}_R[i_{m_w - 1}]..]`$），往它们左边全部前置**同一个词 $`w`$** 后，它们的字典序相对顺序**严格保持不变**！
+   - **关键直觉（FM-index 保序性）**：既然这 $`m_w`$ 个后缀本身已经按字典序排好了，往它们左边全部前置**同一个词 $`w`$** 后，它们的字典序相对顺序**严格保持不变**！
    - 因此，第 $`k`$ 个（$`0 \le k \lt m_w`$）前驱为 $`w`$ 的后缀，在 $`\mathrm{SA}_R`$ 的 $`w`$ 桶里排第几（称为 **LF 映射**），完全不需要查询逆后缀数组 `ISA`，直接就是 $`B[w] + k`$——仅有一个例外：反转流末位后缀 $`T^R[M - 1]`$（即 $`T[0] = \mathrm{SEP}`$）没有任何前驱，无法通过给别的后缀前置字符得到，它独自占去了 $`\mathrm{SEP}`$ 桶中排名 $`r_{\mathrm{last}} = \mathrm{ISA}_R[M - 1]`$ 的 1 个空位。把它右侧整体顺移 1 位即可得到精确闭式：
 
 $$
-\mathrm{LF}(w, k) = B[w] + k + \mathbb{1}\big[\thinspace w = \mathrm{SEP} \thickspace\land\thickspace B[w] + k \ge r_{\mathrm{last}}\thinspace\big]
+\mathrm{LF}(w, k) = B[w] + k + \mathbb{1}\big[\thinspace w = \mathrm{SEP} \thinspace\land\thinspace B[w] + k \ge r_{\mathrm{last}}\thinspace\big]
 $$
 
 3. **虚树单调栈与首尾 LCA 定理**：固定字符 $`w`$，节点 $`v \in S_{\mathrm{rep}}`$ 存在出边 $`\mathrm{trans}_F(v, w)`$，当且仅当 $`v`$ 在 $`\mathrm{ST}(T^R)`$ 的子树中至少包含一片来自桶 $`w`$ 的叶子 $`i_k`$。把桶 $`w`$ 的全部叶子父节点 $`u_k = \mathrm{parent}(i_k)`$ 按后缀数组顺序（即 $`\mathrm{ST}(T^R)`$ 的深度优先遍历顺序）压入一个单调栈，就能只访问与桶 $`w`$ 相关的骨架节点（称为**虚树**）：
@@ -297,7 +300,7 @@ $$
    - 若 $`a \lt b`$（$`\ge 2`$ 片叶子）：由于 $`\mathrm{LF}(w, \cdot)`$ 严格保序，目标子树覆盖的全部叶子在 $`\mathrm{SA}_R`$ 中的最小与最大排名恰好是 $`\mathrm{LF}(w, a)`$ 与 $`\mathrm{LF}(w, b)`$。在任何有序树中，一组叶子的**最近公共祖先（LCA）**恒等于最左和最右两片叶子的 LCA：
 
 $$
-\mathrm{dst} = \mathrm{LCA}_{\mathrm{ST}(T^R)}\Big(\mathrm{parent}\big(\mathrm{LF}(w, a)\big),\thickspace \mathrm{parent}\big(\mathrm{LF}(w, b)\big)\Big)
+\mathrm{dst} = \mathrm{LCA}_{\mathrm{ST}(T^R)}\Big(\mathrm{parent}\big(\mathrm{LF}(w, a)\big),\thinspace \mathrm{parent}\big(\mathrm{LF}(w, b)\big)\Big)
 $$
 
 因为每个词 $`w`$ 的虚树完全独立，多线程可以无锁并行处理全部词桶。在真实自然语料中，$`\mathrm{ST}(T^R)`$ 的平均深度仅 ~3.5～4.5（最大 ~150～220），所以算 `LCA` 默认只需 3 行沿父节点直爬的代码（零额外内存）；仅当遇到极端人工重复串（树深超过 $`512`$）时，才自动启用**重链剖分（HLD）**保证 $`O(\log S_{\mathrm{rep}})`$ 的最坏查询复杂度。
@@ -311,12 +314,14 @@ $$
 1. **当 $`L_{\min}(v) \lt k \lt L_{\max}(v)`$（非最长串）时**：因为 $`s_k`$ 与更长一格的 $`s_{k+1}`$ 属于同一个 `endpos` 等价类，$`s_k`$ 在语料中**每一次出现时，左边紧邻的词必然唯一**（就是 $`s_{k+1}`$ 的首词）！进而对任意后继词 $`w \in \mathcal{V}`$，只要 $`s_k w`$ 出现过，它的左边也同样唯一，因此
 
 $$
-c^\ast(s_k w) = \mathbb{1}\big[\mathrm{trans}_F(v, w) \ne 0\big], \qquad
-\sum_{w' \in \mathcal{V}} c^\ast(s_k w') = \deg_F(v), \qquad
-\gamma_{k+1}(s_k) = \begin{cases}
+\begin{aligned}
+c^\ast(s_k w) &= \mathbb{1}\big[\mathrm{trans}_F(v, w) \ne 0\big] \\
+\sum_{w' \in \mathcal{V}} c^\ast(s_k w') &= \deg_F(v) \\
+\gamma_{k+1}(s_k) &= \begin{cases}
 \hat{D}_{k+1,1}, & \deg_F(v) \gt 0 \\
 1, & \deg_F(v) = 0
 \end{cases}
+\end{aligned}
 $$
 
 （验证第三式：因为每条已见非 $`\mathrm{SEP}`$ 出边的 $`c^\ast`$ 全等于 $`1`$，分子是 $`\deg_F(v) \cdot \hat{D}_{k+1,1}`$，分母是 $`\deg_F(v)`$，约分后精确等于 $`\hat{D}_{k+1,1}`$！）
@@ -334,7 +339,7 @@ $$
 把第 1.2 节中每一层的递推写成线性混合算子 $`\mathcal{T}_h[P](w) = R_h(w) + b_h P(w)`$，其中 $`R_h(w)`$ 是该层直接保留给词 $`w`$ 的概率质量，$`b_h = \gamma(h)`$ 是交给更短上文的回退权重，满足 $`\sum_{w \in \mathcal{V}} R_h(w) + b_h = 1`$。两个相邻层的复合就是
 
 $$
-(R_1, b_1) \circ (R_2, b_2) = (R_1 + b_1 R_2,\thickspace b_1 b_2)
+(R_1, b_1) \circ (R_2, b_2) = (R_1 + b_1 R_2,\thinspace b_1 b_2)
 $$
 
 无有效续接的上下文对应恒等算子 $`(0, 1)`$。现在看状态 $`v`$（$`\deg_F(v) \gt 0`$）的非最长区间 $`[a, b]`$（其中 $`a = \max(1, L_{\min}(v) + 1)`$，$`b \lt L_{\max}(v)`$）：记第 $`t`$ 层的单例折扣为 $`d_t = \hat{D}_{t+1,1}`$（当 $`t + 1 \gt J`$ 时自然取 $`\bar{D}_1`$）。由非最长后缀引理，区间内每一层 $`t \in [a, b]`$ 对已见词 $`w`$ 贡献的条件概率都等于 $`\frac{1 - d_t}{\deg_F(v)}`$，回退权重都等于 $`d_t`$。从最长的第 $`b`$ 层一路退到第 $`a`$ 层，总回退权重是连乘 $`\prod_{j=a}^{b} d_j`$，而对任意已见续接词 $`w`$ 的累计保留质量是一个可以首尾相消的**望远镜级数（Telescoping Sum）**：
@@ -355,14 +360,18 @@ $$
 
 超出证据边界 $`J`$ 的部分按常数斜率 $`\log \bar{D}_1`$ 线性延伸，无需存储无限长数组，查询严格为 $`O(1)`$。
 
----
+## 4. 多阶查询与采样
 
-## 4. 复杂度、一次训练多阶查询与自回归采样
+### 4.1 构建与打分的复杂度
 
 - **构建复杂度**：反转流并行后缀数组与 Kasai LCP 最坏时间 $`O(M \log M)`$、峰值空间 $`O(M)`$（实测约 37～42 B/token）；按 `lcp == 0` 边界并行构造反转后缀树 $`\mathrm{ST}(T^R)`$ 为 $`O(M)`$；按词桶并行的虚树 Weiner 链接默认采用零内存直爬 LCA（超深树自动退回 HLD），最坏时间 $`O(E_{\mathrm{rep}} \log S_{\mathrm{rep}})`$；全阶折扣统计为 $`O(M + J)`$。
 - **打分复杂度**：流式维护影子状态与唯一后缀游标均摊 $`O(1)`$/token；回退时每个重复祖先状态全程仅查一次边表，整段非最长区间与唯一后缀区间均 $`O(1)`$ 跳跃，实测 32 线程吞吐达数千万至近亿 token/s。
-- **一次训练，任意阶评测**：因为 $`\bar{D}`$、$`\hat{D}_k`$ 与重复状态子自动机均与模型阶数 $`n`$ 无关，`AnyGram(order='inf')` 训练完成后，若要评测任意有限阶 $`n \ge 2`$，只需在占总状态约 23% 的 $`S_{\mathrm{rep}}`$ 上按需补算两项缓存即可得到与单独训练 $`n`$ 阶模型**逐比特一致**的结果：
-  1. 第 $`n`$ 阶原始频次直方图与顶层折扣 $`\hat{D}_n^{\mathrm{raw}}`$：其中出现 $`\ge 2`$ 次的串全部落在 $`S_{\mathrm{rep}}`$ 中，而只出现 1 次的长为 $`n`$ 的单例个数 $`n_1^{\mathrm{raw}}(n)`$ 由如下精确恒等式直接给出（无需扫描任何唯一状态）——因为长为 $`M`$ 的拼接流共有 $`M - n + 1`$ 个长度为 $`n`$ 的滑动窗口，扣除全部出现 $`\ge 2`$ 次的状态所占窗口，剩下的每个窗口恰好对应一个唯一的单例串：
+
+### 4.2 一次训练，多阶查询
+
+全局先验、回退折扣和重复状态索引都不依赖查询阶数。因此，在无界模型上查询有限阶时，只需为顶层补算两项统计量，结果与单独训练该阶模型逐位一致。
+
+1. 第 $`n`$ 阶原始频次直方图与顶层折扣 $`\hat{D}_n^{\mathrm{raw}}`$：其中出现 $`\ge 2`$ 次的串全部落在 $`S_{\mathrm{rep}}`$ 中，而只出现 1 次的长为 $`n`$ 的单例个数 $`n_1^{\mathrm{raw}}(n)`$ 由如下精确恒等式直接给出（无需扫描任何唯一状态）——因为长为 $`M`$ 的拼接流共有 $`M - n + 1`$ 个长度为 $`n`$ 的滑动窗口，扣除全部出现 $`\ge 2`$ 次的状态所占窗口，剩下的每个窗口恰好对应一个唯一的单例串：
 
 $$
 n_1^{\mathrm{raw}}(n) = (M - n + 1) - \sum_{\substack{
@@ -371,13 +380,14 @@ L_{\min}(v) \lt n \le L_{\max}(v)
 }} \mathrm{occ}[v]
 $$
 
-  2. 仅对 $`S_{\mathrm{rep}}`$ 中覆盖长度 $`n - 1`$ 的重复状态计算并稀疏缓存顶层回退权重 $`\gamma_n`$（任何唯一后缀上的顶层回退权重恒为 $`\hat{D}_{n,1}^{\mathrm{raw}}`$，无需存储）。
-- **精确下一词分布与自回归采样**：给定任意前缀（可为空）与任意阶数 $`1 \le n \le \infty`$，沿同一条后缀链把各层非零出边的保留概率稀疏累加到长度为 $`V`$ 的向量上，再叠加基底 $`P_{\mathrm{cont}}(\cdot \mid h_0)`$，即可得到严格归一的全词表条件分布 $`P(\cdot \mid h)`$（`next_probs()`），进而直接支持贪心、原分布与温度缩放的自回归文本生成（`generate()`）。
+2. 仅对 $`S_{\mathrm{rep}}`$ 中覆盖长度 $`n - 1`$ 的重复状态计算并稀疏缓存顶层回退权重 $`\gamma_n`$（任何唯一后缀上的顶层回退权重恒为 $`\hat{D}_{n,1}^{\mathrm{raw}}`$，无需存储）。
+
+### 4.3 下一词分布与采样
+
+给定任意前缀（可为空）与任意阶数 $`1 \le n \le \infty`$，沿同一条后缀链把各层非零出边的保留概率稀疏累加到长度为 $`V`$ 的向量上，再叠加基底 $`P_{\mathrm{cont}}(\cdot \mid h_0)`$，即可得到严格归一的全词表条件分布 $`P(\cdot \mid h)`$（`next_probs()`），进而直接支持贪心、原分布与温度缩放的自回归文本生成（`generate()`）。
 
 
----
-
-## 5. 单模型零重训文档级留一法（LOO）与防污染打分
+## 5. 文档级留一法与防污染打分
 
 在训练集自身上直接测无界模型（$`n = \infty`$）时，文档前几个词之后就会落入指向自身位置的唯一叶子（`occ == 1`），后续几乎以概率 $`1`$ 背诵全文，BPB 趋近于 $`0`$。传统的文档级留一法（Document-level LOO）需要把语料中的每一篇文档 $`d`$ 逐一剔除、用剩余 $`D - 1`$ 篇文档重新训练 $`D`$ 次，在大语料上计算量不可行。
 
@@ -417,7 +427,13 @@ $$
 \gamma'_n(v) = \frac{\gamma_n(v)\thinspace C(v) - \sum_{w' \in \mathrm{next}_e[v]} \Big[D_n\big(c(v, w')\big) - D_n\big(c(v, w') - c_e(v, w')\big)\Big]}{C'(v)}
 $$
 
-- **回退层最长串（$`k = \mathrm{len}[v]`$）**：新分母 $`T'(v) = T(v) - \sum_{w' \in \mathrm{next}_e[v]} \big(c^\ast(v, w') - c^{\ast\prime}(v, w')\big)`$，新回退权重
+- **回退层最长串（$`k = \mathrm{len}[v]`$）**：新分母
+
+$$
+T'(v) = T(v) - \sum_{w' \in \mathrm{next}_e[v]} \big(c^\ast(v, w') - c^{\ast\prime}(v, w')\big)
+$$
+
+新回退权重为
 
 $$
 \gamma'_{k+1}(v) = \frac{\gamma_{k+1}(v)\thinspace T(v) - \sum_{w' \in \mathrm{next}_e[v]} \Big[D_{k+1}\big(c^\ast(v, w')\big) - D_{k+1}\big(c^{\ast\prime}(v, w')\big)\Big]}{T'(v)}
@@ -428,7 +444,7 @@ $$
 
 与“真删 1 篇重训 $`D`$ 次”相比，唯一差异仅来自全局折扣参数 $`\hat{D}_k`$ 随单篇文档产生的 $`O(L_e / N)`$ 微小偏移：在固定 $`\hat{D}_k`$ 的对拍实验中，单元测试全阶逐 token 误差 $`\lt 3 \times 10^{-14}`$，20,000 组随机小语料（74 万余个文档–阶数组合）最坏误差 $`\lt 4 \times 10^{-13}`$；不固定折扣时，在开源中英代码混合语料前 80 篇（21,784 tokens）上与暴力重训 80 次的 BPB-inf 差距仅 $`3.5 \times 10^{-5}`$（`3.29728` vs `3.29732`）。
 
-### 5.4 统一连续参数：`loo` $`\in (-\infty, 1]`$（负数关闭，$`[0, 1]`$ 为阈值）
+### 5.4 如何选择要扣减的文档
 
 上述扣减引擎用单个数值参数 `loo` $`\le 1`$ 统一标准打分、固定全局折扣下的文档级留一与防污染打分（负数默认 `-1.0` 关闭扣减，$`\tau \in [0, 1]`$ 为重叠率阈值）：
 
@@ -439,7 +455,7 @@ $$
 \mathrm{overlap}(d, d') = \frac{1}{L}\left|\bigcup_{\substack{
 0 \le i \lt L \\
 \text{leaf}(i) \in d'
-}} [\thinspace i - l_i + 1,\thickspace i\thinspace]\right| \in [0, 1]
+}} [\thinspace i - l_i + 1,\thinspace i\thinspace]\right| \in [0, 1]
 $$
 
 由于后缀自动机每步最长匹配长度至多增 1（$`l_i \le l_{i-1} + 1`$），区间左右端点 $`i - l_i + 1`$ 与 $`i`$ **同时单调不减**，因此每个候选文档只需维护一个 `last_end` 即可在 $`O(1)`$/步内精确算出并集大小。取最大重叠训练文档 $`d^\ast = \arg\max_{d'} \mathrm{overlap}(d, d')`$，当且仅当 $`\mathrm{overlap}(d, d^\ast) \gt 0`$ 且 $`\mathrm{overlap}(d, d^\ast) \ge \tau`$ 时令 $`e = d^\ast`$ 执行动态扣减。
@@ -450,9 +466,7 @@ $$
 - **`loo=0.5`**（或任意 $`0 \lt \tau \lt 1`$）：覆盖率达到 $`\tau`$ 时扣减 $`d^\ast`$，既能拦截 90%～100% 近重复污染，又对干净测试文档几乎零误伤；
 - **`loo=1`**：仅当 100% 匹配训练文档（完整训练文档或 100% 原文摘录）时扣减；在训练集上实现**固定全局折扣下的**严格文档级留一（机器精度内一致；若连折扣一起重估则仅差 $`O(L_e / N)`$），在无 100% 匹配的干净测试文档上自动等价于不扣减（`loo < 0`）。
 
----
-
-## 6. 任意 $`k \ge 2`$ 段替换的 LOO 一阶微扰（`score_delete_words`）
+## 6. 删词微扰
 
 在词表优化（如高阶 BytePiece 剪枝）或序列压缩研究中，核心问题是：如果将语料中某个 token $`w`$ 全局替换为长度为 $`k \ge 2`$ 的替代序列 $`\mathbf{a} = (a_0, a_1, \dots, a_{k-1})`$，文档级 LOO 的 $`n`$ 阶总比特损失会改变多少？逐词重建 $`|V|`$ 次后缀自动机显然不可行；借助已有 SAM 与第 5 节的 LOO 扣减机制，可在单遍扫描内算出全部候选词的一阶微扰。
 
@@ -480,19 +494,33 @@ $$
 \widetilde{P}_{\mathrm{emp}}(a_j) = \frac{c(a_j) + m_j c(w) + \varepsilon}{N + (k - 1)\thinspace c(w) + \varepsilon V}, \qquad m_j = \sum_{i=0}^{k-1} \mathbb{1}[a_i = a_j]
 $$
 
-- **有限阶原始频次顶层（总上下文长度 $`m = n - 1`$）**：记原上下文节点在长度 $`l`$ 下的 LOO 有效频次、目标后继频次与顶层折扣和为 $`(C, c_{\mathrm{tgt}}, \mathrm{sd})`$（沿 $`p_j`$ 转移得到的上下文状态须沿后缀链接回退至满足 $`L_{\min}(u) \lt m \le L_{\max}(u)`$，以防落入更长的合并等价类）：
-  - **$`j = 0`$（上下文 $`s`$，长度 $`n - 1`$）**：原流中 $`s \cdot a_0`$ 与 $`s \cdot w`$ 互斥且 $`w`$ 全部转为 $`a_0`$，分母严格守恒、分子严格相加：$`C'(s) = C(s)`$，$`c'(s, a_0) = c(s, a_0) + c(s, w)`$，$`\mathrm{sd}'(s) = \mathrm{sd}(s) - D_n(c(s, a_0)) - D_n(c(s, w)) + D_n(c'(s, a_0))`$；
-  - **$`j \ge 1`$（上下文 $`s \cdot p_j`$，长度 $`n - 1`$，含 $`n - 1 \lt j`$ 时完全落在 $`p_j`$ 内部的情形）**：每次 $`s \cdot w`$ 都在新流中生成一次新的 $`s \cdot p_j`$ 且后继为 $`a_j`$：$`C'(s \cdot p_j) = C(s \cdot p_j) + c(s, w)`$，$`c'(s \cdot p_j, a_j) = c(s \cdot p_j, a_j) + c(s, w)`$，$`\mathrm{sd}' = \mathrm{sd} - D_n(c(s \cdot p_j, a_j)) + D_n(c'(s \cdot p_j, a_j))`$。
+#### 有限阶顶层：原始频次
 
-- **非顶层延续计数层与超几何交集估计**：合并两支左邻集合（大小分别为 $`c_1, c_2`$，父上下文左邻上界为 $`L_{\mathrm{par}}`$：非空 $`s`$ 取 $`c^\ast(s)`$，$`s = \varepsilon`$ 取活跃词表大小 $`V_{\mathrm{active}}`$）时，用超几何交集期望估计重合左邻数
+令 $`m = n - 1`$。沿 $`p_j`$ 转移后，沿后缀链接回退到满足 $`L_{\min}(u) \lt m \le L_{\max}(u)`$ 的状态。记其留一后的有效频次、目标后继频次和折扣和为 $`(C, c_{\mathrm{tgt}}, \mathrm{sd})`$。
+
+- **$`j = 0`$（上下文 $`s`$，长度 $`n - 1`$）**：原流中 $`s \cdot a_0`$ 与 $`s \cdot w`$ 互斥且 $`w`$ 全部转为 $`a_0`$，分母严格守恒、分子严格相加：$`C'(s) = C(s)`$，$`c'(s, a_0) = c(s, a_0) + c(s, w)`$。折扣和更新为
+
+$$
+\mathrm{sd}'(s) = \mathrm{sd}(s) - D_n(c(s, a_0)) - D_n(c(s, w)) + D_n(c'(s, a_0))
+$$
+
+- **$`j \ge 1`$（上下文 $`s \cdot p_j`$，长度 $`n - 1`$，含 $`n - 1 \lt j`$ 时完全落在 $`p_j`$ 内部的情形）**：每次 $`s \cdot w`$ 都在新流中生成一次新的 $`s \cdot p_j`$ 且后继为 $`a_j`$：$`C'(s \cdot p_j) = C(s \cdot p_j) + c(s, w)`$，$`c'(s \cdot p_j, a_j) = c(s \cdot p_j, a_j) + c(s, w)`$。折扣和更新为
+
+$$
+\mathrm{sd}' = \mathrm{sd} - D_n(c(s \cdot p_j, a_j)) + D_n(c'(s \cdot p_j, a_j))
+$$
+
+#### 回退层：续接计数与超几何交集估计
+
+合并两支左邻集合（大小分别为 $`c_1, c_2`$，父上下文左邻上界为 $`L_{\mathrm{par}}`$：非空 $`s`$ 取 $`c^\ast(s)`$，$`s = \varepsilon`$ 取活跃词表大小 $`V_{\mathrm{active}}`$）时，用超几何交集期望估计重合左邻数
 
 $$
 c_{\cap} = \mathrm{round}\left(\frac{c_1 c_2}{\max(L_{\mathrm{par}},\thinspace c_1,\thinspace c_2,\thinspace 1)}\right) \in [0,\thinspace \min(c_1, c_2)]
 $$
 
-  - **$`j = 0`$（合并出边 $`a_0`$ 与 $`w`$）**：$`c^{\ast\prime}(s\cdot a_0) = c_a + c_w - c_{\cap}`$，总分母同步扣减重叠 $`T'(s) = T(s) - c_{\cap}`$，折扣和同步变为 $`\mathrm{sd}' = \mathrm{sd} - D(c_a) - D(c_w) + D(c^{\ast\prime})`$，严格保持局部概率和为 $`1`$；在非最长望远镜区间内（$`L_{\mathrm{par}} = 1`$），若 $`a_0`$ 与 $`w`$ 均存活则有效出度减 $`1`$；
-  - **$`j \ge 1`$（上下文 $`s \cdot p_j`$ 新增后继 $`a_j`$）**：$`c^{\ast\prime}(s\cdot p_j\cdot a_j) = c_{pa} + c_w - c_{\cap}`$，分母 $`T'(s\cdot p_j) = T(s\cdot p_j) + c_w - c_{\cap}`$，$`\mathrm{sd}' = \mathrm{sd} - D(c_{pa}) + D(c^{\ast\prime})`$；当上下文为 $`p_j`$ 的内部真后缀 $`a_{j-m}\cdots a_{j-1}`$（$`1 \le m \lt j`$，仅 $`k \ge 3`$ 存在）时，其左邻固定为 $`a_{j-m-1}`$，故 $`c_w = 1`$ 且重合指示 $`c_{\cap} \in \{0, 1\}`$ 通过查询原 SAM 是否已含 $`a_{j-m-1}\cdots a_j`$ 精确判定；
-  - **1 阶续接基底（$`m = 0`$）**：$`j = 0`$ 时 $`c_1' = c^\ast(a_0) + c^\ast(w) - c_{\cap,0}`$、$`\mathrm{tc}_1' = \mathrm{tc}_1 - c_{\cap,0}`$；$`j \ge 1`$ 时若原流不含 2-gram $`(a_{j-1}, a_j)`$，则 $`c_1' = c^\ast(a_j) + 1`$、$`\mathrm{tc}_1' = \mathrm{tc}_1 + 1`$。
+- **$`j = 0`$（合并出边 $`a_0`$ 与 $`w`$）**：$`c^{\ast\prime}(s\cdot a_0) = c_a + c_w - c_{\cap}`$，总分母同步扣减重叠 $`T'(s) = T(s) - c_{\cap}`$，折扣和同步变为 $`\mathrm{sd}' = \mathrm{sd} - D(c_a) - D(c_w) + D(c^{\ast\prime})`$，严格保持局部概率和为 $`1`$；在非最长望远镜区间内（$`L_{\mathrm{par}} = 1`$），若 $`a_0`$ 与 $`w`$ 均存活则有效出度减 $`1`$；
+- **$`j \ge 1`$（上下文 $`s \cdot p_j`$ 新增后继 $`a_j`$）**：$`c^{\ast\prime}(s\cdot p_j\cdot a_j) = c_{pa} + c_w - c_{\cap}`$，分母 $`T'(s\cdot p_j) = T(s\cdot p_j) + c_w - c_{\cap}`$，$`\mathrm{sd}' = \mathrm{sd} - D(c_{pa}) + D(c^{\ast\prime})`$；当上下文为 $`p_j`$ 的内部真后缀 $`a_{j-m}\cdots a_{j-1}`$（$`1 \le m \lt j`$，仅 $`k \ge 3`$ 存在）时，其左邻固定为 $`a_{j-m-1}`$，故 $`c_w = 1`$ 且重合指示 $`c_{\cap} \in \{0, 1\}`$ 通过查询原 SAM 是否已含 $`a_{j-m-1}\cdots a_j`$ 精确判定；
+- **1 阶续接基底（$`m = 0`$）**：$`j = 0`$ 时 $`c_1' = c^\ast(a_0) + c^\ast(w) - c_{\cap,0}`$、$`\mathrm{tc}_1' = \mathrm{tc}_1 - c_{\cap,0}`$；$`j \ge 1`$ 时若原流不含 2-gram $`(a_{j-1}, a_j)`$，则 $`c_1' = c^\ast(a_j) + 1`$、$`\mathrm{tc}_1' = \mathrm{tc}_1 + 1`$。
 
 ### 6.3 右端：$`k - 1`$ 层回退桥的严格顺序恢复
 
@@ -504,50 +532,75 @@ $$
 
 当原游标不再包含 $`w`$（$`l \le t`$）**且**全部 $`k - 1`$ 个桥层上下文均已失配时停止前瞻，既保持早停效率，又确保低频或单篇独占词 $`w`$ 仍能准确获得桥层恢复收益。
 
----
+## 7. 在线文档缓存（`cache`）
 
-## 7. 任意阶在线文档缓存（`cache`）
+假设一篇文章反复提到“后缀自动机”。读到第二个“后缀”时，我们已经有了两条线索：**“自动机”在本文中出现过**，而且**它曾紧跟在“后缀”之后**。前者是词频，后者是给定上下文的后继频次。在线文档缓存依次利用这两条线索，修正全局模型给出的概率。
 
-自然语言与程序代码均存在强烈的**文档内主题突发（burstiness）与短语复现**：同一实体名、术语、局部变量或代码模板往往在单篇文档内反复出现。在保持零重训、零 `.agm` 改动与**零额外超参**的约束下，`any-gram` 在推理期以全局 `AnyGram` 为 0 阶先验基底，在当前文档因果前文 $`w_{\lt t}`$ 上在线构建文档级任意阶模型，并与全局模型分层贝叶斯嵌套融合。
+> 每篇文档从空缓存开始。预测第 $`t`$ 个位置时只使用此前的词，看到真实词后再更新计数。下文从 0 开始编号，因此 $`t`$ 也表示已读词数。
 
-### 7.1 1 阶文档主题层：Dirichlet–Witten-Bell 后验预测
+### 7.1 本文中出现过哪些词？
 
-对单篇文档 $`w_0, w_1, \dots, w_{L-1}`$，在预测位置 $`t \ge 1`$ 时记前文 $`w_{\lt t}`$ 中词 $`v`$ 的精确出现次数为 $`c_t(v) = \sum_{s \lt t} \mathbb{1}[w_s = v]`$，已见去重词数为 $`U_t = |\{w_0, \dots, w_{t-1}\}| \in [1, t]`$。`any-gram` 在计算 $`P_{\mathrm{AG}}(w \mid h)`$ 的同时已经算出到达 1 阶基底的精确总回退质量 $`b(h) = \prod_k \gamma_k(h_{\lt k}) \in (0, 1]`$（$`n = 1`$ 或句首时 $`b(h) = 1`$）。
+记当前前文为 $`h = w_{\lt t}`$，$`c_t(w)`$ 为词 $`w`$ 在其中的出现次数，$`U_t`$ 为不同词的个数。全局模型给出预测 $`P_{\mathrm{AG}}(w \mid h)`$，同时得到回退到 1 阶的总概率质量 $`b(h)`$，即沿途回退权重的乘积。
 
-将文档内 1 阶预测建模为以全局模型 $`P_{\mathrm{AG}}(\cdot \mid h)`$ 为先验均值、以 Witten-Bell / 回退置信度 $`\alpha_t(h) = U_t / b(h)`$ 为先验集中度的 **Dirichlet–Multinomial 后验预测**（句首 $`t = 0`$ 时退化为 $`P_{\mathrm{AG}}`$）：
+当 $`t = 0`$ 时，直接使用全局预测。否则，取全局预测为先验均值，令先验强度为 $`\alpha_t(h) = U_t / b(h)`$。按 Dirichlet 后验预测的形式，有
 
 $$
-P^{(1)}(w \mid h) = \frac{\alpha_t(h)\thinspace P_{\mathrm{AG}}(w \mid h) + c_t(w)}{\alpha_t(h) + t} = \frac{U_t\thinspace P_{\mathrm{AG}}(w \mid h) + b(h)\thinspace c_t(w)}{U_t + b(h)\thinspace t}
+\begin{aligned}
+P^{(1)}(w \mid h) &= \frac{\alpha_t(h)\thinspace P_{\mathrm{AG}}(w \mid h) + c_t(w)}{\alpha_t(h) + t} \\
+ &= \frac{U_t\thinspace P_{\mathrm{AG}}(w \mid h) + b(h)\thinspace c_t(w)}{U_t + b(h)\thinspace t}
+\end{aligned}
 $$
 
-高阶长匹配处 $`b(h) \ll 1 \implies \alpha_t(h) \gg t`$ 自动保护全局精确搭配；低阶或失配处 $`b(h) = 1`$ 退化为标准 Witten-Bell 权重 $`t / (t + U_t)`$，在重复度高的代码文档（$`U_t \ll t`$）上自动给缓存更高权重。
+把这个式子看成全局预测和文档词频 $`c_t(w)/t`$ 的加权平均，就能看出两者的分工：
 
-### 7.2 高阶文档短语归纳层：$`O(L)`$ 惰性在线后缀树
+- 完全回退时，$`b(h) = 1`$，文档词频的权重是 Witten–Bell 权重 $`t/(U_t + t)`$。前文重复越多，这个权重越大。
+- 固定前文计数时，$`b(h)`$ 越小，文档词频的权重 $`b(h)t/(U_t + b(h)t)`$ 越低，全局模型已经学到的搭配就越不容易被冲淡。
 
-对于查询阶数 $`n \ge 2`$（或 $`n = \infty`$），在当前文档前文上维护一棵以反转后缀 $`(w_{t-1}, w_{t-2}, \dots)`$ 为路径的**惰性在线后缀树**（根节点为 `0`，每个节点 $`u`$ 仅存精确整数总频次 $`Z_u`$、不同后继数 $`U_u`$ 及后继计数表 $`c_u(\cdot)`$，满足 $`\sum_v c_u(v) = Z_u`$）：
+### 7.2 相同的上下文后面出现过哪些词？
 
-1. **逐层后验预测（$`k = 2, \dots, \min(n,\, t + 1)`$）**：从根出发依次沿 $`w_{t-1}, w_{t-2}, \dots`$ 匹配直至首个缺失边或达到 $`n - 1`$ 步。对沿途命中的每个节点 $`u`$（对应后缀长度 $`k - 1`$），以带 1 个单位基础先验的 Witten-Bell 集中度 $`1 + U_u`$ 递归更新：
+当 $`n = 1`$ 时，上一节已经给出了最终预测。否则，从最后一个词开始向前匹配，依次查找长度为 $`1, 2, \dots`$ 的后缀，直到遇到未记录的后缀、到达文档开头或达到 $`n-1`$ 的长度上限。
+
+**预测**。每个匹配的后缀对应字典树中的节点 $`u`$。记节点记录的后继词频为 $`c_u(w)`$，总次数为 $`Z_u = \sum_w c_u(w)`$，不同后继词的个数为 $`U_u`$。对于长度为 $`k-1`$ 的后缀，以前一层预测为先验均值，取强度 $`1 + U_u`$：
 
 $$
 P^{(k)}(w \mid h) = \frac{(1 + U_u)\thinspace P^{(k-1)}(w \mid h) + c_u(w)}{1 + U_u + Z_u}
 $$
 
-2. **LZ78 式惰性生长**：观测到 $`w_t`$ 后，将本次命中的全部节点用 $`w_t`$ 递增计数（$`Z_u \leftarrow Z_u + 1,\; c_u(w_t) \leftarrow c_u(w_t) + 1`$，若 $`w_t`$ 首次出现在 $`u`$ 下则 $`U_u \leftarrow U_u + 1`$），并在首个失配边处**至多新建 1 个子节点**（初始化 $`Z = 1, U = 1, c(w_t) = 1`$）。单篇长度为 $`L`$ 的文档总节点数严格 $`\le L`$，内存严格 $`O(L)`$（线程局部 L1/L2 常驻）。
+**更新**。读到 $`w_t`$ 后，更新文档词频和所有命中节点的后继计数。在第一条缺失的边上，最多新建一个节点，记录 $`w_t`$ 为它的第一个后继。因此，长度为 $`L`$ 的文档至多新增 $`L`$ 个节点。节点只统计自创建以来的后继，不会回扫前文补齐更早的计数。
 
-该分层构造同时满足五项严格性质：
-1. **零超参数**：既无衰减率、无窗口截断，也无任何待校准参数，全程纯整数计数；
-2. **严格归一**：每层分母与先验权重仅依赖历史 $`w_{\lt t}`$ 且 $`\sum_w c_u(w) = Z_u`$，归纳即得对任意 $`n, h, t`$ 恒有 $`\sum_{w \in V} P^{(n)}(w \mid h) \equiv 1`$，原生支持 `next_probs` 与 `generate`；
-3. **跨阶严格统一与收敛**：$`n = 1`$ 时退化为纯 1 阶缓存 $`P^{(1)}`$；当 $`n - 1`$ 超过全局与文档内的最长匹配后缀长度时，有限阶 $`n`$ 与 $`\infty`$ 阶严格逐位一致；
-4. **零模型负担**：不修改 `.agm` 文件格式，不增加任何训练耗时与模型内存，对任意已保存模型即开即用；
-5. **与 LOO 正交精确**：在 `loo` 模式下，$`P_{\mathrm{AG}}^{(-e)}(w \mid h)`$ 与 $`b^{(-e)}(h)`$ 采用排除文档 $`e`$ 的精确扣减值，而在线后缀树仅依赖当前文档因果前文 $`w_{\lt t}`$，因此在固定全局折扣下与“删文重训后开启 `cache=True`”逐位一致（误差 $`\lt 10^{-11}`$）。
+**归一化**。把两式分别对词表求和，分子中计数项的和分别为 $`t`$ 和 $`Z_u`$。只要上一层概率之和为 1，这一层也为 1。由此可以直接得到 `next_probs()` 和 `generate()` 所需的分布。
 
-### 7.3 缓存感知的 $`k \ge 2`$ 删词微扰（`score_delete_words(..., cache=True)`）
+**与留一法配合**。第 5 节的扣减只改变全局概率和回退质量。缓存照常读取当前文档的前文。在固定折扣的测试中，结果与删去对应训练文档、重训后再开启缓存的逐词误差小于 $`10^{-11}`$。
 
-将单篇文档 $`d`$ 中所有 $`w`$ 替换为长度 $`k \ge 2`$ 的 $`(a_0, \dots, a_{k-1})`$（净增长度 $`s = k - 1`$）时，记位置 $`i`$ 上高阶后缀树相对 1 阶概率 $`P^{(1)}_i`$ 的仿射复合系数为 $`p_{\mathrm{trie},i} = \prod_{j=1}^{m_i} \frac{1 + U_{u_j}}{1 + U_{u_j} + Z_{u_j}}`$、保留截距为 $`R_{\mathrm{trie},i} = P_{\mathrm{final},i} - p_{\mathrm{trie},i} P^{(1)}_i`$，在单篇文档内按四项分解即可在 $`O(L)`$ 内同时算出全部 $`M`$ 个候选词的缓存微扰：
+### 7.3 删词后，缓存如何变化？
+
+沿用第 6 节的替换规则，将每个 $`w`$ 拆为 $`(a_0, \dots, a_{k-1})`$，每次替换使序列增加 $`s = k - 1`$ 个词。除了替换位置和紧随其后的上下文，后文读到的词频与前文长度也会改变。
+
+第 7.2 节的每次更新都是关于上一层预测的仿射变换。设位置 $`i`$ 匹配到 $`m_i`$ 个节点，将这些变换复合：
+
+$$
+\begin{aligned}
+P_{\mathrm{final},i} &= R_{\mathrm{trie},i} + p_{\mathrm{trie},i} P^{(1)}_i \\
+p_{\mathrm{trie},i} &= \prod_{j=1}^{m_i} \frac{1 + U_{u_j}}{1 + U_{u_j} + Z_{u_j}}
+\end{aligned}
+$$
+
+其中截距是各节点对预测的直接贡献，乘积则表示词频层的变化能传递多少。`score_delete_words(..., cache=True)` 据此估计四项影响：
 
 1. **左端替换（$`x_i = w`$）**：对每个子步 $`j \in \{0, \dots, k - 1\}`$，将第 6.2 节的微扰 $`(\tilde{P}_{\mathrm{AG}}, \tilde{b}_j)`$ 与精确更新的 1 阶整数计数 $`(c'_{i,j}, t'_{i,j}, U'_{i,j})`$ 混合，再沿替换后局部后缀走在线后缀树——其中 $`j = 0`$ 合并原树中 $`w`$ 与 $`a_0`$ 的后继计数，$`j \ge 1`$ 注入由前文 $`w`$ 拆分带来的内部转移计数（深度 $`\le j`$ 注入 $`c_i(w)`$，深度 $`\gt j`$ 注入原树同后缀处 $`w`$ 的计数 $`c_{h}(w)`$）；
-2. **右端双层回退桥（$`q = i + 1 + t`$）**：全局 SAM 桥层由第 6.3 节与 `tail_prod` 给出微扰 $`P^{(1)}_r`$ 并经 $`R_{\mathrm{trie},q} + p_{\mathrm{trie},q} P^{(1)}_r`$ 映射；同时在前向扫描精确因果状态下，利用 $`P_{\mathrm{final}} = R_{\mathrm{hi}} + p_{\mathrm{hi}}(R_{\mathrm{lo}} + p_{\mathrm{lo}} P^{(1)})`$ 在文档后缀树内插入 $`k - 1`$ 个新增桥层 $`(a_{k-1}\cdots a_{k-m} R_t)`$，与全局桥层零重复计数；
-3. **全局 1 阶子词缓存命中增益（非线性精确 `C1`）**：维护本篇已见候选词的活跃子词倒排表（50k 全词表实测 ~3 次探查/token），经链式因子 $`p_{\mathrm{trie},q}`$ 精确累加非线性增益 $`+\log_2\big(1 + \frac{p_{\mathrm{trie},q} b_q}{(U_q + b_q q) P_{\mathrm{final},q}}\mathrm{mult}(w, x_q) c_q(w)\big)`$；
-4. **全局长度 $`t`$ 稀释损失（后缀和 `C2`）**：令 $`g_q^{(Z)} = \frac{p_{\mathrm{trie},q} b_q P^{(1)}_q}{(U_q + b_q q) P_{\mathrm{final},q} \ln 2}`$，单遍逆向后缀和即得 $`s \sum_{q \gt i} g_q^{(Z)}`$（并对 $`w`$ 自身后续出现抵消自项；因无衰减率，不存在跨位衰减位移项）。
+2. **右端双层回退桥（$`q = i + 1 + t`$）**：全局 SAM 桥层由第 6.3 节与 `tail_prod` 给出微扰 $`P^{(1)}_r`$ 并经 $`R_{\mathrm{trie},q} + p_{\mathrm{trie},q} P^{(1)}_r`$ 映射；同时在前向扫描的精确因果状态下，利用 $`P_{\mathrm{final}} = R_{\mathrm{hi}} + p_{\mathrm{hi}}(R_{\mathrm{lo}} + p_{\mathrm{lo}} P^{(1)})`$ 在文档后缀树内插入 $`k - 1`$ 个新增桥层 $`(a_{k-m}\cdots a_{k-1} R_t)`$，与全局桥层零重复计数；
+3. **子词命中增益**：维护本篇已见候选词的活跃子词倒排表（50k 全词表实测 ~3 次探查/token），经链式因子 $`p_{\mathrm{trie},q}`$ 精确累加非线性增益：
 
-在 1,500 篇混合语料（50k 词表）上与逐词暴力替换重训对拍，`score_delete_words(..., cache=True)` 在 `order = 1 / 2 / 4 / 'inf'` 上相关性分别达 $`r = 0.998 / 0.970 / 0.984 / 0.983`$（$`n = \infty`$ 时 $`\rho = 0.981`$）。
+$$
+\log_2\big(1 + \frac{p_{\mathrm{trie},q} b_q}{(U_q + b_q q) P_{\mathrm{final},q}}\mathrm{mult}(w, x_q) c_q(w)\big)
+$$
+
+4. **前文变长的稀释损失**：令 $`g_q^{(Z)} = \frac{p_{\mathrm{trie},q} b_q P^{(1)}_q}{(U_q + b_q q) P_{\mathrm{final},q} \ln 2}`$，单遍逆向后缀和即得 $`s \sum_{q \gt i} g_q^{(Z)}`$（并对 $`w`$ 自身后续出现抵消自项）。
+
+在 1,500 篇混合文档上，用 30 个候选词逐词替换并重训，得到以下 Pearson 相关系数。它衡量微扰估计与重训结果的一致程度，不表示两者相等。
+
+| `order` | 1 | 2 | 4 | `inf` |
+| :--- | ---: | ---: | ---: | ---: |
+| Pearson *r* | 0.998 | 0.970 | 0.984 | 0.983 |
+
+无穷阶下，Spearman 等级相关系数为 **0.981**。
