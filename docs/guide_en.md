@@ -21,13 +21,13 @@ AnyGram(order='inf', m_prior=1e5, eps=1e-4, n_threads=32, verbose=False)
 | Method / Property | Description |
 | :--- | :--- |
 | `fit(docs, vocab_size=None, compact=True)` | Fit the model and return `self`. `docs` accepts nested sequences, 2D NumPy arrays, or zero-copy `(flat, lens)` (`flat` as contiguous `uint32` or `int32`, `lens` as `uint32`); `compact=False` skips compact encoding and builds an in-memory flat view directly (still supports `save()`). |
-| `score(docs, order=None, loo=-1.0, cache=-1.0)` | Return `(total_bits, total_tokens)` where bits = $`-\sum \log_2 P(w_i \mid w_{ \lt i })`$; `order=None` uses the fitted order; `loo < 0` disables LOO and `[0, 1]` sets the overlap threshold; `cache < 0` disables cache and `[0, 1]` sets the full-prefix geometric decay $`\beta`$. |
-| `scores(docs, order=None, loo=-1.0, cache=-1.0)` | Return `list[np.ndarray]`, one `float64` array of per-token bits ($`-\log_2 P`$) per document (sums to `score()`'s total bits). |
-| `ppl(docs, order=None, loo=-1.0, cache=-1.0)` | Return per-token perplexity $`2^{\text{total\_bits} / \text{total\_tokens}}`$. |
-| `bpb(docs, byte_lens, order=None, loo=-1.0, cache=-1.0)` | Return bits per byte $`\text{total\_bits} / \sum \text{byte\_lens}`$. |
-| `score_delete_words(docs, splits, order=None, loo=1.0, cache=-1.0)` | First-order perturbation of $`n`$-gram NLL when replacing each candidate $`w \to (a_0, \dots, a_{k-1})`$ ($`k \ge 2`$); `loo` and `cache` follow the same numeric convention as `score()` (negative disables, `[0, 1]` enables); returns `(left_gain, right_gain, counts)` (deletion loss is `-(left_gain + right_gain)`). |
-| `next_probs(prefix=(), order=None, cache=-1.0)` | Return exact next-token probability distribution `float64[V]` for an optional `prefix` (normalized; sums to `1` up to ~$`10^{-16}`$ floating-point rounding); supports `cache` decay $`\beta \in [0, 1]`$. |
-| `generate(prefix=(), max_tokens=64, order=None, temperature=1.0, eos_token=None, seed=None, cache=-1.0)` | Autoregressively sample up to `max_tokens` new token IDs (`temperature=0` is greedy; supports `cache`). |
+| `score(docs, order=None, loo=-1.0, cache=False)` | Return `(total_bits, total_tokens)` where bits = $`-\sum \log_2 P(w_i \mid w_{ \lt i })`$; `order=None` uses the fitted order; `loo < 0` disables LOO and `[0, 1]` sets the overlap threshold; `cache=True` enables the zero-hyperparameter any-order online document cache. |
+| `scores(docs, order=None, loo=-1.0, cache=False)` | Return `list[np.ndarray]`, one `float64` array of per-token bits ($`-\log_2 P`$) per document (sums to `score()`'s total bits). |
+| `ppl(docs, order=None, loo=-1.0, cache=False)` | Return per-token perplexity $`2^{\text{total\_bits} / \text{total\_tokens}}`$. |
+| `bpb(docs, byte_lens, order=None, loo=-1.0, cache=False)` | Return bits per byte $`\text{total\_bits} / \sum \text{byte\_lens}`$. |
+| `score_delete_words(docs, splits, order=None, loo=1.0, cache=False)` | First-order perturbation of $`n`$-gram NLL when replacing each candidate $`w \to (a_0, \dots, a_{k-1})`$ ($`k \ge 2`$); `loo` follows the same numeric convention as `score()` (default `1.0`), and `cache=True` enables the any-order online document cache; returns `(left_gain, right_gain, counts)` (deletion loss is `-(left_gain + right_gain)`). |
+| `next_probs(prefix=(), order=None, cache=False)` | Return exact next-token probability distribution `float64[V]` for an optional `prefix` (normalized; sums to `1` up to ~$`10^{-16}`$ floating-point rounding); supports `cache=True`. |
+| `generate(prefix=(), max_tokens=64, order=None, temperature=1.0, eos_token=None, seed=None, cache=False)` | Autoregressively sample up to `max_tokens` new token IDs (`temperature=0` is greedy; supports `cache=True`). |
 | `save(path)` / `AnyGram.load(path, n_threads=32, unpack=False)` | Save or zero-copy `mmap`-load `.agm` (`ANYGRAM1`); `unpack=True` expands to an in-memory flat view for higher scoring throughput. |
 | `free()` / `with AnyGram.load(...) as lm:` | Deterministically release C++ buffers and `mmap` handles (also supported via context manager). |
 | `order` / `vocab_size` / `global_discount` | Read-only properties: fitted order (`'inf'` or int), vocabulary size, and pooled prior tuple $`(\bar{D}_1, \bar{D}_2, \bar{D}_3)`$. |
@@ -86,29 +86,24 @@ On a 300 MB corpus (32 threads, flat view `compact=False`), `loo=1` reaches **21
 
 Two boundary notes: (1) all counts, $`c^\ast`$, and backoff weights are deducted exactly, while global discounts $`\hat{D}_k`$ stay fixed at their full-corpus estimates (differing from discount-refit LOO by the single-document token share $`O(L_d / N)`$); (2) anti-contamination mode deducts at most the single closest training document per input and locates overlap via corpus-unique matches (`occ == 1`)—see [Algorithm §5](algorithm_en.md#5-zero-retrain-document-level-loo--anti-contamination-scoring) for details.
 
-### Full-Prefix Geometric Cache (`cache`)
+### Any-Order Online Document Cache (`cache`)
 
-`score()`, `scores()`, `bpb()`, `ppl()`, `next_probs()`, `generate()`, and `score_delete_words()` all accept an optional `cache` argument (default `-1.0`; negative disables cache, `[0, 1]` sets the geometric decay, symmetric with `loo`). It requires zero retraining and zero `.agm` format changes, works on any existing model at any order ($`1 \le n \le \infty`$), and composes cleanly with `loo` and deletion perturbation:
+`score()`, `scores()`, `bpb()`, `ppl()`, `next_probs()`, `generate()`, and `score_delete_words()` all accept a boolean `cache: bool = False` option with zero extra hyperparameters. It requires zero retraining and zero `.agm` format changes, works on any existing model at any order ($`1 \le n \le \infty`$), and composes cleanly with `loo` and deletion perturbation:
 
 ```python
-# Recommended: full-prefix geometric decay cache=0.995 (half-life ~138 tokens, no window cutoff)
-eval_bpb = lm.bpb(test_docs, test_byte_lens, order='inf', cache=0.995)
+# Enable zero-hyperparameter any-order online document cache (matches query order=1..inf)
+eval_bpb = lm.bpb(test_docs, test_byte_lens, order='inf', cache=True)
 
 # Composable with LOO, exact next-token probabilities, generation, and deletion perturbation
-loo_cache_bpb = lm.bpb(train_docs, train_byte_lens, order='inf', loo=1, cache=0.995)
-probs = lm.next_probs(prefix=[10, 25, 300], order='inf', cache=0.995)
-gen = lm.generate(prefix=[10, 25, 300], max_tokens=32, seed=42, cache=0.995)
-lg, rg, cc = lm.score_delete_words(train_docs, [(300, (10, 25))], order='inf', loo=1, cache=0.995)
+loo_cache_bpb = lm.bpb(train_docs, train_byte_lens, order='inf', loo=1, cache=True)
+probs = lm.next_probs(prefix=[10, 25, 300], order='inf', cache=True)
+gen = lm.generate(prefix=[10, 25, 300], max_tokens=32, seed=42, cache=True)
+lg, rg, cc = lm.score_delete_words(train_docs, [(300, (10, 25))], order='inf', loo=1, cache=True)
 ```
 
-| `cache` | Behavior |
-| :--- | :--- |
-| Negative (default `-1.0`) | Disables the cache (native scoring/sampling path). |
-| `0` / `0.0` | 1-step recency cache (under $`0^0 = 1`$, places weight $`1`$ solely on the immediately preceding token $`w_{t-1}`$). |
-| $`0 \lt \beta \lt 1`$ (recommended `0.995`) | Enables full-prefix exponential decay where a token at distance $`g`$ receives weight $`\beta^{g-1}`$, combined via the Dirichlet–Witten-Bell posterior predictive with prior concentration $`S_t / b(h)`$ (no calibration parameters, strictly normalized). |
-| `1` / `1.0` | Uniform full-prefix cache (undecayed in-document empirical token distribution). |
+When enabled, the current document's causal prefix blends with the global `AnyGram` at order 1 via a Dirichlet–Witten-Bell posterior (prior concentration $`U_t / b(h)`$) and layers in-document phrase induction across orders $`k = 2 \dots n`$ via an $`O(L)`$ lazy online suffix trie (at most 1 new node per token), using exact integer counts with strict normalization.
 
-On a 900 MB mixed corpus (50k vocab, 24 MB held-out = 8 MB ZH + 8 MB EN + 8 MB code, 32 threads, flat view), `cache=0.995` reduces BPB substantially across every order at near-native throughput: $`n = 1`$ drops `2.7138 → 2.2649` (`-0.4489` / `-16.5%`, 2,011 MB/s), $`n = 6`$ drops `1.5801 → 1.4459` (`-0.1342` / `-8.5%`, 298 MB/s), and $`n = \infty`$ drops `1.5627 → 1.4261` (`-0.1366` / `-8.7%`, 283 MB/s; ZH `-0.1263`, EN `-0.0771`, code `-0.2063`)—see [Algorithm §7](algorithm_en.md#7-full-prefix-geometric-cache-cache) and [Benchmarks](benchmarks_en.md).
+On a 900 MB mixed corpus (50k vocab, 24 MB held-out = 8 MB ZH + 8 MB EN + 8 MB code, 32 threads, flat view), `cache=True` lowers BPB substantially across every order: $`n = 1`$ drops `2.7138 → 2.2832` (`-0.4305` / `-15.9%`, 3,031 MB/s), $`n = 2`$ drops `1.9705 → 1.5803` (`-0.3902` / `-19.8%`, 284 MB/s), $`n = 6`$ drops `1.5801 → 1.3068` (`-0.2733` / `-17.3%`, 162 MB/s), and $`n = \infty`$ drops `1.5627 → 1.2914` (`-0.2713` / `-17.4%`, 151 MB/s; ZH `-0.2411`, EN `-0.1691`, code `-0.4037`)—see [Algorithm §7](algorithm_en.md#7-any-order-online-document-cache-cache) and [Benchmarks](benchmarks_en.md).
 
 ### Zero-copy Large Corpora
 

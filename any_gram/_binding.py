@@ -107,7 +107,6 @@ def load_lib() -> ctypes.CDLL:
         ctypes.c_size_t,
         ctypes.c_int32,
         ctypes.c_double,
-        ctypes.c_double,
         ctypes.c_int,
         np.ctypeslib.ndpointer(dtype=np.float64, flags='C_CONTIGUOUS'),
         np.ctypeslib.ndpointer(dtype=np.float64, flags='C_CONTIGUOUS'),
@@ -140,8 +139,8 @@ def load_lib() -> ctypes.CDLL:
     ]
     lib.ag_score_loo.restype = ctypes.c_double
     lib.ag_score_cache.argtypes = [
-        ctypes.c_void_p, U32P, U32P, ctypes.c_size_t, ctypes.c_int32, ctypes.c_double,
-        ctypes.c_double, ctypes.c_int, ctypes.c_void_p
+        ctypes.c_void_p, U32P, U32P, ctypes.c_size_t, ctypes.c_int32, ctypes.c_double, ctypes.c_int,
+        ctypes.c_void_p
     ]
     lib.ag_score_cache.restype = ctypes.c_double
     lib.ag_next_probs.argtypes = [
@@ -149,8 +148,7 @@ def load_lib() -> ctypes.CDLL:
     ]
     lib.ag_next_probs.restype = ctypes.c_int
     lib.ag_next_probs_cache.argtypes = [
-        ctypes.c_void_p, U32P, ctypes.c_size_t, ctypes.c_int32, ctypes.c_double, ctypes.c_int,
-        ctypes.c_void_p
+        ctypes.c_void_p, U32P, ctypes.c_size_t, ctypes.c_int32, ctypes.c_int, ctypes.c_void_p
     ]
     lib.ag_next_probs_cache.restype = ctypes.c_int
     lib.ag_generate.argtypes = [
@@ -160,7 +158,7 @@ def load_lib() -> ctypes.CDLL:
     lib.ag_generate.restype = ctypes.c_int64
     lib.ag_generate_cache.argtypes = [
         ctypes.c_void_p, U32P, ctypes.c_size_t, ctypes.c_size_t, ctypes.c_int32, ctypes.c_double,
-        ctypes.c_int64, ctypes.c_uint64, ctypes.c_double, ctypes.c_int, U32P
+        ctypes.c_int64, ctypes.c_uint64, ctypes.c_int, U32P
     ]
     lib.ag_generate_cache.restype = ctypes.c_int64
     return lib

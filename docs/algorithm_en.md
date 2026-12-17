@@ -493,56 +493,48 @@ Lookahead stops only when the pre-deletion cursor no longer contains $`w`$ ($`l 
 
 ---
 
-## 7. Full-Prefix Geometric Cache (`cache`)
+## 7. Any-Order Online Document Cache (`cache`)
 
-Both natural language and source code exhibit strong **within-document burstiness**: named entities, technical terms, and local identifiers recur across tens or hundreds of tokens inside the same document, whereas a contiguous suffix model conditioned only on the immediate local history $`h`$ loses that signal whenever the local context backs off. Under the constraint of zero retraining and zero `.agm` format changes, `any-gram` adds an untruncated **full-prefix geometric document cache** at inference time.
+Both natural language and source code exhibit strong **within-document burstiness and phrase repetition**: named entities, technical terms, local identifiers, and code templates recur throughout the same document. Under the constraint of zero retraining, zero `.agm` format changes, and **zero extra hyperparameters**, `any-gram` nests an online any-order document model over the causal prefix $`w_{\lt t}`$ directly on top of the global `AnyGram` as its order-0 prior base.
 
-### 7.1 Full-Prefix Geometric State & $`O(1)`$ Lazy Recurrence
+### 7.1 Order-1 Document Topic Layer: Dirichlet–Witten-Bell Posterior
 
-For a document $`w_0, w_1, \dots, w_{L-1}`$ and decay factor $`\beta \in [0, 1]`$ (with the convention $`0^0 = 1`$), define the exponentially decayed prefix count, total mass, and decayed distinct type count (Witten-Bell effective vocabulary) at position $`t \ge 1`$:
+For a document $`w_0, w_1, \dots, w_{L-1}`$, let $`c_t(v) = \sum_{s \lt t} \mathbb{1}[w_s = v]`$ be the exact prefix count of token $`v`$ and $`U_t = |\{w_0, \dots, w_{t-1}\}| \in [1, t]`$ be the number of distinct prefix tokens at position $`t \ge 1`$. While computing $`P_{\mathrm{AG}}(w \mid h)`$, `any-gram` already produces the exact total backoff mass $`b(h) = \prod_k \gamma_k(h_{\lt k}) \in (0, 1]`$ ($`b(h) = 1`$ at $`n = 1`$ or document start).
 
-$$
-m_t(v) = \sum_{g=1}^{t} \beta^{g-1}\thinspace\mathbb{1}[w_{t-g} = v], \qquad
-Z_t = \sum_{g=1}^{t} \beta^{g-1} = \begin{cases}
-t, & \beta = 1 \\
-\dfrac{1 - \beta^t}{1 - \beta}, & 0 \le \beta \lt 1
-\end{cases}, \qquad
-S_t = \sum_{g=1}^{t} \beta^{g-1}\thinspace\mathbb{1}\big[w_{t-g} \notin \lbrace w_{t-g+1}, \dots, w_{t-1}\rbrace\big]
-$$
-
-All three share the same exponential kernel $`\beta^{g-1}`$: $`Z_t`$ sums over all prefix positions, $`m_t(v)`$ sums over occurrences of $`v`$, and $`S_t`$ sums over only the **most recent** occurrence $`t_{\mathrm{last}}(v)`$ of each distinct token in $`w_{\lt t}`$. This immediately yields $`\sum_v m_t(v) = Z_t`$ and $`1 \le S_t \le Z_t`$ for all document lengths and all $`\beta \in [0, 1]`$ (the $`g = 1`$ term always contributes $`\beta^0 = 1`$). In particular, $`\beta = 0`$ keeps only $`g = 1`$ (a 1-step recency cache on $`w_{t-1}`$ with $`Z_t = S_t = 1`$); $`\beta = 1`$ yields an undecayed uniform full-prefix cache ($`Z_t = t`$, $`S_t = |\{w_0, \dots, w_{t-1}\}|`$); and $`0 \lt \beta \lt 1`$ (recommended $`\beta = 0.995`$, half-life ~138 tokens) balances recency with untruncated full-prefix memory.
-
-Storing only each seen token's last-update timestamp $`t_{\mathrm{last}}(v)`$ and mass $`\tilde{m}(v)`$ makes query, update, and $`(Z_t, S_t)`$ maintenance strictly $`O(1)`$ per token (using a precomputed 64-entry power table for $`\Delta t \lt 64`$):
+Modeling the in-document order-1 prediction as a **Dirichlet–Multinomial posterior predictive** centered at $`P_{\mathrm{AG}}(\cdot \mid h)`$ with Witten-Bell / backoff-confidence concentration $`\alpha_t(h) = U_t / b(h)`$ (reducing to $`P_{\mathrm{AG}}`$ at $`t = 0`$) gives:
 
 $$
-m_t(v) = \tilde{m}(v)\thinspace\beta^{\thinspace t - 1 - t_{\mathrm{last}}(v)}, \qquad \tilde{m}(v) \leftarrow \tilde{m}(v)\thinspace\beta^{\thinspace t - t_{\mathrm{last}}(v)} + 1, \qquad Z_{t+1} = \beta Z_t + 1, \qquad S_{t+1} = \beta S_t - \beta^{\thinspace t - t_{\mathrm{last}}(w_t)}\mathbb{1}[w_t \in w_{\lt t}] + 1
+P^{(1)}(w \mid h) = \frac{\alpha_t(h)\thinspace P_{\mathrm{AG}}(w \mid h) + c_t(w)}{\alpha_t(h) + t} = \frac{U_t\thinspace P_{\mathrm{AG}}(w \mid h) + b(h)\thinspace c_t(w)}{U_t + b(h)\thinspace t}
 $$
 
-Per-thread working memory scales only with the number of distinct tokens in the current document (L1/L2 resident).
+Long high-order matches ($`b(h) \ll 1 \implies \alpha_t(h) \gg t`$) protect sharp global phrases, whereas full backoff ($`b(h) = 1`$) reduces to standard Witten-Bell $`t / (t + U_t)`$, automatically increasing cache weight on repetitive code ($`U_t \ll t`$).
 
-### 7.2 Dirichlet–Witten-Bell Posterior Predictive
+### 7.2 Higher-Order Phrase Induction: $`O(L)`$ Lazy Online Suffix Trie
 
-While computing $`P_{\mathrm{AG}}(w \mid h)`$, `any-gram` **already computes the exact total backoff mass** reaching the 1st-order base, $`b(h) = \prod_k \gamma_k(h_{\lt k}) \in (0, 1]`$ ($`b(h) = 1`$ at $`n = 1`$ or document start), which natively measures local context uncertainty.
+For query orders $`n \ge 2`$ (including $`n = \infty`$), `any-gram` maintains a **lazy online suffix trie** keyed by reversed suffixes $`(w_{t-1}, w_{t-2}, \dots)`$ from root `0`. Each node $`u`$ stores only exact integer counts: total updates $`Z_u`$, distinct followers $`U_u`$, and follower counts $`c_u(\cdot)`$ with $`\sum_v c_u(v) = Z_u`$:
 
-Modeling the in-document next-token distribution as a **Dirichlet–Multinomial posterior predictive** centered at prior mean $`P_{\mathrm{AG}}(\cdot \mid h)`$ with Witten-Bell / backoff-confidence concentration $`\alpha_t(h) = S_t / b(h)`$ (falling back to $`P_{\mathrm{AG}}`$ at document start $`Z_0 = 0`$) gives:
+1. **Layered posterior update ($`k = 2, \dots, \min(n,\, t + 1)`$)** — walk from root along $`w_{t-1}, w_{t-2}, \dots`$ until the first missing edge or step $`n - 1`$. Each matched node $`u`$ (suffix length $`k - 1`$) updates the prediction using unit-prior Witten-Bell concentration $`1 + U_u`$:
 
 $$
-P_{\mathrm{AG+cache}}(w \mid h) = \frac{\alpha_t(h)\thinspace P_{\mathrm{AG}}(w \mid h) + m_t(w)}{\alpha_t(h) + Z_t} = \frac{S_t\thinspace P_{\mathrm{AG}}(w \mid h) + b(h)\thinspace m_t(w)}{S_t + b(h)\thinspace Z_t}
+P^{(k)}(w \mid h) = \frac{(1 + U_u)\thinspace P^{(k-1)}(w \mid h) + c_u(w)}{1 + U_u + Z_u}
 $$
 
-Equivalently, this is the convex mixture $`(1 - \lambda_t(h))\,P_{\mathrm{AG}}(w \mid h) + \lambda_t(h)\,\frac{m_t(w)}{Z_t}`$ with $`\lambda_t(h) = \dfrac{b(h)\,Z_t}{S_t + b(h)\,Z_t}`$. Free of any calibration parameters, it guarantees four exact properties:
-1. **Strict normalization**: Because $`S_t, Z_t, b(h)`$ depend solely on history $`h`$, $`\sum_{w \in V} P_{\mathrm{AG+cache}}(w \mid h) = (S_t \cdot 1 + b(h) Z_t)/(S_t + b(h) Z_t) \equiv 1`$ identically, supporting exact `next_probs` and autoregressive `generate`;
-2. **Zero calibration, zero format changes**: Requires no EM tuning and no extra bytes in `.agm`—works immediately on any saved model;
-3. **Order- & burstiness-adaptive**: Long high-order matches ($`b(h) \ll 1 \implies \alpha_t(h) \gg Z_t`$) protect exact local phrases; full backoff ($`b(h) = 1`$) reduces to standard Witten-Bell $`Z_t / (Z_t + S_t)`$, automatically assigning stronger cache weight on repetitive code ($`S_t \ll Z_t`$) and staying conservative on high-entropy prose;
-4. **Exact LOO composability**: Under `loo`, both $`P_{\mathrm{AG}}^{(-e)}(w \mid h)`$ and $`b^{(-e)}(h)`$ use the exact same excluded-document counts while the cache depends only on the strictly causal in-document prefix $`w_{\lt t}`$, matching genuine leave-one-out retraining + cache to $`\lt 10^{-12}`$ under fixed global discounts.
+2. **LZ78-style lazy growth** — after observing $`w_t`$, every matched node increments its counts ($`Z_u \leftarrow Z_u + 1,\; c_u(w_t) \leftarrow c_u(w_t) + 1`$, incrementing $`U_u`$ if $`w_t`$ is new at $`u`$), and **at most one new child node** is created at the first missing edge ($`Z = 1, U = 1, c(w_t) = 1`$). A length-$`L`$ document creates at most $`L`$ nodes, guaranteeing strict $`O(L)`$ thread-local memory (L1/L2 resident).
 
-### 7.3 Cache-Aware $`k \ge 2`$ Deletion Perturbation (`score_delete_words(..., cache=...)`)
+This hierarchical construction guarantees five exact properties:
+1. **Zero hyperparameters**: No decay rate, no window cutoff, and no calibration parameters—pure exact integer counts throughout;
+2. **Strict normalization**: Every denominator and prior weight depends solely on $`w_{\lt t}`$ and $`\sum_w c_u(w) = Z_u`$, so $`\sum_{w \in V} P^{(n)}(w \mid h) \equiv 1`$ by induction, supporting exact `next_probs` and `generate`;
+3. **Order unification & convergence**: Reduces identically to $`P^{(1)}`$ at $`n = 1`$, and finite $`n`$ matches $`\infty`$ bit-for-bit once $`n - 1`$ exceeds the longest matched history;
+4. **Zero model overhead**: Zero `.agm` changes, zero extra training time, and zero extra model RAM—works immediately on any saved model;
+5. **Exact LOO composability**: Under `loo`, both $`P_{\mathrm{AG}}^{(-e)}(w \mid h)`$ and $`b^{(-e)}(h)`$ use exact excluded-document counts while the online suffix trie depends solely on the causal prefix $`w_{\lt t}`$, matching genuine leave-one-out retraining + `cache=True` to $`\lt 10^{-11}`$ under fixed global discounts.
 
-Replacing every occurrence of $`w`$ in document $`d`$ by a length-$`k`$ sequence $`(a_0, \dots, a_{k-1})`$ (shift $`s = k - 1`$) alters not only local $`n`$-gram contexts, but also downstream cache masses and partition functions across the entire document (noting $`Z'_t = Z_{t + s\,c_w(t)}`$ depends solely on prefix token count). Writing $`D_q = S_q + b_q Z_q`$ and $`\alpha(w, u) = \sum_{r: a_r = u} \beta^{k - 1 - r}`$, all $`M`$ candidates are evaluated simultaneously in $`O(L)`$ per document via four clean terms:
+### 7.3 Cache-Aware $`k \ge 2`$ Deletion Perturbation (`score_delete_words(..., cache=True)`)
 
-1. **Left replacement ($`x_i = w`$)** — mixes each sub-step's perturbed AnyGram probability and backoff mass $`(\tilde{P}_{\mathrm{AG}}, \tilde{b}_j)`$ from Section 6.2 with the exact updated cache $`(Z'_{i,j}, S'_{i,j})`$ and $`m'_{i,j}(a_j) = \beta^j\big(m_i(a_j) + \alpha(w, a_j)m_i(w)\big) + \sum_{r \lt j} \beta^{j-1-r}\mathbb{1}[a_r = a_j]`$;
-2. **Right local bridge ($`q = i + 1 + t`$)** — mixes the restored $`(\tilde{P}_{\mathrm{AG}, q}, \tilde{b}_q)`$ from Section 6.3 (with exact $`\tilde{b}_q`$ via stored `tail_prod[q, t]`) against the baseline cache $`(m_q, Z_q, S_q)`$, isolating the local $`n`$-gram shift with zero double-counting;
-3. **Global subword cache hits (exact nonlinear `C1`)** — maintains a per-document active-piece reverse list containing only splits of **candidates already seen in $`d`$** (~3 probes/token even with all 50k vocabulary words as candidates), adding the exact nonlinear bit gain $`+\log_2\big(1 + \frac{b_q}{D_q P_q}\alpha(w, x_q)m_q(w)\big)`$ at each matching position $`q`$;
-4. **Global $`Z`$-dilution & decay-shift loss ($`O(L)`$ reverse adjoint `C2`)** — in the $`Z_q`$-derivative of $`-\log_2 P_q`$, $`P_q`$ cancels cleanly, giving $`g_q^{(Z)} = \beta^q \frac{b_q}{D_q \ln 2}`$ and $`h_q = \frac{b_q}{D_q P_q \ln 2}`$, with the exact increment $`Z_{q+s} - Z_q = \beta^q Z_s`$. A single backward scan gives both the exact $`Z`$-dilution suffix sum $`Z_s \sum_{q \gt i} g_q^{(Z)}`$ (canceling self-occurrences of $`w`$) and the reverse adjoint cache $`B_i(x_i) = \sum_{q \gt i,\, x_q = x_i} h_q \beta^{q-1-i}`$; one prefix sum $`F(i) = \sum_{p \lt i} B_p(x_p) - \sum_{q \le i} h_q m_q(x_q)`$ then yields the exact straddling decay-shift loss $`(1 - \beta^s) F(i)`$.
+When replacing every occurrence of $`w`$ in document $`d`$ by a length-$`k`$ sequence $`(a_0, \dots, a_{k-1})`$ (shift $`s = k - 1`$), let $`p_{\mathrm{trie},i} = \prod_{j=1}^{m_i} \frac{1 + U_{u_j}}{1 + U_{u_j} + Z_{u_j}}`$ and $`R_{\mathrm{trie},i} = P_{\mathrm{final},i} - p_{\mathrm{trie},i} P^{(1)}_i`$ denote the affine composition of matched trie layers above $`P^{(1)}_i`$. All $`M`$ candidates are evaluated simultaneously in $`O(L)`$ per document via four clean terms:
 
-Verified against brute-force replace-and-refit on 1,500 mixed-domain documents (50k vocab), `score_delete_words(..., cache=0.995)` achieves Pearson $`r = 0.974`$ ($`r = 0.998`$, $`\rho = 0.998`$ at $`n = 1`$) at only ~+18% runtime overhead across all candidates.
+1. **Left replacement ($`x_i = w`$)** — mixes each sub-step's perturbed $`(\tilde{P}_{\mathrm{AG}}, \tilde{b}_j)`$ from Section 6.2 with exact updated order-1 counts $`(c'_{i,j}, t'_{i,j}, U'_{i,j})`$, then walks the perturbed local suffix trie: $`j = 0`$ merges followers of $`w`$ and $`a_0`$, while $`j \ge 1`$ injects the internal transitions created by earlier splits of $`w`$ ($`c_i(w)`$ at depths $`\le j`$, and the original trie count $`c_h(w)`$ at depths $`\gt j`$);
+2. **Right dual backoff bridge ($`q = i + 1 + t`$)** — maps the restored global SAM bridge from Section 6.3 + `tail_prod` through $`R_{\mathrm{trie},q} + p_{\mathrm{trie},q} P^{(1)}_r`$, while inline in the forward pass (exact causal trie state) inserting the $`k - 1`$ new local bridge layers $`(a_{k-1}\cdots a_{k-m} R_t)`$ between $`(R_{\mathrm{lo}}, p_{\mathrm{lo}})`$ and $`(R_{\mathrm{hi}}, p_{\mathrm{hi}})`$ with zero double-counting;
+3. **Global order-1 subword cache hits (exact nonlinear `C1`)** — maintains a per-document active-piece reverse list of candidates seen in $`d`$ (~3 probes/token across all 50k candidates), adding the exact nonlinear gain $`+\log_2\big(1 + \frac{p_{\mathrm{trie},q} b_q}{(U_q + b_q q) P_{\mathrm{final},q}}\mathrm{mult}(w, x_q) c_q(w)\big)`$ via the chain factor $`p_{\mathrm{trie},q}`$;
+4. **Global prefix-length dilution (suffix sum `C2`)** — with $`g_q^{(Z)} = \frac{p_{\mathrm{trie},q} b_q P^{(1)}_q}{(U_q + b_q q) P_{\mathrm{final},q} \ln 2}`$, one backward suffix sum yields $`s \sum_{q \gt i} g_q^{(Z)}`$ (canceling self-occurrences of $`w`$, with no decay-shift term).
+
+Verified against brute-force replace-and-refit on 1,500 mixed-domain documents (50k vocab), `score_delete_words(..., cache=True)` achieves Pearson $`r = 0.998 / 0.970 / 0.984 / 0.983`$ across `order = 1 / 2 / 4 / 'inf'` (Spearman $`\rho = 0.981`$ at $`n = \infty`$).

@@ -1003,15 +1003,15 @@ struct ModelBase {
     virtual void unpack(int n_threads) = 0;
     virtual void prepare_top(int32_t q_order, int n_threads) = 0;
     virtual double score_tokens(const uint32_t* tokens, const uint32_t* lens, size_t n_docs,
-                                int32_t order, double loo_threshold, double cache_beta,
+                                int32_t order, double loo_threshold, bool use_cache,
                                 int n_threads, double* out_bits) const = 0;
     virtual int64_t sample(const uint32_t* prefix, size_t prefix_len, size_t max_tokens,
                            int32_t q_order, double temperature, int64_t eos_token, uint64_t seed,
-                           double cache_beta, double* out_probs, uint32_t* out_tokens) const = 0;
+                           bool use_cache, double* out_probs, uint32_t* out_tokens) const = 0;
     virtual int score_delete_words(const uint32_t* tokens, const uint32_t* lens, size_t n_docs,
                                    const uint32_t* cand_w, const uint32_t* split_toks,
                                    const uint32_t* split_offs, size_t n_cands, int32_t q_order,
-                                   double loo_threshold, double cache_beta, int n_threads,
+                                   double loo_threshold, bool use_cache, int n_threads,
                                    double* out_left, double* out_right, uint64_t* out_counts) = 0;
 };
 
@@ -1660,13 +1660,13 @@ struct AnyGramModel : ModelBase {
     }
 
     double score_tokens(const uint32_t* tokens, const uint32_t* lens, size_t n_docs,
-                        int32_t q_order, double loo_threshold, double cache_beta, int n_threads,
+                        int32_t q_order, double loo_threshold, bool use_cache, int n_threads,
                         double* out_bits) const override {
         if (n_states == 0 && loo_threshold >= 0.0) return -1.0;
         if (csr.local.active_ptr())
-            return score_impl<true>(tokens, lens, n_docs, q_order, loo_threshold, cache_beta,
+            return score_impl<true>(tokens, lens, n_docs, q_order, loo_threshold, use_cache,
                                     n_threads, out_bits);
-        return score_impl<false>(tokens, lens, n_docs, q_order, loo_threshold, cache_beta,
+        return score_impl<false>(tokens, lens, n_docs, q_order, loo_threshold, use_cache,
                                  n_threads, out_bits);
     }
 
@@ -1746,98 +1746,185 @@ struct AnyGramModel : ModelBase {
     struct MatchHit { size_t end; uint32_t cnt; int64_t last_end; };
     struct LeafHit { uint32_t i, l; size_t pos; };
 
-    // Full-prefix O(1)/token exponentially decayed in-document cache:
-    //   m_t(v) = sum_{g=1}^t beta^{g-1} 1[w_{t-g} == v],  Z_t = sum_{g=1}^t beta^{g-1},
-    //   S_t = sum_{v: m_t(v) > 0} beta^{t-1-t_last(v)}  (decayed distinct types, Witten-Bell prior).
-    // Dirichlet-Witten-Bell posterior predictive with prior concentration alpha_t(h) = S_t / b(h):
-    //   P(w | h) = (S_t * P_AG(w | h) + b(h) * m_t(w)) / (S_t + b(h) * Z_t).
+    // Zero-hyperparameter any-order online document cache (Dirichlet-Witten-Bell):
+    //   Level 1 (k = 1): P^(1)(w | h) = (U_t * P_AG(w | h) + b(h) * c_t(w)) / (U_t + b(h) * t).
+    //   Levels k = 2..n (lazy O(L) online suffix trie, at most 1 new node per token):
+    //     P^(k)(w | h) = ((1 + U_u) * P^(k-1)(w | h) + c_u(w)) / (1 + U_u + Z_u).
     struct PrefixCache {
-        struct Entry { double val; uint32_t last_t, cnt; };
-        FlatMap<uint32_t, 1024> idx;
-        std::vector<uint32_t> toks;
-        std::vector<Entry> entries;
-        double beta = 0.0, Z = 0.0, S = 0.0;
-        double bp[64] = {};
+        struct TrieNode { uint32_t Z, U; int32_t fhead; };
+        struct Foll { uint32_t tok, cnt; int32_t next; };
+        FlatMap<uint32_t, 1024> uni_idx;
+        std::vector<uint32_t> uni_toks, uni_cnts;
+        uint32_t total = 0;
+        FlatMap<uint64_t, 4096> trie_edge;
+        std::vector<TrieNode> nodes;
+        std::vector<Foll> foll;
+        std::vector<uint32_t> matched;
 
-        void init(double b) {
-            beta = b;
-            bp[0] = 1.0;
-            for (int i = 1; i < 64; ++i) bp[i] = bp[i - 1] * b;
+        void reset() {
+            uni_idx.clear(); uni_toks.clear(); uni_cnts.clear(); total = 0;
+            trie_edge.clear(); nodes.clear(); foll.clear();
         }
-        void reset() { idx.clear(); toks.clear(); entries.clear(); Z = 0.0; S = 0.0; }
-        inline double decay(uint32_t dt) const {
-            if (beta == 1.0 || dt == 0) return 1.0;
-            if (beta == 0.0) return 0.0;
-            return dt < 64 ? bp[dt] : std::pow(beta, double(dt));
+        static inline uint64_t make_key(uint32_t parent, uint32_t tok) {
+            return (uint64_t(parent) << 24) | uint64_t(tok);
         }
-        inline double Z_of(uint64_t n) const {
-            if (n == 0) return 0.0;
-            if (beta == 1.0) return double(n);
-            if (beta == 0.0) return 1.0;
-            double p = n < 64 ? bp[n] : std::pow(beta, double(n));
-            return (1.0 - p) / (1.0 - beta);
+        static inline uint32_t max_depth_for(int32_t q_order) {
+            return q_order == 0 ? UINT32_MAX : static_cast<uint32_t>(q_order - 1);
         }
-        inline uint32_t count_of(uint32_t w) const {
-            uint32_t k = idx.get(w);
-            return k ? entries[k - 1].cnt : 0u;
+        inline uint32_t uni_count(uint32_t w) const {
+            uint32_t k = uni_idx.get(w);
+            return k ? uni_cnts[k - 1] : 0u;
         }
-        inline double last_decay(uint32_t w, uint32_t pos) const {
-            uint32_t k = idx.get(w);
-            return k ? decay(pos - entries[k - 1].last_t) : 0.0;
+        inline uint32_t uni_distinct() const { return static_cast<uint32_t>(uni_toks.size()); }
+        inline uint32_t foll_count(uint32_t nid, uint32_t w) const {
+            for (int32_t f = nodes[nid - 1].fhead; f >= 0; f = foll[f].next)
+                if (foll[f].tok == w) return foll[f].cnt;
+            return 0u;
         }
-        inline double query(uint32_t w, uint32_t pos) const {
-            uint32_t k = idx.get(w);
-            return k ? entries[k - 1].val * decay(pos - 1 - entries[k - 1].last_t) : 0.0;
-        }
-        inline void update(uint32_t w, uint32_t pos) {
-            uint32_t& slot = idx.upsert(w);
-            if (!slot) {
-                slot = static_cast<uint32_t>(toks.size()) + 1;
-                toks.push_back(w);
-                entries.push_back({1.0, pos, 1u});
-                S = (beta == 1.0) ? (S + 1.0) : (S * beta + 1.0);
-            } else {
-                auto& e = entries[slot - 1];
-                double dec = decay(pos - e.last_t);
-                e.val = e.val * dec + 1.0;
-                e.last_t = pos;
-                e.cnt += 1;
-                if (beta < 1.0) S = std::max(1.0, S * beta - dec + 1.0);
-            }
-            Z = (beta == 1.0) ? (Z + 1.0) : (Z * beta + 1.0);
-        }
-        inline double query_back(uint32_t w, uint32_t pos) const {
-            uint32_t k = idx.get(w);
-            return k ? entries[k - 1].val * decay(entries[k - 1].last_t - pos - 1) : 0.0;
-        }
-        inline void add_back(uint32_t w, uint32_t pos, double weight) {
-            if (weight == 0.0) return;
-            uint32_t& slot = idx.upsert(w);
-            if (!slot) {
-                slot = static_cast<uint32_t>(toks.size()) + 1;
-                toks.push_back(w);
-                entries.push_back({weight, pos, 1u});
-            } else {
-                auto& e = entries[slot - 1];
-                e.val = e.val * decay(e.last_t - pos) + weight;
-                e.last_t = pos;
-            }
-        }
-        static inline double mix_val(double p_base, double b, double m, double Z_, double S_) {
-            if (Z_ <= 0.0) return p_base;
+        static inline double mix1_val(double p_ag, double b, uint32_t c, uint32_t t, uint32_t U) {
+            if (t == 0) return p_ag;
             b = std::max(0.0, b);
-            return (S_ * p_base + b * m) / (S_ + b * Z_);
+            return (double(U) * p_ag + b * double(c)) / (double(U) + b * double(t));
         }
-        inline double mix(double p_base, double b, uint32_t w, uint32_t pos) const {
-            return Z > 0.0 ? mix_val(p_base, b, query(w, pos), Z, S) : p_base;
+        inline void update_node(uint32_t nid, uint32_t w) {
+            auto& nd = nodes[nid - 1];
+            nd.Z += 1;
+            for (int32_t f = nd.fhead; f >= 0; f = foll[f].next)
+                if (foll[f].tok == w) { foll[f].cnt += 1; return; }
+            int32_t fid = static_cast<int32_t>(foll.size());
+            foll.push_back({w, 1u, nd.fhead});
+            nd.fhead = fid;
+            nd.U += 1;
         }
-        inline void mix_probs(double b, uint32_t pos, uint32_t V_, double* out) const {
-            if (Z <= 0.0) return;
+        inline void update_uni(uint32_t w) {
+            uint32_t& slot = uni_idx.upsert(w);
+            if (!slot) {
+                slot = static_cast<uint32_t>(uni_toks.size()) + 1;
+                uni_toks.push_back(w);
+                uni_cnts.push_back(1u);
+            } else {
+                uni_cnts[slot - 1] += 1;
+            }
+            total += 1;
+        }
+        inline void query_only(double p_ag, double b, const uint32_t* doc, uint32_t pos,
+                               uint32_t w, uint32_t max_depth,
+                               double& out_p, double& out_p1, double& out_pt,
+                               uint32_t* out_nodes = nullptr, double* out_R_lo = nullptr,
+                               double* out_pt_lo = nullptr, uint32_t max_rec = 0,
+                               uint32_t* out_depth = nullptr) const {
+            double p1 = mix1_val(p_ag, b, uni_count(w), total, uni_distinct());
+            out_p1 = p1;
+            double p = p1, pt = 1.0, R = 0.0;
+            uint32_t depth = 0;
+            if (out_R_lo && max_rec > 0) { out_R_lo[0] = 0.0; out_pt_lo[0] = 1.0; out_nodes[0] = 0; }
+            if (pos > 0 && max_depth > 0) {
+                uint32_t lim = std::min(pos, max_depth), cur = 0;
+                for (uint32_t d = 1; d <= lim; ++d) {
+                    uint32_t nxt = trie_edge.get(make_key(cur, doc[pos - d]));
+                    if (!nxt) break;
+                    const auto& nd = nodes[nxt - 1];
+                    double alpha = double(nd.U) + 1.0, inv = 1.0 / (alpha + double(nd.Z));
+                    double cw_u = double(foll_count(nxt, w));
+                    p = (alpha * p + cw_u) * inv;
+                    R = (alpha * R + cw_u) * inv;
+                    pt *= alpha * inv;
+                    cur = nxt;
+                    depth = d;
+                    if (out_R_lo && d < max_rec) {
+                        out_nodes[d] = nxt;
+                        out_R_lo[d] = R;
+                        out_pt_lo[d] = pt;
+                    }
+                }
+            }
+            out_p = p;
+            out_pt = pt;
+            if (out_depth) *out_depth = depth;
+        }
+        inline void update_only(const uint32_t* doc, uint32_t pos, uint32_t w, uint32_t max_depth) {
+            if (pos > 0 && max_depth > 0) {
+                uint32_t lim = std::min(pos, max_depth), cur = 0, miss_tok = UINT32_MAX;
+                matched.clear();
+                for (uint32_t d = 1; d <= lim; ++d) {
+                    uint32_t prev_tok = doc[pos - d];
+                    uint32_t nxt = trie_edge.get(make_key(cur, prev_tok));
+                    if (!nxt) { miss_tok = prev_tok; break; }
+                    matched.push_back(nxt);
+                    cur = nxt;
+                }
+                for (uint32_t nid : matched) update_node(nid, w);
+                if (miss_tok != UINT32_MAX) {
+                    uint32_t& slot = trie_edge.upsert(make_key(cur, miss_tok));
+                    slot = static_cast<uint32_t>(nodes.size()) + 1;
+                    int32_t fid = static_cast<int32_t>(foll.size());
+                    foll.push_back({w, 1u, -1});
+                    nodes.push_back({1u, 1u, fid});
+                }
+            }
+            update_uni(w);
+        }
+        inline double mix_and_update(double p_ag, double b, const uint32_t* doc, uint32_t pos,
+                                     uint32_t w, uint32_t max_depth) {
+            double p = mix1_val(p_ag, b, uni_count(w), total, uni_distinct());
+            if (pos > 0 && max_depth > 0) {
+                uint32_t lim = std::min(pos, max_depth), cur = 0, miss_tok = UINT32_MAX;
+                matched.clear();
+                for (uint32_t d = 1; d <= lim; ++d) {
+                    uint32_t prev_tok = doc[pos - d];
+                    uint32_t nxt = trie_edge.get(make_key(cur, prev_tok));
+                    if (!nxt) { miss_tok = prev_tok; break; }
+                    const auto& nd = nodes[nxt - 1];
+                    double alpha = double(nd.U) + 1.0;
+                    p = (alpha * p + double(foll_count(nxt, w))) / (alpha + double(nd.Z));
+                    matched.push_back(nxt);
+                    cur = nxt;
+                }
+                for (uint32_t nid : matched) update_node(nid, w);
+                if (miss_tok != UINT32_MAX) {
+                    uint32_t& slot = trie_edge.upsert(make_key(cur, miss_tok));
+                    slot = static_cast<uint32_t>(nodes.size()) + 1;
+                    int32_t fid = static_cast<int32_t>(foll.size());
+                    foll.push_back({w, 1u, -1});
+                    nodes.push_back({1u, 1u, fid});
+                }
+            }
+            update_uni(w);
+            return p;
+        }
+        inline void mix_probs(double b, const uint32_t* hist, uint32_t pos, uint32_t max_depth,
+                              uint32_t V_, double* out) {
+            if (total == 0) return;
             b = std::max(0.0, b);
-            double inv = 1.0 / (S + b * Z), keep = S * inv, scale = b * inv;
-            for (uint32_t w = 0; w < V_; ++w) out[w] *= keep;
-            for (size_t j = 0; j < toks.size(); ++j)
-                out[toks[j]] += scale * entries[j].val * decay(pos - 1 - entries[j].last_t);
+            double U1 = double(uni_distinct());
+            double inv1 = 1.0 / (U1 + b * double(total)), keep1 = U1 * inv1, scale1 = b * inv1;
+            for (uint32_t w = 0; w < V_; ++w) out[w] *= keep1;
+            for (size_t j = 0; j < uni_toks.size(); ++j)
+                out[uni_toks[j]] += scale1 * double(uni_cnts[j]);
+            if (pos == 0 || max_depth == 0) return;
+            uint32_t lim = std::min(pos, max_depth), cur = 0;
+            matched.clear();
+            for (uint32_t d = 1; d <= lim; ++d) {
+                uint32_t nxt = trie_edge.get(make_key(cur, hist[pos - d]));
+                if (!nxt) break;
+                matched.push_back(nxt);
+                cur = nxt;
+            }
+            if (matched.empty()) return;
+            std::vector<double> w_node(matched.size());
+            double prod = 1.0;
+            for (size_t j = matched.size(); j-- > 0;) {
+                const auto& nd = nodes[matched[j] - 1];
+                double alpha = double(nd.U) + 1.0, inv = 1.0 / (alpha + double(nd.Z));
+                w_node[j] = prod * inv;
+                prod *= alpha * inv;
+            }
+            for (uint32_t w = 0; w < V_; ++w) out[w] *= prod;
+            for (size_t j = 0; j < matched.size(); ++j) {
+                double wj = w_node[j];
+                for (int32_t f = nodes[matched[j] - 1].fhead; f >= 0; f = foll[f].next)
+                    out[foll[f].tok] += wj * double(foll[f].cnt);
+            }
         }
     };
     struct ExclTable {
@@ -2286,7 +2373,7 @@ struct AnyGramModel : ModelBase {
     inline double score_step(const View<Compact>& vw, ExclTable* ex, Cursor& st, uint32_t w,
                              bool doc_start, int32_t q_order, uint64_t n1, uint64_t tc1,
                              StepOut* so = nullptr, PrefixCache* pc = nullptr,
-                             uint32_t doc_pos = 0) const {
+                             const uint32_t* doc = nullptr, uint32_t doc_pos = 0) const {
         const size_t S_rep = n_states, M = corpus_len;
         const Cursor st_pre = (RecordTail && so->up && q_order >= 2) ? st : Cursor{};
         const uint32_t st_l0 = st.l;
@@ -2545,10 +2632,7 @@ struct AnyGramModel : ModelBase {
             }
         }
         if constexpr (RecordTail) { so->p_ag = p; so->prod = prod; }
-        if (pc) {
-            p = pc->mix(p, prod, w, doc_pos);
-            pc->update(w, doc_pos);
-        }
+        if (pc) p = pc->mix_and_update(p, prod, doc, doc_pos, w, PrefixCache::max_depth_for(q_order));
         double bits = std::max(0.0, -std::log2(std::max(p, 1e-300)));
         if (q_order != 1) st.template apply_hits<Compact, LOO>(vw, ex, w, nw, hit);
         return bits;
@@ -2574,7 +2658,7 @@ struct AnyGramModel : ModelBase {
             uint32_t w = doc[i];
             if (w >= V) return -1.0;
             double bits = score_step<Compact, LOO, false>(
-                vw, ex, st, w, i == 0, q_order, n1, tc1, nullptr, pc, i);
+                vw, ex, st, w, i == 0, q_order, n1, tc1, nullptr, pc, doc, i);
             if (out_bits) out_bits[i] = bits;
             acc += bits;
             if (out_leaves && st.in_leaf) {
@@ -2654,11 +2738,10 @@ struct AnyGramModel : ModelBase {
 
     template <bool Compact>
     double score_impl(const uint32_t* AG_RESTRICT tokens, const uint32_t* AG_RESTRICT lens,
-                      size_t n_docs, int32_t q_order, double loo_threshold, double cache_beta,
+                      size_t n_docs, int32_t q_order, double loo_threshold, bool use_cache,
                       int n_threads, double* AG_RESTRICT out_bits) const {
         const View<Compact> vw(*this);
         const bool use_loo = (loo_threshold >= 0.0);
-        const bool use_cache = (cache_beta >= 0.0);
         if (use_loo) ensure_loo_meta(vw);
         std::vector<size_t> doc_off(n_docs + 1, 0);
         for (size_t d = 0; d < n_docs; ++d) doc_off[d + 1] = doc_off[d] + lens[d];
@@ -2678,7 +2761,6 @@ struct AnyGramModel : ModelBase {
         parallel_dynamic(nonempty.size(), use_loo ? 4 : 8, n_threads, [&](size_t lo, size_t hi) {
             ExclTable ex;
             PrefixCache pc;
-            if (use_cache) pc.init(cache_beta);
             PrefixCache* pcp = use_cache ? &pc : nullptr;
             std::vector<uint32_t> matched_buf;
             std::vector<LeafHit> leaf_hits;
@@ -2834,21 +2916,25 @@ struct AnyGramModel : ModelBase {
     template <bool Compact>
     int64_t sample_impl(const uint32_t* prefix, size_t prefix_len, size_t max_tokens,
                         int32_t q_order, double temperature, int64_t eos_token, uint64_t seed,
-                        double cache_beta, double* out_probs, uint32_t* out_tokens) const {
+                        bool use_cache, double* out_probs, uint32_t* out_tokens) const {
         const View<Compact> vw(*this);
         Cursor st;
-        const bool use_cache = (cache_beta >= 0.0);
+        const uint32_t max_d = PrefixCache::max_depth_for(q_order);
         PrefixCache pc;
-        if (use_cache) pc.init(cache_beta);
+        std::vector<uint32_t> hist;
+        if (use_cache && !out_probs) hist.reserve(prefix_len + max_tokens);
         for (size_t i = 0; i < prefix_len; ++i) {
             if (prefix[i] >= V) return -1;
             st.advance(vw, prefix[i], q_order, corpus_len, V);
-            if (use_cache) pc.update(prefix[i], static_cast<uint32_t>(i));
+            if (use_cache) {
+                pc.update_only(prefix, static_cast<uint32_t>(i), prefix[i], max_d);
+                if (!out_probs) hist.push_back(prefix[i]);
+            }
         }
         if (out_probs) {
             double prod = 1.0;
             fill_next_probs(vw, st, prefix_len == 0, q_order, out_probs, &prod);
-            if (use_cache) pc.mix_probs(prod, static_cast<uint32_t>(prefix_len), V, out_probs);
+            if (use_cache) pc.mix_probs(prod, prefix, static_cast<uint32_t>(prefix_len), max_d, V, out_probs);
             return 0;
         }
         std::vector<double> probs(V);
@@ -2857,7 +2943,8 @@ struct AnyGramModel : ModelBase {
         for (; gen < max_tokens; ++gen) {
             double prod = 1.0;
             fill_next_probs(vw, st, prefix_len + gen == 0, q_order, probs.data(), &prod);
-            if (use_cache) pc.mix_probs(prod, static_cast<uint32_t>(prefix_len + gen), V, probs.data());
+            if (use_cache)
+                pc.mix_probs(prod, hist.data(), static_cast<uint32_t>(hist.size()), max_d, V, probs.data());
             uint32_t next_w = V - 1;
             if (temperature == 0.0) {
                 next_w = static_cast<uint32_t>(
@@ -2880,19 +2967,22 @@ struct AnyGramModel : ModelBase {
             out_tokens[gen] = next_w;
             if (eos_token >= 0 && static_cast<int64_t>(next_w) == eos_token) return int64_t(gen + 1);
             st.advance(vw, next_w, q_order, corpus_len, V);
-            if (use_cache) pc.update(next_w, static_cast<uint32_t>(prefix_len + gen));
+            if (use_cache) {
+                pc.update_only(hist.data(), static_cast<uint32_t>(hist.size()), next_w, max_d);
+                hist.push_back(next_w);
+            }
         }
         return static_cast<int64_t>(gen);
     }
 
     int64_t sample(const uint32_t* prefix, size_t prefix_len, size_t max_tokens, int32_t q_order,
-                   double temperature, int64_t eos_token, uint64_t seed, double cache_beta,
+                   double temperature, int64_t eos_token, uint64_t seed, bool use_cache,
                    double* out_probs, uint32_t* out_tokens) const override {
         if (csr.local.active_ptr())
             return sample_impl<true>(prefix, prefix_len, max_tokens, q_order, temperature,
-                                     eos_token, seed, cache_beta, out_probs, out_tokens);
+                                     eos_token, seed, use_cache, out_probs, out_tokens);
         return sample_impl<false>(prefix, prefix_len, max_tokens, q_order, temperature, eos_token,
-                                  seed, cache_beta, out_probs, out_tokens);
+                                  seed, use_cache, out_probs, out_tokens);
     }
 
     // ---- General k >= 2 token-replacement LOO perturbation (score_delete_words) ----
@@ -3490,7 +3580,7 @@ struct AnyGramModel : ModelBase {
     int score_delete_words_impl(const uint32_t* tokens, const uint32_t* lens, size_t n_docs,
                                 const uint32_t* cand_w, const uint32_t* split_toks,
                                 const uint32_t* split_offs, size_t n_cands, int32_t q_order,
-                                double loo_threshold, double cache_beta, int n_threads,
+                                double loo_threshold, bool use_cache, int n_threads,
                                 double* out_left, double* out_right, uint64_t* out_counts) const {
         const View<Compact> vw(*this);
         ensure_loo_meta(vw);
@@ -3558,7 +3648,8 @@ struct AnyGramModel : ModelBase {
             auto &ll = thr_l[tid], &lr = thr_r[tid];
             auto& lc = thr_c[tid];
             std::vector<double> bits, tails, tail_prods;
-            std::vector<double> m_at, Z_at, S_at, h_at, gZ_at, B_self;
+            std::vector<uint32_t> c_at, U_at;
+            std::vector<double> pt_at, R_trie_at, gZ_at;
             std::vector<Up1Slot> ups;
             std::vector<uint8_t> up_lim;
             std::vector<Cursor> curs, bcs;
@@ -3568,14 +3659,12 @@ struct AnyGramModel : ModelBase {
             std::unordered_map<IdxT, double> aux_sd;
             ExclTable ex;
             ExclTable* exp = LOO ? &ex : nullptr;
-            const bool use_cache = (cache_beta >= 0.0);
-            PrefixCache pc, pc_back;
-            struct ActiveEntry { uint32_t cid; double alpha; uint32_t next; };
+            const uint32_t max_d = PrefixCache::max_depth_for(q_order);
+            PrefixCache pc;
+            struct ActiveEntry { uint32_t cid; uint32_t mult; uint32_t next; };
             FlatMap<uint32_t, 1024> active_head;
             std::vector<ActiveEntry> active_pool;
-            if (use_cache) { pc.init(cache_beta); pc_back.init(cache_beta); }
             const bool use_up1 = (tail_stride > 0 && (q_order == 0 || (q_order >= 2 && q_order <= 9)));
-            const bool need_shift = use_cache && (cache_beta > 0.0 && cache_beta < 1.0);
             constexpr double INV_LN2 = 1.44269504088896340736;
             for (size_t idx = next_d.fetch_add(4, std::memory_order_relaxed); idx < nonempty.size();
                  idx = next_d.fetch_add(4, std::memory_order_relaxed)) {
@@ -3617,11 +3706,10 @@ struct AnyGramModel : ModelBase {
                         pc.reset();
                         active_head.clear();
                         active_pool.clear();
-                        m_at.resize(L); Z_at.resize(L); S_at.resize(L); h_at.resize(L); gZ_at.resize(L);
-                        if (need_shift) B_self.resize(L);
+                        c_at.resize(L); U_at.resize(L);
+                        pt_at.resize(L); R_trie_at.resize(L); gZ_at.resize(L);
                     }
                     bool has_cand = false;
-                    double bp_i = 1.0;
                     Cursor st;
                     curs[0] = st;
                     for (uint32_t i = 0; i < L; ++i) {
@@ -3637,28 +3725,86 @@ struct AnyGramModel : ModelBase {
                         double b_step = score_step<Compact, LOO, true>(
                             vw, exp, st, w, i == 0, q_order, n1, tc1, &so);
                         curs[i + 1] = st;
-                        double m_i = 0.0, Z_i = 0.0, S_i = 0.0;
+                        uint32_t cw_prev = 0, U_i = 0;
+                        uint32_t loc_nodes[10] = {};
+                        double loc_R_lo[10] = {}, loc_pt_lo[10] = {};
+                        uint32_t loc_depth = 0;
+                        double p1_i = 0.0, pt_i = 1.0, R_tot_i = 0.0;
                         if (use_cache) {
-                            m_i = pc.query(w, i);
-                            Z_i = pc.Z;
-                            S_i = pc.S;
-                            m_at[i] = m_i; Z_at[i] = Z_i; S_at[i] = S_i;
+                            cw_prev = pc.uni_count(w);
+                            U_i = pc.uni_distinct();
+                            c_at[i] = cw_prev;
+                            U_at[i] = U_i;
                             double b_i = std::max(0.0, so.prod);
-                            double p_c = PrefixCache::mix_val(so.p_ag, b_i, m_i, Z_i, S_i);
+                            double p_c = 0.0;
+                            pc.query_only(so.p_ag, b_i, doc, i, w, max_d, p_c, p1_i, pt_i,
+                                          loc_nodes, loc_R_lo, loc_pt_lo, 10, &loc_depth);
+                            R_tot_i = p_c - pt_i * p1_i;
+                            pt_at[i] = pt_i;
+                            R_trie_at[i] = R_tot_i;
                             bits[i] = std::max(0.0, -std::log2(std::max(p_c, 1e-300)));
-                            if (Z_i > 0.0) {
-                                double inv_D = 1.0 / (S_i + b_i * Z_i);
+                            if (i > 0) {
+                                double inv_D = 1.0 / (double(U_i) + b_i * double(i));
                                 double inv_pc = 1.0 / std::max(p_c, 1e-300);
-                                double scale = b_i * inv_D * inv_pc;
-                                h_at[i] = scale * INV_LN2;
-                                gZ_at[i] = bp_i * b_i * inv_D * INV_LN2;
+                                double scale = pt_i * b_i * inv_D * inv_pc;
+                                gZ_at[i] = scale * p1_i * INV_LN2;
                                 for (uint32_t e = active_head.get(w); e; e = active_pool[e - 1].next) {
                                     const auto& ae = active_pool[e - 1];
-                                    double dp_rel = scale * ae.alpha * pc.query(cand_w[ae.cid], i);
+                                    double dp_rel = scale * double(ae.mult) * double(pc.uni_count(cand_w[ae.cid]));
                                     if (dp_rel > 0.0) lr[ae.cid] += std::log2(1.0 + dp_rel);
                                 }
+                                // Causal local suffix-trie right-side bridge for recent candidates doc[i-1-t]
+                                if (max_d > 0) {
+                                    uint32_t tlim = std::min<uint32_t>(std::min(max_t, 8u), i);
+                                    for (uint32_t t = 0; t < tlim; ++t) {
+                                        uint32_t cw_tok = doc[i - 1 - t];
+                                        if (!head[cw_tok]) continue;
+                                        bool lo_ok = (t <= loc_depth);
+                                        double R_lo = lo_ok ? loc_R_lo[t] : R_tot_i;
+                                        double pt_lo = lo_ok ? loc_pt_lo[t] : pt_i;
+                                        double pt_hi = (lo_ok && pt_lo > 0.0) ? (pt_i / pt_lo) : 1.0;
+                                        double R_hi = lo_ok ? (R_tot_i - pt_hi * R_lo) : 0.0;
+                                        uint32_t w_node = (t + 1 <= loc_depth) ? loc_nodes[t + 1] : 0u;
+                                        uint32_t wZ = w_node ? pc.nodes[w_node - 1].Z : 0u;
+                                        uint32_t wU = w_node ? pc.nodes[w_node - 1].U : 0u;
+                                        uint32_t wcz = w_node ? pc.foll_count(w_node, w) : 0u;
+                                        for (uint32_t ch = head[cw_tok]; ch; ch = next_c[ch]) {
+                                            uint32_t cid = ch - 1;
+                                            const uint32_t sb = split_offs[cid], k_seg = split_offs[cid + 1] - sb;
+                                            const uint32_t* seq = split_toks + sb;
+                                            double p_mid = R_lo + pt_lo * p1_i;
+                                            uint32_t b_cur = lo_ok ? loc_nodes[t] : 0u;
+                                            bool b_ok = lo_ok;
+                                            bool changed = false;
+                                            for (uint32_t m = 1; m < k_seg && t + m <= max_d; ++m) {
+                                                uint32_t btok = seq[k_seg - m];
+                                                uint32_t nxt = b_ok ? pc.trie_edge.get(PrefixCache::make_key(b_cur, btok)) : 0u;
+                                                if (!nxt) b_ok = false;
+                                                uint32_t Zm = 0, Um = 0, czm = 0;
+                                                if (nxt) {
+                                                    const auto& nd = pc.nodes[nxt - 1];
+                                                    uint32_t bz = pc.foll_count(nxt, w);
+                                                    Zm = nd.Z + wZ;
+                                                    czm = bz + wcz;
+                                                    Um = nd.U + ((wZ > 0 && bz == 0 && wcz > 0) ? 1u : 0u);
+                                                } else if (wZ > 0) {
+                                                    Zm = wZ; Um = wU; czm = wcz;
+                                                }
+                                                if (Zm > 0) {
+                                                    double alpha = double(Um) + 1.0;
+                                                    p_mid = (alpha * p_mid + double(czm)) / (alpha + double(Zm));
+                                                    changed = true;
+                                                }
+                                                b_cur = nxt;
+                                            }
+                                            if (changed) {
+                                                double p_new = R_hi + pt_hi * p_mid;
+                                                lr[cid] += bits[i] - std::max(0.0, -std::log2(std::max(p_new, 1e-300)));
+                                            }
+                                        }
+                                    }
+                                }
                             } else {
-                                h_at[i] = 0.0;
                                 gZ_at[i] = 0.0;
                             }
                         } else {
@@ -3673,7 +3819,18 @@ struct AnyGramModel : ModelBase {
                                     if (v) w_rcs = v - 1;
                                 }
                             }
-                            const uint32_t cw_prev = use_cache ? pc.count_of(w) : 0u;
+                            uint32_t h_cw[32] = {};
+                            uint32_t h_cw_len = 0;
+                            if (use_cache && max_d > 0 && i > 0) {
+                                uint32_t hlim = std::min<uint32_t>(std::min(i, max_d), 32u), cur = 0;
+                                for (uint32_t d = 1; d <= hlim; ++d) {
+                                    uint32_t nxt = pc.trie_edge.get(PrefixCache::make_key(cur, doc[i - d]));
+                                    if (!nxt) break;
+                                    h_cw[d - 1] = pc.foll_count(nxt, w);
+                                    h_cw_len = d;
+                                    cur = nxt;
+                                }
+                            }
                             for (uint32_t ch = head[w]; ch; ch = next_c[ch]) {
                                 uint32_t cid = ch - 1;
                                 const uint32_t sb = split_offs[cid], k_seg = split_offs[cid + 1] - sb;
@@ -3683,8 +3840,8 @@ struct AnyGramModel : ModelBase {
                                 AncCache anc;
                                 double b_sum = 0.0;
                                 if (use_cache) {
-                                    double Z_cur = pc.Z_of(uint64_t(i) + uint64_t(k_seg - 1) * cw_prev);
-                                    double S_cur = S_i;
+                                    uint32_t t_cur = i + (k_seg - 1) * cw_prev;
+                                    uint32_t U_cur = U_i;
                                     for (uint32_t j = 0; j < k_seg; ++j) {
                                         double p_j = 0.0, prod_j = 1.0;
                                         del_score_step<Compact, LOO>(
@@ -3692,30 +3849,50 @@ struct AnyGramModel : ModelBase {
                                             w_root[cid], w_alive, w_rcs, pair_dst[sb + j], aux_sd,
                                             anc, n1, tc1, &p_j, &prod_j);
                                         uint32_t aj = seq[j];
-                                        double alp = 0.0;
-                                        for (uint32_t r = 0; r < k_seg; ++r)
-                                            if (seq[r] == aj) alp += pc.decay(k_seg - 1 - r);
-                                        double m_cur = pc.decay(j) * (pc.query(aj, i) + alp * m_i);
-                                        int last_r = -1;
-                                        for (uint32_t r = 0; r < j; ++r)
-                                            if (seq[r] == aj) {
-                                                m_cur += pc.decay(j - 1 - r);
-                                                last_r = int(r);
+                                        uint32_t mult_w = 0, prev_in_seq = 0;
+                                        for (uint32_t r = 0; r < k_seg; ++r) mult_w += (seq[r] == aj);
+                                        for (uint32_t r = 0; r < j; ++r) prev_in_seq += (seq[r] == aj);
+                                        uint32_t c_cur = pc.uni_count(aj) + mult_w * cw_prev + prev_in_seq;
+                                        double p_mix = PrefixCache::mix1_val(p_j, prod_j, c_cur, t_cur, U_cur);
+                                        if (max_d > 0 && i + j > 0) {
+                                            uint32_t lim = std::min(i + j, max_d), cur = 0;
+                                            bool on_trie = true;
+                                            for (uint32_t dep = 1; dep <= lim; ++dep) {
+                                                uint32_t htok = (dep <= j) ? seq[j - dep] : doc[i - (dep - j)];
+                                                uint32_t nxt = on_trie ? pc.trie_edge.get(PrefixCache::make_key(cur, htok)) : 0u;
+                                                if (!nxt) on_trie = false;
+                                                if (j == 0) {
+                                                    if (!nxt) break;
+                                                    const auto& nd = pc.nodes[nxt - 1];
+                                                    uint32_t ca = pc.foll_count(nxt, aj), cw_n = pc.foll_count(nxt, w);
+                                                    uint32_t U_u = nd.U - ((ca > 0 && cw_n > 0) ? 1u : 0u);
+                                                    double alpha = double(U_u) + 1.0;
+                                                    p_mix = (alpha * p_mix + double(ca + cw_n)) / (alpha + double(nd.Z));
+                                                } else {
+                                                    uint32_t add_w = (dep <= j) ? cw_prev
+                                                                                : ((dep - j <= h_cw_len) ? h_cw[dep - j - 1] : 0u);
+                                                    if (nxt) {
+                                                        const auto& nd = pc.nodes[nxt - 1];
+                                                        uint32_t ca = pc.foll_count(nxt, aj);
+                                                        uint32_t Z_u = nd.Z + add_w;
+                                                        uint32_t U_u = nd.U + ((add_w > 0 && ca == 0) ? 1u : 0u);
+                                                        double alpha = double(U_u) + 1.0;
+                                                        p_mix = (alpha * p_mix + double(ca + add_w)) / (alpha + double(Z_u));
+                                                    } else if (add_w > 0) {
+                                                        p_mix = (2.0 * p_mix + double(add_w)) / (2.0 + double(add_w));
+                                                    } else {
+                                                        break;
+                                                    }
+                                                }
+                                                cur = nxt;
                                             }
-                                        double p_mix = PrefixCache::mix_val(p_j, prod_j, m_cur, Z_cur, S_cur);
-                                        b_sum += std::max(0.0, -std::log2(std::max(p_mix, 1e-300)));
-                                        Z_cur = (cache_beta == 1.0) ? (Z_cur + 1.0)
-                                                                    : (Z_cur * cache_beta + 1.0);
-                                        if (cache_beta == 1.0) {
-                                            if (last_r < 0 && !pc.count_of(aj)) S_cur += 1.0;
-                                        } else {
-                                            double prev_dec = (last_r >= 0) ? pc.decay(j - uint32_t(last_r))
-                                                                            : pc.last_decay(aj, i + j);
-                                            S_cur = std::max(1.0, S_cur * cache_beta - prev_dec + 1.0);
                                         }
+                                        b_sum += std::max(0.0, -std::log2(std::max(p_mix, 1e-300)));
+                                        t_cur += 1;
+                                        if (prev_in_seq == 0 && pc.uni_count(aj) == 0) U_cur += 1;
                                     }
                                     if (cw_prev > 0)
-                                        lr[cid] += pc.Z_of(uint64_t(k_seg - 1) * cw_prev) * gZ_at[i];
+                                        lr[cid] += double((k_seg - 1) * cw_prev) * gZ_at[i];
                                     else {
                                         for (uint32_t r = 0; r < k_seg; ++r) {
                                             uint32_t ar = seq[r];
@@ -3723,14 +3900,12 @@ struct AnyGramModel : ModelBase {
                                             for (uint32_t q = 0; q < r; ++q)
                                                 if (seq[q] == ar) { dup = true; break; }
                                             if (dup) continue;
-                                            double alp = pc.decay(k_seg - 1 - r);
+                                            uint32_t mult = 1;
                                             for (uint32_t q = r + 1; q < k_seg; ++q)
-                                                if (seq[q] == ar) alp += pc.decay(k_seg - 1 - q);
-                                            if (alp > 0.0) {
-                                                uint32_t& ah = active_head.upsert(ar);
-                                                active_pool.push_back({cid, alp, ah});
-                                                ah = static_cast<uint32_t>(active_pool.size());
-                                            }
+                                                mult += (seq[q] == ar);
+                                            uint32_t& ah = active_head.upsert(ar);
+                                            active_pool.push_back({cid, mult, ah});
+                                            ah = static_cast<uint32_t>(active_pool.size());
                                         }
                                     }
                                 } else {
@@ -3743,40 +3918,20 @@ struct AnyGramModel : ModelBase {
                                 ll[cid] += bits[i] - b_sum;
                             }
                         }
-                        if (use_cache) {
-                            pc.update(w, i);
-                            if (cache_beta < 1.0) bp_i *= cache_beta;
-                        }
+                        if (use_cache) pc.update_only(doc, i, w, max_d);
                     }
                     if (use_cache && has_cand) {
-                        if (need_shift) pc_back.reset();
                         double gz_suf = 0.0;
                         for (uint32_t i = L; i-- > 0;) {
                             uint32_t w = doc[i];
-                            if (need_shift) B_self[i] = pc_back.query_back(w, i);
                             if (head[w]) {
                                 for (uint32_t ch = head[w]; ch; ch = next_c[ch]) {
                                     uint32_t cid = ch - 1;
                                     uint32_t s = split_offs[cid + 1] - split_offs[cid] - 1;
-                                    lr[cid] -= pc.Z_of(s) * gz_suf;
+                                    lr[cid] -= double(s) * gz_suf;
                                 }
                             }
                             gz_suf += gZ_at[i];
-                            if (need_shift) pc_back.add_back(w, i, h_at[i]);
-                        }
-                        if (need_shift) {
-                            double F = 0.0;
-                            for (uint32_t i = 0; i < L; ++i) {
-                                if (i > 0) F += B_self[i - 1];
-                                F -= h_at[i] * m_at[i];
-                                uint32_t w = doc[i];
-                                if (!head[w] || F <= 0.0) continue;
-                                for (uint32_t ch = head[w]; ch; ch = next_c[ch]) {
-                                    uint32_t cid = ch - 1;
-                                    uint32_t s = split_offs[cid + 1] - split_offs[cid] - 1;
-                                    lr[cid] -= (1.0 - pc.decay(s)) * F;
-                                }
-                            }
                         }
                     }
                     if (q_order == 1 || !has_cand) continue;
@@ -3842,7 +3997,8 @@ struct AnyGramModel : ModelBase {
                                     p_r += prod_r * tp;
                                     if (use_cache) {
                                         double pr_tot = prod_r * tail_prods[size_t(pos_t) * tail_stride + t];
-                                        p_r = PrefixCache::mix_val(p_r, pr_tot, m_at[pos_t], Z_at[pos_t], S_at[pos_t]);
+                                        double p1_r = PrefixCache::mix1_val(p_r, pr_tot, c_at[pos_t], pos_t, U_at[pos_t]);
+                                        p_r = R_trie_at[pos_t] + pt_at[pos_t] * p1_r;
                                     }
                                     rg += bits[pos_t] - std::max(0.0, -std::log2(std::max(p_r, 1e-300)));
                                 } else {
@@ -3852,7 +4008,8 @@ struct AnyGramModel : ModelBase {
                                             vw, exp, ct, bp, shift, doc[pos_t], t, w_root[cid],
                                             w_alive, q_order, aux_sd, tp, &p_r, &prod_r);
                                         double pr_tot = prod_r * tail_prods[size_t(pos_t) * tail_stride + t];
-                                        p_r = PrefixCache::mix_val(p_r, pr_tot, m_at[pos_t], Z_at[pos_t], S_at[pos_t]);
+                                        double p1_r = PrefixCache::mix1_val(p_r, pr_tot, c_at[pos_t], pos_t, U_at[pos_t]);
+                                        p_r = R_trie_at[pos_t] + pt_at[pos_t] * p1_r;
                                         rg += bits[pos_t] - std::max(0.0, -std::log2(std::max(p_r, 1e-300)));
                                     } else {
                                         rg += bits[pos_t] - del_score_restored<Compact, LOO>(
@@ -3880,12 +4037,12 @@ struct AnyGramModel : ModelBase {
     int score_delete_words(const uint32_t* tokens, const uint32_t* lens, size_t n_docs,
                            const uint32_t* cand_w, const uint32_t* split_toks,
                            const uint32_t* split_offs, size_t n_cands, int32_t q_order,
-                           double loo_threshold, double cache_beta, int n_threads,
+                           double loo_threshold, bool use_cache, int n_threads,
                            double* out_left, double* out_right, uint64_t* out_counts) override {
         auto run = [&](auto comp_tag, auto loo_tag) {
             return score_delete_words_impl<decltype(comp_tag)::value, decltype(loo_tag)::value>(
                 tokens, lens, n_docs, cand_w, split_toks, split_offs, n_cands, q_order,
-                loo_threshold, cache_beta, n_threads, out_left, out_right, out_counts);
+                loo_threshold, use_cache, n_threads, out_left, out_right, out_counts);
         };
         const bool comp = csr.local.active_ptr() != nullptr;
         return (loo_threshold >= 0.0)
@@ -4587,7 +4744,7 @@ AG_API int ag_score_delete_words(void* handle, const uint32_t* tokens, const uin
         return -1;
     if (n_cands == 0) return 0;
     return m->score_delete_words(tokens, lens, n_docs, cand_w, split_toks, split_offs, n_cands,
-                                 order, loo_threshold, -1.0, clamp_threads(n_threads), out_left,
+                                 order, loo_threshold, false, clamp_threads(n_threads), out_left,
                                  out_right, out_counts);
 }
 
@@ -4595,17 +4752,16 @@ AG_API int ag_score_delete_words_cache(void* handle, const uint32_t* tokens, con
                                        size_t n_docs, const uint32_t* cand_w,
                                        const uint32_t* split_toks, const uint32_t* split_offs,
                                        size_t n_cands, int32_t query_order, double loo_threshold,
-                                       double cache_beta, int n_threads, double* out_left,
-                                       double* out_right, uint64_t* out_counts) {
+                                       int n_threads, double* out_left, double* out_right,
+                                       uint64_t* out_counts) {
     auto* m = static_cast<ModelBase*>(handle);
     int32_t order = resolve_query_order(m, query_order, n_threads);
-    if (!m || m->order == 1 || order < 0 || !std::isfinite(loo_threshold) || loo_threshold > 1.0 ||
-        !std::isfinite(cache_beta) || cache_beta > 1.0)
+    if (!m || m->order == 1 || order < 0 || !std::isfinite(loo_threshold) || loo_threshold > 1.0)
         return -1;
     if (n_cands == 0) return 0;
     return m->score_delete_words(tokens, lens, n_docs, cand_w, split_toks, split_offs, n_cands,
-                                 order, loo_threshold, cache_beta >= 0.0 ? cache_beta : -1.0,
-                                 clamp_threads(n_threads), out_left, out_right, out_counts);
+                                 order, loo_threshold, true, clamp_threads(n_threads), out_left,
+                                 out_right, out_counts);
 }
 
 AG_API void ag_free(void* handle) { delete static_cast<ModelBase*>(handle); }
@@ -4681,7 +4837,7 @@ AG_API double ag_score(void* handle, const uint32_t* tokens, const uint32_t* len
     auto* m = static_cast<ModelBase*>(handle);
     int32_t order = resolve_query_order(m, query_order, n_threads);
     if (order < 0) return -1.0;
-    return m->score_tokens(tokens, lens, n_docs, order, -1.0, -1.0, clamp_threads(n_threads),
+    return m->score_tokens(tokens, lens, n_docs, order, -1.0, false, clamp_threads(n_threads),
                            out_bits);
 }
 
@@ -4693,22 +4849,20 @@ AG_API double ag_score_loo(void* handle, const uint32_t* tokens, const uint32_t*
     if (!m || (loo_threshold >= 0.0 && m->order == 1) || order < 0 ||
         !std::isfinite(loo_threshold) || loo_threshold > 1.0)
         return -1.0;
-    return m->score_tokens(tokens, lens, n_docs, order, loo_threshold, -1.0,
+    return m->score_tokens(tokens, lens, n_docs, order, loo_threshold, false,
                            clamp_threads(n_threads), out_bits);
 }
 
 AG_API double ag_score_cache(void* handle, const uint32_t* tokens, const uint32_t* lens,
                              size_t n_docs, int32_t query_order, double loo_threshold,
-                             double cache_beta, int n_threads, double* out_bits) {
+                             int n_threads, double* out_bits) {
     auto* m = static_cast<ModelBase*>(handle);
     int32_t order = resolve_query_order(m, query_order, n_threads);
     if (!m || (loo_threshold >= 0.0 && m->order == 1) || order < 0 ||
-        !std::isfinite(loo_threshold) || loo_threshold > 1.0 ||
-        !std::isfinite(cache_beta) || cache_beta > 1.0)
+        !std::isfinite(loo_threshold) || loo_threshold > 1.0)
         return -1.0;
-    return m->score_tokens(tokens, lens, n_docs, order, loo_threshold,
-                           cache_beta >= 0.0 ? cache_beta : -1.0, clamp_threads(n_threads),
-                           out_bits);
+    return m->score_tokens(tokens, lens, n_docs, order, loo_threshold, true,
+                           clamp_threads(n_threads), out_bits);
 }
 
 AG_API int ag_next_probs(void* handle, const uint32_t* prefix, size_t prefix_len,
@@ -4716,19 +4870,17 @@ AG_API int ag_next_probs(void* handle, const uint32_t* prefix, size_t prefix_len
     auto* m = static_cast<ModelBase*>(handle);
     int32_t order = resolve_query_order(m, query_order, n_threads);
     if (order < 0 || !out_probs) return -1;
-    return m->sample(prefix, prefix_len, 0, order, 1.0, -1, 0, -1.0, out_probs, nullptr) == 0
+    return m->sample(prefix, prefix_len, 0, order, 1.0, -1, 0, false, out_probs, nullptr) == 0
                ? 0
                : -1;
 }
 
 AG_API int ag_next_probs_cache(void* handle, const uint32_t* prefix, size_t prefix_len,
-                               int32_t query_order, double cache_beta, int n_threads,
-                               double* out_probs) {
+                               int32_t query_order, int n_threads, double* out_probs) {
     auto* m = static_cast<ModelBase*>(handle);
     int32_t order = resolve_query_order(m, query_order, n_threads);
-    if (order < 0 || !out_probs || !std::isfinite(cache_beta) || cache_beta > 1.0) return -1;
-    return m->sample(prefix, prefix_len, 0, order, 1.0, -1, 0,
-                     cache_beta >= 0.0 ? cache_beta : -1.0, out_probs, nullptr) == 0
+    if (order < 0 || !out_probs) return -1;
+    return m->sample(prefix, prefix_len, 0, order, 1.0, -1, 0, true, out_probs, nullptr) == 0
                ? 0
                : -1;
 }
@@ -4740,20 +4892,20 @@ AG_API int64_t ag_generate(void* handle, const uint32_t* prefix, size_t prefix_l
     if (!(temperature >= 0.0)) return -1;
     int32_t order = resolve_query_order(m, query_order, n_threads);
     if (order < 0) return -1;
-    return m->sample(prefix, prefix_len, max_tokens, order, temperature, eos_token, seed, -1.0,
+    return m->sample(prefix, prefix_len, max_tokens, order, temperature, eos_token, seed, false,
                      nullptr, out_tokens);
 }
 
 AG_API int64_t ag_generate_cache(void* handle, const uint32_t* prefix, size_t prefix_len,
                                  size_t max_tokens, int32_t query_order, double temperature,
-                                 int64_t eos_token, uint64_t seed, double cache_beta,
-                                 int n_threads, uint32_t* out_tokens) {
+                                 int64_t eos_token, uint64_t seed, int n_threads,
+                                 uint32_t* out_tokens) {
     auto* m = static_cast<ModelBase*>(handle);
-    if (!(temperature >= 0.0) || !std::isfinite(cache_beta) || cache_beta > 1.0) return -1;
+    if (!(temperature >= 0.0)) return -1;
     int32_t order = resolve_query_order(m, query_order, n_threads);
     if (order < 0) return -1;
-    return m->sample(prefix, prefix_len, max_tokens, order, temperature, eos_token, seed,
-                     cache_beta >= 0.0 ? cache_beta : -1.0, nullptr, out_tokens);
+    return m->sample(prefix, prefix_len, max_tokens, order, temperature, eos_token, seed, true,
+                     nullptr, out_tokens);
 }
 
 }  // extern "C"

@@ -506,56 +506,48 @@ $$
 
 ---
 
-## 7. 全前文几何衰减缓存（`cache`）
+## 7. 任意阶在线文档缓存（`cache`）
 
-自然语言与程序代码均存在显著的**文档内主题突发（burstiness）**：同一实体名、术语或局部变量在单篇文档中往往相隔数十至数百 token 反复出现，而纯连续后缀模型仅依赖紧邻历史 $`h`$，一旦局部上下文失配或退回低阶，便难以捕捉长程共现。在保留零重训、零 `.agm` 改动的约束下，`any-gram` 在推理期引入无窗口截断的**全前文几何衰减缓存**。
+自然语言与程序代码均存在强烈的**文档内主题突发（burstiness）与短语复现**：同一实体名、术语、局部变量或代码模板往往在单篇文档内反复出现。在保持零重训、零 `.agm` 改动与**零额外超参**的约束下，`any-gram` 在推理期以全局 `AnyGram` 为 0 阶先验基底，在当前文档因果前文 $`w_{\lt t}`$ 上在线构建文档级任意阶模型，并与全局模型分层贝叶斯嵌套融合。
 
-### 7.1 全前文几何状态与 $`O(1)`$ 惰性递推
+### 7.1 1 阶文档主题层：Dirichlet–Witten-Bell 后验预测
 
-对单篇文档 $`w_0, w_1, \dots, w_{L-1}`$ 与给定衰减率 $`\beta \in [0, 1]`$（约定 $`0^0 = 1`$），在预测位置 $`t \ge 1`$ 时定义全前文指数衰减频次、总质量与衰减去重词数（Witten-Bell 有效词类数）：
+对单篇文档 $`w_0, w_1, \dots, w_{L-1}`$，在预测位置 $`t \ge 1`$ 时记前文 $`w_{\lt t}`$ 中词 $`v`$ 的精确出现次数为 $`c_t(v) = \sum_{s \lt t} \mathbb{1}[w_s = v]`$，已见去重词数为 $`U_t = |\{w_0, \dots, w_{t-1}\}| \in [1, t]`$。`any-gram` 在计算 $`P_{\mathrm{AG}}(w \mid h)`$ 的同时已经算出到达 1 阶基底的精确总回退质量 $`b(h) = \prod_k \gamma_k(h_{\lt k}) \in (0, 1]`$（$`n = 1`$ 或句首时 $`b(h) = 1`$）。
 
-$$
-m_t(v) = \sum_{g=1}^{t} \beta^{g-1}\thinspace\mathbb{1}[w_{t-g} = v], \qquad
-Z_t = \sum_{g=1}^{t} \beta^{g-1} = \begin{cases}
-t, & \beta = 1 \\
-\dfrac{1 - \beta^t}{1 - \beta}, & 0 \le \beta \lt 1
-\end{cases}, \qquad
-S_t = \sum_{g=1}^{t} \beta^{g-1}\thinspace\mathbb{1}\big[w_{t-g} \notin \lbrace w_{t-g+1}, \dots, w_{t-1}\rbrace\big]
-$$
-
-三者共用同一指数衰减核 $`\beta^{g-1}`$：$`Z_t`$ 计入全部前文位置，$`m_t(v)`$ 计入词 $`v`$ 的出现位置，$`S_t`$ 仅计入每个不同词在 $`w_{\lt t}`$ 中的**最近一次**出现位置（记其下标为 $`t_{\mathrm{last}}(v)`$）。由此立即可得：$`\sum_v m_t(v) = Z_t`$，且对任意文档长度与任意 $`\beta \in [0, 1]`$ 恒有 $`1 \le S_t \le Z_t`$（$`g = 1`$ 恒满足条件故下界为 $`\beta^0 = 1`$）。特别地，$`\beta = 0`$ 时仅 $`g = 1`$ 存活，退化为仅关注紧邻前词 $`w_{t-1}`$ 的 1 步近邻缓存（$`Z_t = S_t = 1`$）；$`\beta = 1`$ 时退化为整篇前文的均匀经验分布（$`Z_t = t`$，$`S_t = |\{w_0, \dots, w_{t-1}\}|`$）；$`0 \lt \beta \lt 1`$ 时（推荐 $`\beta = 0.995`$，半衰期约 138 token）兼顾近期主题与全前文记忆。
-
-无需在每一步遍历已见词：为每个出现过的词记录上次更新时刻 $`t_{\mathrm{last}}(v)`$ 与当时的衰减质量 $`\tilde{m}(v)`$，查询、写入与 $`(Z_t, S_t)`$ 维护均严格 $`O(1)`$（$`\Delta t \lt 64`$ 查预计算表）：
+将文档内 1 阶预测建模为以全局模型 $`P_{\mathrm{AG}}(\cdot \mid h)`$ 为先验均值、以 Witten-Bell / 回退置信度 $`\alpha_t(h) = U_t / b(h)`$ 为先验集中度的 **Dirichlet–Multinomial 后验预测**（句首 $`t = 0`$ 时退化为 $`P_{\mathrm{AG}}`$）：
 
 $$
-m_t(v) = \tilde{m}(v)\thinspace\beta^{\thinspace t - 1 - t_{\mathrm{last}}(v)}, \qquad \tilde{m}(v) \leftarrow \tilde{m}(v)\thinspace\beta^{\thinspace t - t_{\mathrm{last}}(v)} + 1, \qquad Z_{t+1} = \beta Z_t + 1, \qquad S_{t+1} = \beta S_t - \beta^{\thinspace t - t_{\mathrm{last}}(w_t)}\mathbb{1}[w_t \in w_{\lt t}] + 1
+P^{(1)}(w \mid h) = \frac{\alpha_t(h)\thinspace P_{\mathrm{AG}}(w \mid h) + c_t(w)}{\alpha_t(h) + t} = \frac{U_t\thinspace P_{\mathrm{AG}}(w \mid h) + b(h)\thinspace c_t(w)}{U_t + b(h)\thinspace t}
 $$
 
-每 token 严格 $`O(1)`$ 时间，线程局部空间仅与当前文档去重词数成正比（常驻 L1/L2 缓存）。
+高阶长匹配处 $`b(h) \ll 1 \implies \alpha_t(h) \gg t`$ 自动保护全局精确搭配；低阶或失配处 $`b(h) = 1`$ 退化为标准 Witten-Bell 权重 $`t / (t + U_t)`$，在重复度高的代码文档（$`U_t \ll t`$）上自动给缓存更高权重。
 
-### 7.2 Dirichlet–Witten-Bell 后验预测
+### 7.2 高阶文档短语归纳层：$`O(L)`$ 惰性在线后缀树
 
-`any-gram` 在每一步计算 $`P_{\mathrm{AG}}(w \mid h)`$ 的同时，**已经顺带算出了到达 1 阶基底的精确总回退质量** $`b(h) = \prod_k \gamma_k(h_{\lt k}) \in (0, 1]`$（$`n = 1`$ 或句首时 $`b(h) = 1`$）。$`b(h)`$ 天然度量当前上下文的不确定性——长程强匹配时 $`b(h) \to 0`$，完全失配退回 1 阶时 $`b(h) = 1`$。
+对于查询阶数 $`n \ge 2`$（或 $`n = \infty`$），在当前文档前文上维护一棵以反转后缀 $`(w_{t-1}, w_{t-2}, \dots)`$ 为路径的**惰性在线后缀树**（根节点为 `0`，每个节点 $`u`$ 仅存精确整数总频次 $`Z_u`$、不同后继数 $`U_u`$ 及后继计数表 $`c_u(\cdot)`$，满足 $`\sum_v c_u(v) = Z_u`$）：
 
-将文档内的条件预测建模为以全局模型 $`P_{\mathrm{AG}}(\cdot \mid h)`$ 为先验均值、以 Witten-Bell / 回退置信度 $`\alpha_t(h) = S_t / b(h)`$ 为先验集中度的 **Dirichlet–Multinomial 后验预测**（文档首词 $`Z_0 = 0`$ 时退化为 $`P_{\mathrm{AG}}`$）：
+1. **逐层后验预测（$`k = 2, \dots, \min(n,\, t + 1)`$）**：从根出发依次沿 $`w_{t-1}, w_{t-2}, \dots`$ 匹配直至首个缺失边或达到 $`n - 1`$ 步。对沿途命中的每个节点 $`u`$（对应后缀长度 $`k - 1`$），以带 1 个单位基础先验的 Witten-Bell 集中度 $`1 + U_u`$ 递归更新：
 
 $$
-P_{\mathrm{AG+cache}}(w \mid h) = \frac{\alpha_t(h)\thinspace P_{\mathrm{AG}}(w \mid h) + m_t(w)}{\alpha_t(h) + Z_t} = \frac{S_t\thinspace P_{\mathrm{AG}}(w \mid h) + b(h)\thinspace m_t(w)}{S_t + b(h)\thinspace Z_t}
+P^{(k)}(w \mid h) = \frac{(1 + U_u)\thinspace P^{(k-1)}(w \mid h) + c_u(w)}{1 + U_u + Z_u}
 $$
 
-等价于凸组合 $`(1 - \lambda_t(h))\,P_{\mathrm{AG}}(w \mid h) + \lambda_t(h)\,\frac{m_t(w)}{Z_t}`$，其中 $`\lambda_t(h) = \dfrac{b(h)\,Z_t}{S_t + b(h)\,Z_t}`$。该形式不含任何待校准附加参数，同时满足四项严格性质：
-1. **严格归一**：由于 $`S_t, Z_t, b(h)`$ 均仅依赖历史 $`h`$ 而不依赖待测词 $`w`$，恒有 $`\sum_{w \in V} P_{\mathrm{AG+cache}}(w \mid h) = (S_t \cdot 1 + b(h)\cdot Z_t)/(S_t + b(h)Z_t) \equiv 1`$，可直接用于 `next_probs` 与自回归 `generate`；
-2. **零校准、零格式改动**：不引入任何需要 EM 拟合或落盘的附加参数，对任意已保存的 `.agm` 文件即开即用；
-3. **跨阶与跨体裁自适应**：高阶长匹配处 $`b(h) \ll 1 \implies \alpha_t(h) \gg Z_t`$ 自动保护局部精确搭配；低阶或失配处 $`b(h) = 1`$ 退化为标准 Witten-Bell 权重 $`Z_t / (Z_t + S_t)`$，在重复度高的代码文档（$`S_t \ll Z_t`$）上自动给缓存更高权重，在词汇发散的散文中自动更保守；
-4. **与 LOO 正交精确**：在 `loo` 模式下，$`P_{\mathrm{AG}}^{(-e)}(w \mid h)`$ 与 $`b^{(-e)}(h)`$ 同步采用同一排除文档 $`e`$ 的精确扣减值，而缓存仅依赖当前文档严格因果前文 $`w_{\lt t}`$，因此在固定全局折扣下仍与“删文重训后叠加 `cache`”精确逐位一致（误差 $`\lt 10^{-12}`$）。
+2. **LZ78 式惰性生长**：观测到 $`w_t`$ 后，将本次命中的全部节点用 $`w_t`$ 递增计数（$`Z_u \leftarrow Z_u + 1,\; c_u(w_t) \leftarrow c_u(w_t) + 1`$，若 $`w_t`$ 首次出现在 $`u`$ 下则 $`U_u \leftarrow U_u + 1`$），并在首个失配边处**至多新建 1 个子节点**（初始化 $`Z = 1, U = 1, c(w_t) = 1`$）。单篇长度为 $`L`$ 的文档总节点数严格 $`\le L`$，内存严格 $`O(L)`$（线程局部 L1/L2 常驻）。
 
-### 7.3 缓存感知的 $`k \ge 2`$ 删词微扰（`score_delete_words(..., cache=...)`）
+该分层构造同时满足五项严格性质：
+1. **零超参数**：既无衰减率、无窗口截断，也无任何待校准参数，全程纯整数计数；
+2. **严格归一**：每层分母与先验权重仅依赖历史 $`w_{\lt t}`$ 且 $`\sum_w c_u(w) = Z_u`$，归纳即得对任意 $`n, h, t`$ 恒有 $`\sum_{w \in V} P^{(n)}(w \mid h) \equiv 1`$，原生支持 `next_probs` 与 `generate`；
+3. **跨阶严格统一与收敛**：$`n = 1`$ 时退化为纯 1 阶缓存 $`P^{(1)}`$；当 $`n - 1`$ 超过全局与文档内的最长匹配后缀长度时，有限阶 $`n`$ 与 $`\infty`$ 阶严格逐位一致；
+4. **零模型负担**：不修改 `.agm` 文件格式，不增加任何训练耗时与模型内存，对任意已保存模型即开即用；
+5. **与 LOO 正交精确**：在 `loo` 模式下，$`P_{\mathrm{AG}}^{(-e)}(w \mid h)`$ 与 $`b^{(-e)}(h)`$ 采用排除文档 $`e`$ 的精确扣减值，而在线后缀树仅依赖当前文档因果前文 $`w_{\lt t}`$，因此在固定全局折扣下与“删文重训后开启 `cache=True`”逐位一致（误差 $`\lt 10^{-11}`$）。
 
-将单篇文档 $`d`$ 中所有 $`w`$ 替换为长度 $`k \ge 2`$ 的 $`(a_0, \dots, a_{k-1})`$（净增长度 $`s = k - 1`$）时，不仅改变局部 $`n`$-gram 概率，还会全局影响整篇文档后续位置的缓存质量与归一化常数（注意到 $`Z'_t = Z_{t + s\,c_w(t)}`$ 仅依赖前置总 token 数）。记 $`D_q = S_q + b_q Z_q`$、$`\alpha(w, u) = \sum_{r: a_r = u} \beta^{k - 1 - r}`$，在单篇文档内按四项分解可在 $`O(L)`$ 内同时算出全部 $`M`$ 个候选词的缓存微扰：
+### 7.3 缓存感知的 $`k \ge 2`$ 删词微扰（`score_delete_words(..., cache=True)`）
 
-1. **左端替换（$`x_i = w`$）**：对每个子步 $`j \in \{0, \dots, k - 1\}`$，将第 6.2 节给出的微扰概率与回退质量 $`(\tilde{P}_{\mathrm{AG}}, \tilde{b}_j)`$ 与精确更新的局部缓存 $`(Z'_{i,j}, S'_{i,j})`$ 及 $`m'_{i,j}(a_j) = \beta^j\big(m_i(a_j) + \alpha(w, a_j)m_i(w)\big) + \sum_{r \lt j} \beta^{j-1-r}\mathbb{1}[a_r = a_j]`$ 混合；
-2. **右端局部回退桥（$`q = i + 1 + t`$）**：将第 6.3 节恢复出的 $`(\tilde{P}_{\mathrm{AG}, q}, \tilde{b}_q)`$（$`\tilde{b}_q`$ 由上段/桥层回退乘以 `tail_prod[q, t]` 精确得到）与基线缓存 $`(m_q, Z_q, S_q)`$ 混合，只计量局部 $`n`$-gram 变化，与全局缓存变化零重复计数；
-3. **全局子词缓存命中增益（非线性精确 `C1`）**：前向维护文档内活跃子词倒排表（仅登记**本篇已出现过的候选词**的替换片段，50k 全词表实测平均每 token 仅 ~3 次探查），对每个位置 $`q`$ 上活跃的 $`(w, \alpha)`$ 直接累加精确非线性增益 $`+\log_2\big(1 + \frac{b_q}{D_q P_q}\alpha(w, x_q)m_q(w)\big)`$；
-4. **全局 $`Z`$ 稀释与衰减位移损失（$`O(L)`$ 逆向伴随 `C2`）**：对 $`-\log_2 P_q`$ 求偏导时 $`P_q`$ 在 $`Z_q`$ 导数中精确约去，得 $`g_q^{(Z)} = \beta^q \frac{b_q}{D_q \ln 2}`$ 与 $`h_q = \frac{b_q}{D_q P_q \ln 2}`$，且 $`Z_{q+s} - Z_q = \beta^q Z_s`$ 精确成立。一遍逆向扫描即可给出全部位置 $`i`$ 的精确 $`Z`$ 稀释后缀和 $`Z_s \sum_{q \gt i} g_q^{(Z)}`$（并对 $`w`$ 自身后续出现抵消自项）以及逆向伴随缓存 $`B_i(x_i) = \sum_{q \gt i,\, x_q = x_i} h_q \beta^{q-1-i}`$；再做一次前缀和 $`F(i) = \sum_{p \lt i} B_p(x_p) - \sum_{q \le i} h_q m_q(x_q)`$ 即得精确跨位衰减位移损失 $`(1 - \beta^s) F(i)`$。
+将单篇文档 $`d`$ 中所有 $`w`$ 替换为长度 $`k \ge 2`$ 的 $`(a_0, \dots, a_{k-1})`$（净增长度 $`s = k - 1`$）时，记位置 $`i`$ 上高阶后缀树相对 1 阶概率 $`P^{(1)}_i`$ 的仿射复合系数为 $`p_{\mathrm{trie},i} = \prod_{j=1}^{m_i} \frac{1 + U_{u_j}}{1 + U_{u_j} + Z_{u_j}}`$、保留截距为 $`R_{\mathrm{trie},i} = P_{\mathrm{final},i} - p_{\mathrm{trie},i} P^{(1)}_i`$，在单篇文档内按四项分解即可在 $`O(L)`$ 内同时算出全部 $`M`$ 个候选词的缓存微扰：
 
-在 1,500 篇混合语料（50k 词表）上与逐词暴力替换重训对拍，`score_delete_words(..., cache=0.995)` 的相关性达 $`r = 0.974`$（$`n = 1`$ 时 $`r = 0.998`$、$`\rho = 0.998`$），全词表微扰开销仅约 +18%。
+1. **左端替换（$`x_i = w`$）**：对每个子步 $`j \in \{0, \dots, k - 1\}`$，将第 6.2 节的微扰 $`(\tilde{P}_{\mathrm{AG}}, \tilde{b}_j)`$ 与精确更新的 1 阶整数计数 $`(c'_{i,j}, t'_{i,j}, U'_{i,j})`$ 混合，再沿替换后局部后缀走在线后缀树——其中 $`j = 0`$ 合并原树中 $`w`$ 与 $`a_0`$ 的后继计数，$`j \ge 1`$ 注入由前文 $`w`$ 拆分带来的内部转移计数（深度 $`\le j`$ 注入 $`c_i(w)`$，深度 $`\gt j`$ 注入原树同后缀处 $`w`$ 的计数 $`c_{h}(w)`$）；
+2. **右端双层回退桥（$`q = i + 1 + t`$）**：全局 SAM 桥层由第 6.3 节与 `tail_prod` 给出微扰 $`P^{(1)}_r`$ 并经 $`R_{\mathrm{trie},q} + p_{\mathrm{trie},q} P^{(1)}_r`$ 映射；同时在前向扫描精确因果状态下，利用 $`P_{\mathrm{final}} = R_{\mathrm{hi}} + p_{\mathrm{hi}}(R_{\mathrm{lo}} + p_{\mathrm{lo}} P^{(1)})`$ 在文档后缀树内插入 $`k - 1`$ 个新增桥层 $`(a_{k-1}\cdots a_{k-m} R_t)`$，与全局桥层零重复计数；
+3. **全局 1 阶子词缓存命中增益（非线性精确 `C1`）**：维护本篇已见候选词的活跃子词倒排表（50k 全词表实测 ~3 次探查/token），经链式因子 $`p_{\mathrm{trie},q}`$ 精确累加非线性增益 $`+\log_2\big(1 + \frac{p_{\mathrm{trie},q} b_q}{(U_q + b_q q) P_{\mathrm{final},q}}\mathrm{mult}(w, x_q) c_q(w)\big)`$；
+4. **全局长度 $`t`$ 稀释损失（后缀和 `C2`）**：令 $`g_q^{(Z)} = \frac{p_{\mathrm{trie},q} b_q P^{(1)}_q}{(U_q + b_q q) P_{\mathrm{final},q} \ln 2}`$，单遍逆向后缀和即得 $`s \sum_{q \gt i} g_q^{(Z)}`$（并对 $`w`$ 自身后续出现抵消自项；因无衰减率，不存在跨位衰减位移项）。
+
+在 1,500 篇混合语料（50k 词表）上与逐词暴力替换重训对拍，`score_delete_words(..., cache=True)` 在 `order = 1 / 2 / 4 / 'inf'` 上相关性分别达 $`r = 0.998 / 0.970 / 0.984 / 0.983`$（$`n = \infty`$ 时 $`\rho = 0.981`$）。

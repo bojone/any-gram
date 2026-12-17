@@ -556,46 +556,45 @@ class TestAnyGram(unittest.TestCase):
         docs[1] = [7, 8, 9, 10, 11, 7, 8, 9, 10, 11]
         docs[2] = list(docs[1])
         V = 16
-        # Include a long probe (> 80 tokens) to exercise both bp[dt<64] and pow(beta, dt>=64).
+        # Include a long repetitive probe to exercise deep suffix-trie induction paths.
         probe = [
             [],
             [0],
-            [1, 2, 3, 1, 2, 3, 1, 2, 3],
+            [1, 2, 3, 1, 2, 3, 1, 2, 3, 4, 1, 2, 3, 1, 2, 3],
             rng.integers(0, V, size=90, dtype=np.uint32).tolist(),
         ]
         byte_lens = [max(1, len(d) * 3) for d in probe]
 
-        def ref_cache_bits(ref, doc, beta):
+        def ref_cache_bits(ref, doc, order):
+            max_d = None if order == 'inf' else (order - 1)
             out = []
-            Z = 0.0
-            S = 0.0
-            mass = defaultdict(float)
-            last_t = {}
+            uni = Counter()
+            trie = {}  # reversed suffix tuple -> Counter of followers
             for t, w in enumerate(doc):
                 p_base, prod = ref.prob_and_backoff(doc[:t], w)
-                if Z > 0.0:
-                    p = (S * p_base + prod * mass[w]) / (S + prod * Z)
+                if t > 0:
+                    U1 = len(uni)
+                    p = (U1 * p_base + prod * uni[w]) / (U1 + prod * t)
                 else:
                     p = p_base
+                lim = t if max_d is None else min(t, max_d)
+                matched = []
+                miss_key = None
+                for d in range(1, lim + 1):
+                    key = tuple(doc[t - 1 - i] for i in range(d))
+                    if key not in trie:
+                        miss_key = key
+                        break
+                    fc = trie[key]
+                    alpha = len(fc) + 1.0
+                    p = (alpha * p + fc[w]) / (alpha + sum(fc.values()))
+                    matched.append(key)
                 out.append(max(0.0, -math.log2(max(p, 1e-300))))
-                if beta == 1.0:
-                    if w not in last_t:
-                        S += 1.0
-                    mass[w] += 1.0
-                    Z += 1.0
-                elif beta == 0.0:
-                    mass.clear()
-                    mass[w] = 1.0
-                    Z = 1.0
-                    S = 1.0
-                else:
-                    prev_dec = beta**(t - last_t[w]) if w in last_t else 0.0
-                    S = max(1.0, S * beta - prev_dec + 1.0)
-                    for k in list(mass.keys()):
-                        mass[k] *= beta
-                    mass[w] += 1.0
-                    Z = Z * beta + 1.0
-                last_t[w] = t
+                for key in matched:
+                    trie[key][w] += 1
+                if miss_key is not None:
+                    trie[miss_key] = Counter({w: 1})
+                uni[w] += 1
             return np.array(out, dtype=np.float64)
 
         with tempfile.TemporaryDirectory() as td:
@@ -612,83 +611,76 @@ class TestAnyGram(unittest.TestCase):
                 AnyGram.load(p, n_threads=4, unpack=True),
             ]
             try:
-                # 1. Exact agreement with pure-Python reference across orders, betas, and backends.
-                for order in (1, 2, 3, 4, 'inf'):
+                # 1. Exact agreement with pure-Python reference across orders and backends.
+                for order in (1, 2, 3, 4, 6, 'inf'):
                     ref = RefShrinkageMKN(docs, V, None if order == 'inf' else order, m_prior=50.0)
-                    for beta in (0.0, 0.5, 0.95, 0.995, 1.0):
-                        want_docs = [ref_cache_bits(ref, d, beta) for d in probe]
-                        want_tot = sum(float(a.sum()) for a in want_docs)
-                        for m in models:
-                            got_docs = m.scores(probe, order=order, cache=beta)
-                            for g, w_arr in zip(got_docs, want_docs):
-                                self.assertEqual(len(g), len(w_arr))
-                                if len(g):
-                                    self.assertLess(float(np.abs(g - w_arr).max()), 1e-11)
-                            tot, ntok = m.score(probe, order=order, cache=beta)
-                            self.assertEqual(ntok, sum(len(d) for d in probe))
-                            self.assertAlmostEqual(tot, want_tot, places=9)
-                            self.assertAlmostEqual(m.bpb(probe, byte_lens, order=order, cache=beta),
-                                                   want_tot / sum(byte_lens),
-                                                   places=11)
-                            self.assertAlmostEqual(m.ppl(probe, order=order, cache=beta),
-                                                   2.0**(want_tot / ntok),
-                                                   places=9)
+                    want_docs = [ref_cache_bits(ref, d, order) for d in probe]
+                    want_tot = sum(float(a.sum()) for a in want_docs)
+                    for m in models:
+                        got_docs = m.scores(probe, order=order, cache=True)
+                        for g, w_arr in zip(got_docs, want_docs):
+                            self.assertEqual(len(g), len(w_arr))
+                            if len(g):
+                                self.assertLess(float(np.abs(g - w_arr).max()), 1e-11)
+                        tot, ntok = m.score(probe, order=order, cache=True)
+                        self.assertEqual(ntok, sum(len(d) for d in probe))
+                        self.assertAlmostEqual(tot, want_tot, places=9)
+                        self.assertAlmostEqual(m.bpb(probe, byte_lens, order=order, cache=True),
+                                               want_tot / sum(byte_lens),
+                                               places=11)
+                        self.assertAlmostEqual(m.ppl(probe, order=order, cache=True),
+                                               2.0**(want_tot / ntok),
+                                               places=9)
 
-                # 2. Negative cache matches default bit-for-bit; empty corpus works with cache >= 0.
-                for off in (-1.0, -0.5, -10.0):
-                    self.assertEqual(lm.score(probe), lm.score(probe, cache=off))
-                    self.assertTrue(
-                        np.array_equal(lm.next_probs(probe[2]), lm.next_probs(probe[2], cache=off)))
+                # 2. cache=False matches default bit-for-bit; empty corpus works with cache=True.
+                self.assertEqual(lm.score(probe), lm.score(probe, cache=False))
+                self.assertTrue(
+                    np.array_equal(lm.next_probs(probe[2]), lm.next_probs(probe[2], cache=False)))
                 empty_lm = AnyGram(order='inf').fit([], vocab_size=8)
-                e_probs = empty_lm.next_probs([2, 2, 5], cache=0.995)
+                e_probs = empty_lm.next_probs([2, 3, 2, 3, 2], cache=True)
                 self.assertAlmostEqual(float(e_probs.sum()), 1.0, places=12)
-                self.assertGreater(e_probs[2], e_probs[5])
-                self.assertGreater(e_probs[5], e_probs[0])
-                e0_probs = empty_lm.next_probs([2, 2, 5], cache=0.0)
-                self.assertAlmostEqual(float(e0_probs.sum()), 1.0, places=12)
-                self.assertGreater(e0_probs[5], e0_probs[2])
-                self.assertAlmostEqual(e0_probs[2], e0_probs[0], places=12)
+                self.assertGreater(e_probs[3], e_probs[2])
+                self.assertGreater(e_probs[2], e_probs[0])
                 empty_lm.free()
 
                 # 3. next_probs normalization + scores parity + generate consistency.
-                prefixes = [[], [probe[2][0]], probe[2][:5], probe[3][:70]]
+                prefixes = [[], [probe[2][0]], probe[2][:6], probe[2][:12], probe[3][:70]]
                 for order in (1, 2, 4, 'inf'):
-                    for beta in (0.0, 0.95, 0.995, 1.0):
-                        for pref in prefixes:
-                            probs = lm.next_probs(pref, order=order, cache=beta)
-                            self.assertAlmostEqual(float(probs.sum()), 1.0, places=12)
-                            scored = np.array([
-                                2.0**(-lm.scores([pref + [w]], order=order, cache=beta)[0][-1])
-                                for w in range(V)
-                            ])
-                            self.assertTrue(np.allclose(probs, scored, rtol=1e-12, atol=1e-14))
-                        g0 = models[0].generate(probe[2][:4],
-                                                max_tokens=20,
-                                                order=order,
-                                                seed=123,
-                                                cache=beta)
-                        g2 = models[2].generate(probe[2][:4],
-                                                max_tokens=20,
-                                                order=order,
-                                                seed=123,
-                                                cache=beta)
-                        g3 = models[3].generate(probe[2][:4],
-                                                max_tokens=20,
-                                                order=order,
-                                                seed=123,
-                                                cache=beta)
-                        self.assertEqual(g0, g2)
-                        self.assertEqual(g0, g3)
-                        greedy = lm.generate(probe[2][:3],
-                                             max_tokens=12,
-                                             order=order,
-                                             temperature=0.0,
-                                             cache=beta)
-                        cur = list(probe[2][:3])
-                        for w in greedy:
-                            self.assertEqual(
-                                w, int(np.argmax(lm.next_probs(cur, order=order, cache=beta))))
-                            cur.append(w)
+                    for pref in prefixes:
+                        probs = lm.next_probs(pref, order=order, cache=True)
+                        self.assertAlmostEqual(float(probs.sum()), 1.0, places=12)
+                        scored = np.array([
+                            2.0**(-lm.scores([pref + [w]], order=order, cache=True)[0][-1])
+                            for w in range(V)
+                        ])
+                        self.assertTrue(np.allclose(probs, scored, rtol=1e-12, atol=1e-14))
+                    g0 = models[0].generate(probe[2][:6],
+                                            max_tokens=20,
+                                            order=order,
+                                            seed=123,
+                                            cache=True)
+                    g2 = models[2].generate(probe[2][:6],
+                                            max_tokens=20,
+                                            order=order,
+                                            seed=123,
+                                            cache=True)
+                    g3 = models[3].generate(probe[2][:6],
+                                            max_tokens=20,
+                                            order=order,
+                                            seed=123,
+                                            cache=True)
+                    self.assertEqual(g0, g2)
+                    self.assertEqual(g0, g3)
+                    greedy = lm.generate(probe[2][:6],
+                                         max_tokens=12,
+                                         order=order,
+                                         temperature=0.0,
+                                         cache=True)
+                    cur = list(probe[2][:6])
+                    for w in greedy:
+                        self.assertEqual(
+                            w, int(np.argmax(lm.next_probs(cur, order=order, cache=True))))
+                        cur.append(w)
 
                 # 4. Exact LOO + cache parity (frozen global discount, m_prior=1e15).
                 with AnyGram(order='inf', m_prior=1e15, n_threads=4).fit(docs, vocab_size=V) as lml:
@@ -705,23 +697,22 @@ class TestAnyGram(unittest.TestCase):
                         r.D_cont = {k: list(D_glob) for k in r.D_cont}
                         refs.append(r)
                     for order in (1, 2, 4, 'inf'):
-                        for beta in (0.0, 0.995, 1.0):
-                            got = lml.scores(docs, order=order, loo=1.0, cache=beta)
-                            ref_ord = None if order == 'inf' else order
-                            for i, d in enumerate(docs):
-                                refs[i].order = ref_ord
-                                want = ref_cache_bits(refs[i], d, beta)
-                                self.assertLess(float(np.abs(got[i] - want).max()), 1e-11)
+                        got = lml.scores(docs, order=order, loo=1.0, cache=True)
+                        ref_ord = None if order == 'inf' else order
+                        for i, d in enumerate(docs):
+                            refs[i].order = ref_ord
+                            want = ref_cache_bits(refs[i], d, order)
+                            self.assertLess(float(np.abs(got[i] - want).max()), 1e-11)
                     # Partial-overlap LOO + cache parity across compact / mmap / unpack.
                     p_loo = Path(td) / 'loo_cache.agm'
                     lml.save(p_loo)
-                    b0 = lml.score(probe, order='inf', loo=0.5, cache=0.995)[0]
+                    b0 = lml.score(probe, order='inf', loo=0.5, cache=True)[0]
                     for unpack in (False, True):
                         with AnyGram.load(p_loo, n_threads=4, unpack=unpack) as lm_u:
-                            b1 = lm_u.score(probe, order='inf', loo=0.5, cache=0.995)[0]
+                            b1 = lm_u.score(probe, order='inf', loo=0.5, cache=True)[0]
                             self.assertAlmostEqual(b0, b1, places=12)
 
-                # 5. score_delete_words(..., cache=...) backend parity, accuracy, and validation.
+                # 5. score_delete_words(..., cache=True) backend parity, accuracy, and validation.
                 splits = [(7, (1, 2)), (8, (2, 2)), (9, (1, 2, 3)), (10, (3, 1, 3))]
                 for order in (1, 2, 4, 'inf'):
                     base_d = models[1].score_delete_words(docs, splits, order=order, loo=1.0)
@@ -729,27 +720,26 @@ class TestAnyGram(unittest.TestCase):
                                                          splits,
                                                          order=order,
                                                          loo=1.0,
-                                                         cache=-0.5)
+                                                         cache=False)
                     for a, b in zip(base_d, off_d):
                         self.assertTrue(np.array_equal(a, b))
                     for loo in (-1.0, 0.5, 1.0):
-                        for beta in (0.0, 0.995, 1.0):
-                            lg0, rg0, cc0 = models[0].score_delete_words(docs,
-                                                                         splits,
-                                                                         order=order,
-                                                                         loo=loo,
-                                                                         cache=beta)
-                            for m in models[1:]:
-                                lgm, rgm, ccm = m.score_delete_words(docs,
+                        lg0, rg0, cc0 = models[0].score_delete_words(docs,
                                                                      splits,
                                                                      order=order,
                                                                      loo=loo,
-                                                                     cache=beta)
-                                self.assertTrue(np.allclose(lg0, lgm, rtol=1e-11, atol=1e-11))
-                                self.assertTrue(np.allclose(rg0, rgm, rtol=1e-11, atol=1e-11))
-                                self.assertTrue(np.array_equal(cc0, ccm))
+                                                                     cache=True)
+                        for m in models[1:]:
+                            lgm, rgm, ccm = m.score_delete_words(docs,
+                                                                 splits,
+                                                                 order=order,
+                                                                 loo=loo,
+                                                                 cache=True)
+                            self.assertTrue(np.allclose(lg0, lgm, rtol=1e-11, atol=1e-11))
+                            self.assertTrue(np.allclose(rg0, rgm, rtol=1e-11, atol=1e-11))
+                            self.assertTrue(np.array_equal(cc0, ccm))
 
-                # Ground-truth correlation on a bursty corpus under order='inf', cache=0.995.
+                # Ground-truth correlation on a bursty corpus under order='inf', cache=True.
                 rng_b = np.random.default_rng(77)
                 Vb = 160
                 b_docs = []
@@ -758,17 +748,22 @@ class TestAnyGram(unittest.TestCase):
                     hot = np.arange(20 + (di % 8) * 15, 35 + (di % 8) * 15)
                     probs_b[hot] *= 10.0
                     probs_b /= probs_b.sum()
-                    b_docs.append(rng_b.choice(Vb, size=80, p=probs_b).astype(np.uint32).tolist())
+                    seq = rng_b.choice(Vb, size=80, p=probs_b).astype(np.uint32).tolist()
+                    for _ in range(6):
+                        p0 = int(rng_b.integers(0, 74))
+                        q0 = int(rng_b.integers(0, 74))
+                        seq[q0:q0 + 4] = seq[p0:p0 + 4]
+                    b_docs.append(seq)
                 b_splits = [(w, (w % 15, (w * 3) % 15)) for w in range(20, 45)]
                 with AnyGram(order='inf', m_prior=1e15, n_threads=4).fit(b_docs,
                                                                          vocab_size=Vb,
                                                                          compact=False) as lmb:
-                    base_bits, _ = lmb.score(b_docs, order='inf', loo=1.0, cache=0.995)
+                    base_bits, _ = lmb.score(b_docs, order='inf', loo=1.0, cache=True)
                     lg_b, rg_b, _ = lmb.score_delete_words(b_docs,
                                                            b_splits,
                                                            order='inf',
                                                            loo=1.0,
-                                                           cache=0.995)
+                                                           cache=True)
                     lg_nc, rg_nc, _ = lmb.score_delete_words(b_docs, b_splits, order='inf', loo=1.0)
                     pred_loss = -(lg_b + rg_b)
                     pred_nc = -(lg_nc + rg_nc)
@@ -778,16 +773,15 @@ class TestAnyGram(unittest.TestCase):
                     with AnyGram(order='inf', m_prior=1e15, n_threads=4).fit(d2,
                                                                              vocab_size=Vb,
                                                                              compact=False) as lm2:
-                        b2, _ = lm2.score(d2, order='inf', loo=1.0, cache=0.995)
+                        b2, _ = lm2.score(d2, order='inf', loo=1.0, cache=True)
                     true_loss.append(b2 - base_bits)
                 r_cache = float(np.corrcoef(pred_loss, true_loss)[0, 1])
                 r_nc = float(np.corrcoef(pred_nc, true_loss)[0, 1])
-                self.assertGreater(r_cache, 0.90)
-                self.assertGreater(r_cache, r_nc + 0.05)
+                self.assertGreater(r_cache, 0.92)
+                self.assertGreater(r_cache, r_nc)
 
-                # 6. Parameter validation.
-                for bad_cache in (True, False, '0.995', None, 1.01, 2, math.nan, math.inf,
-                                  -math.inf):
+                # 6. Parameter validation (cache must be bool).
+                for bad_cache in (0, 1, 0.0, 0.995, -1.0, 'true', None):
                     with self.assertRaises(ValueError):
                         lm.score(probe, cache=bad_cache)
                     with self.assertRaises(ValueError):

@@ -89,24 +89,26 @@ All rows report BPB-inf on identical ablation indices and held-out sets (the 10 
 - **Theoretical limits & bottleneck audit**: See [Implementation §7](implementation_en.md#7-theoretical-limits--bottleneck-profile) for the full four-dimensional breakdown: `ANYGRAM1` disk size sits at **~1.39×** the empirical Shannon entropy floor (12.54 vs ~8.5–9.0 B/token on 300M), `unpack=True` scoring latency sits within **1.15–1.5×** of DRAM random-access latency, and 900M pure build now takes only **5.43 s** (41% SA/LCP, 9% parallel suffix tree, 37% Weiner links, 13% discounts & compaction) at **~40 B/token** peak RSS—already pushing into the practical hardware bandwidth floor.
 - **Storage/layout prototypes and trade-offs**: (1) rank-coded primary-state lengths (`LenRank`) and 3-byte delta-coded degree-1 edges (`EdgeDelta`) are bit-identical and shrink model size by **13.9%** and **31.4%** combined (300 MB: 1.889 → 1.296 GB), but cost ~10% and ~25% `mmap` scoring speed respectively (`unpack` throughput is nearly unchanged), so they remain candidate compact-format options rather than defaults; (2) fusing `cstar` into `ContTable` and recomputing `gamma` from bucket counts was rejected because `cstar == 0` and `tot_cs == 0` differ on document-final states and recomputation slowed scoring by ~35%; (3) 64-bit bitfield build nodes slowed SAM construction by ~30% and were replaced by plain-integer 24/40-byte nodes; (4) suffix-tree DFS state renumbering leaves 0.0% of 256-state blocks with suffix-link span below 64k and reduces per-state edge locality (89.5% → 86.5%), confirming that the natural creation order is already near-optimal; (5) `MADV_RANDOM` on `mmap` showed no gain.
 
-### Full-Prefix Geometric Cache (`cache`) Benchmarks
+### Any-Order Online Document Cache (`cache=True`) Benchmarks
 
-On the 900 MB mixed corpus (50k vocab, 24 MB held-out = 8 MB ZH + 8 MB EN + 8 MB code, 32 threads, flat view), comparing `cache=0.995` and `cache=1.0` across orders on the exact same model (zero retraining, zero extra `.agm` bytes):
+On the 900 MB mixed corpus (50k vocab, 24 MB held-out = 8 MB ZH + 8 MB EN + 8 MB code, 32 threads, flat view), comparing zero-hyperparameter `cache=True` across orders on the exact same model (zero retraining, zero extra `.agm` bytes):
 
 | Order | `cache` | ZH BPB | EN BPB | Code BPB | Mix BPB ↓ | vs. Base | 32T Throughput ↑ |
-| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| `1` | `-1.0` (off) | 3.0107 | 2.7055 | 2.4245 | 2.7138 | — | 6964 MB/s |
-| `1` | `0.995` | 2.6004 | 2.4306 | **1.7630** | **2.2649** | **-0.4489 (-16.5%)** | 2011 MB/s |
-| `1` | `1.0` | **2.5972** | **2.4264** | 1.8256 | 2.2832 | -0.4306 (-15.9%) | 3135 MB/s |
-| `2` | `-1.0` (off) | 2.1388 | 1.9706 | 1.8020 | 1.9705 | — | 583 MB/s |
-| `2` | `0.995` | **1.9962** | **1.8808** | **1.5506** | **1.8093** | **-0.1612 (-8.2%)** | 442 MB/s |
-| `6` | `-1.0` (off) | 1.8134 | 1.6626 | 1.2640 | 1.5801 | — | 352 MB/s |
-| `6` | `0.995` | **1.6871** | **1.5855** | **1.0646** | **1.4459** | **-0.1342 (-8.5%)** | 298 MB/s |
-| `inf` | `-1.0` (off) | 1.8094 | 1.6610 | 1.2172 | 1.5627 | — | **328.5 MB/s** |
-| `inf` | `0.995` | **1.6831** | **1.5839** | **1.0109** | **1.4261** | **-0.1366 (-8.7%)** | **281.4 MB/s** |
-| `inf` | `1.0` | 1.6871 | 1.5877 | 1.0368 | 1.4374 | -0.1253 (-8.0%) | 302.4 MB/s |
+| :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `1` | `False` | 3.0107 | 2.7055 | 2.4245 | 2.7138 | — | 6681 MB/s |
+| `1` | **`True`** | **2.5972** | **2.4264** | **1.8256** | **2.2832** | **-0.4305 (-15.9%)** | 3031 MB/s |
+| `2` | `False` | 2.1388 | 1.9706 | 1.8020 | 1.9705 | — | 621 MB/s |
+| `2` | **`True`** | **1.8176** | **1.7247** | **1.1983** | **1.5803** | **-0.3902 (-19.8%)** | 284 MB/s |
+| `3` | `False` | 1.8758 | 1.7217 | 1.4386 | 1.6788 | — | 379 MB/s |
+| `3` | **`True`** | **1.6161** | **1.5346** | **0.9639** | **1.3717** | **-0.3072 (-18.3%)** | 186 MB/s |
+| `4` | `False` | 1.8266 | 1.6724 | 1.3044 | 1.6012 | — | 323 MB/s |
+| `4` | **`True`** | **1.5807** | **1.4990** | **0.8810** | **1.3204** | **-0.2808 (-17.5%)** | 171 MB/s |
+| `6` | `False` | 1.8134 | 1.6626 | 1.2640 | 1.5801 | — | 318 MB/s |
+| `6` | **`True`** | **1.5711** | **1.4928** | **0.8560** | **1.3068** | **-0.2733 (-17.3%)** | 162 MB/s |
+| `inf` | `False` | 1.8094 | 1.6610 | 1.2172 | 1.5627 | — | **349 MB/s** |
+| `inf` | **`True`** | **1.5683** | **1.4919** | **0.8135** | **1.2914** | **-0.2713 (-17.4%)** | **151 MB/s** |
 
-Combined with `loo=1.0` (`order='inf'`, 32 threads): the 24 MB held-out set drops from `1.5640` (`323.3 MB/s`) to **`1.4273`** (`314.4 MB/s`, -2.8%), and a 10k training-document slice drops from `1.5354` (`96.9 MB/s`) to **`1.3993`** (`93.8 MB/s`, -3.2%).
+Combined with `loo=1.0` (`order='inf'`, 32 threads): the 24 MB held-out set drops from `1.5640` (`302 MB/s`) to **`1.2922`** (`216 MB/s`), and a 10k training-document slice drops from `1.5354` (`86.8 MB/s`) to **`1.2628`** (`60.7 MB/s`).
 
 ## 5. Reproduce
 

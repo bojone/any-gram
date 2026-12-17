@@ -34,7 +34,7 @@ any-gram is a unified **any-order Modified Kneser-Ney (MKN) language model** lib
 - **Strictly unified across orders**: Finite $`n`$ and $`n \to \infty`$ share the exact same Shrinkage-MKN definition—per-order Chen & Goodman discounts shrink smoothly toward a corpus-wide prior by effective sample size and are capped above by that prior, eliminating high-order Good-Turing degeneration ($`D_1 \to 1`$). MKN-$`n`$ converges **exactly** to the $`\infty`$-gram model once $`n - 1`$ exceeds the longest matched history suffix.
 - **Fit once, query any order**: The global prior, continuation discounts, and repeat-only suffix automaton depend only on the corpus. Train `AnyGram(order='inf')` once and call `score(docs, order=n)` for any finite $`n`$—**bit-identical** to fitting an $`n`$-gram model separately.
 - **Zero-retrain document-level LOO & anti-contamination scoring**: Without adding a single byte to the `.agm` format, `score / scores / bpb / ppl` accept a unified numeric `loo` parameter (default `-1.0`; negative disables LOO, `[0, 1]` sets the overlap threshold): `loo=1` deducts exact counts, $`c^\ast`$, and backoff weights only on 100%-matched training documents (matching brute-force leave-one-doc-out retraining to $`\lt 10^{-12}`$ per token under fixed discounts while becoming a no-op on clean test documents); any $`\tau \in [0, 1]`$ (e.g. `0.5`) deducts the closest training document whenever unique-span union coverage reaches $`\tau`$ (`loo=0` always deducts the closest matching training document).
-- **Full-prefix geometric document cache (`cache`)**: Works on any existing `.agm` model with zero retraining and zero format changes; `score / scores / bpb / ppl / next_probs / generate / score_delete_words` accept `cache` (default `-1.0`; negative disables cache, `[0, 1]` sets the geometric decay $`\beta`$, e.g. `0.995`), tracking full-prefix token counts and decayed distinct count $`S_t`$ in $`O(1)`$/token without window truncation via a Dirichlet–Witten-Bell posterior predictive with prior concentration $`S_t / b(h)`$ (no calibration hyperparameters, strictly normalized). Composable with `loo`, deletion perturbation, and any order ($`1 \le n \le \infty`$); on the 900 MB mixed held-out set, `cache=0.995` reduces BPB by **8.2%–16.5%** across all orders (**-0.1366 BPB** at $`n = \infty`$, **-0.2063 BPB** on code).
+- **Zero-hyperparameter any-order online document cache (`cache`)**: Works on any existing `.agm` model with zero retraining and zero format changes; `score / scores / bpb / ppl / next_probs / generate / score_delete_words` accept `cache=True` (default `False`), using the global `AnyGram` as the order-0 prior base for an $`O(L)`$ lazy online suffix trie over the current document's causal prefix across any order ($`1 \le n \le \infty`$) with exact integer Dirichlet–Witten-Bell posterior updates (no decay or calibration parameters, strictly normalized). Composable with `loo`, deletion perturbation, and every order; on the 900 MB mixed held-out set, `cache=True` reduces BPB by **15.9%–19.8%** across all orders (**`1.5627 → 1.2914`** / **-0.2713 BPB** at $`n = \infty`$, code **`1.2172 → 0.8135`**).
 - **Exact smoothed unbounded probabilities**: Raw infini-gram assigns zero probability to 56–59% of tokens on deduplicated held-out sets; `any-gram` produces strictly normalized positive probabilities at every order, with built-in `ppl`, `bpb`, `next_probs`, and `generate`.
 - **Parallel build, fast streaming scoring & lossless succinct storage**: Linear-space multi-core construction builds and saves the 900 MB (100k) model in **7.2 s / 6.69 GB RAM** (82–117× faster than KenLM-6 and 29× faster than official infini-gram's unsmoothed SA indexer); $`O(1)`$ interval-skipping backoff delivers **hundreds of MB/s** at 32 threads; single-file `.agm` uses only **12–17 B/token** (~1.4× empirical Shannon entropy lower bound) with millisecond zero-copy `mmap` loading, or `unpack=True` for maximum throughput.
 
@@ -75,12 +75,12 @@ token_bits = lm.scores(test_docs)  # per-token bits; sums to score()'s total bit
 print('Train LOO BPB-inf:', lm.bpb(train_docs, byte_lens=[20, 16, 16], loo=1))
 print('Test anti-contamination BPB-inf:', lm.bpb(test_docs, byte_lens=[16, 12], loo=0.5))
 
-# Full-prefix geometric cache (default -1 disables; [0, 1] sets decay beta, composable with loo & any order)
-print('BPB-inf + cache:', lm.bpb(test_docs, byte_lens=[16, 12], cache=0.995))
+# Zero-hyperparameter any-order online document cache (default False; composable with loo & any order)
+print('BPB-inf + cache:', lm.bpb(test_docs, byte_lens=[16, 12], cache=True))
 
 # Next-token probabilities & autoregressive sampling (supports empty prefix, any order, temperature, cache)
-probs = lm.next_probs(prefix=[1, 2], cache=0.995)
-sampled = lm.generate(prefix=[1, 2], max_tokens=16, temperature=0.8, seed=42, cache=0.995)
+probs = lm.next_probs(prefix=[1, 2], cache=True)
+sampled = lm.generate(prefix=[1, 2], max_tokens=16, temperature=0.8, seed=42, cache=True)
 
 lm.save('model.agm')
 lm2 = AnyGram.load('model.agm')
