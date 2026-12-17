@@ -6,6 +6,18 @@
 
 ---
 
+## [0.1.4] - 开发中
+
+### 新增功能
+- **全前文几何衰减文档缓存（`score / scores / bpb / ppl / next_probs / generate / score_delete_words` 新增 `cache` 参数；推导见 [algorithm.md](algorithm.md) 第 7 节）**：
+  - **零校准、零 `.agm` 改动、向后兼容 C ABI**：不修改任何已保存模型格式或既有 C ABI（新增独立符号 `ag_score_cache` / `ag_next_probs_cache` / `ag_generate_cache` / `ag_score_delete_words_cache`），关闭缓存时不引入额外模板实例（仅单次 `pc == nullptr` 判断，`.so` 增量约 200 KB），参数口径与 `loo` 完全对称——默认 `cache=-1.0`（负数关闭），传入 $`\beta \in [0, 1]`$（`0` 为 1 步近邻缓存，推荐 `0.995`，`1` 为全前文均匀缓存）即开启无窗口截断的文档内全前文指数衰减缓存；
+  - **Dirichlet–Witten-Bell 后验预测**：复用每步已算出的精确总回退质量 $`b(h) = \prod \gamma_k \in (0, 1]`$ 与 $`O(1)`$ 实时维护的衰减去重词数 $`S_t`$，以先验集中度 $`\alpha_t(h) = S_t / b(h)`$ 得到后验预测 $`P_{\mathrm{AG+cache}}(w \mid h) = (S_t\,P_{\mathrm{AG}} + b(h)\,m_t(w)) / (S_t + b(h)\,Z_t)`$，无需校准附加参数、严格归一（`next_probs` 求和误差 $`< 10^{-12}`$）、天然支持任意阶（$`1 \le n \le \infty`$）与 `loo`（固定全局折扣下 `loo=1.0` + `cache` 与逐篇删文重训 + `cache` 误差 $`< 10^{-11}`$）；
+  - **缓存感知 $`k \ge 2`$ 删词微扰（`score_delete_words(..., cache=...)`）**：融合左端精确缓存混合、右端 `tail_prod` 回退桥混合、文档内活跃子词精确非线性缓存命中（50k 全词表实测 ~3 次探查/token）与 $`O(L)`$ 逆向伴随 $`Z`$ 稀释 + 跨位衰减位移损失，实测与暴力替换重训相关性达 $`r = 0.974`$（$`n = 1`$ 时 $`r = 0.998`$、$`\rho = 0.998`$），全词表微扰开销仅约 +18%；
+  - **900 MB 实测效果**（50k 词表，24 MB 留出集 = 8 MB 中文 + 8 MB 英文 + 8 MB 代码，32 线程平铺视图）：`cache=0.995` 使全阶 BPB 下降 **8.2%～16.5%**——$`n = 1`$ 由 `2.7138` 降至 **`2.2649`**（`-0.4489`，2,011 MB/s），$`n = 2`$ 由 `1.9705` 降至 **`1.8093`**（`-0.1612`，442 MB/s），$`n = 6`$ 由 `1.5801` 降至 **`1.4459`**（`-0.1342`，298 MB/s），$`n = \infty`$ 由 `1.5627` 降至 **`1.4261`**（`-0.1366`，283 MB/s；中文 `-0.1263`、英文 `-0.0771`、代码 `-0.2063`）。
+- **测试与文档**：`tests/test_any_gram.py` 新增 `test_prefix_cache`（纯 Python 参考全阶/多衰减率对拍、长文档 `dt >= 64` 路径、compact / mmap / unpack、`next_probs` / `generate`、LOO + cache 机器精度对拍、缓存感知 `score_delete_words` 后端一致与重训相关性检验，ASan + UBSan 全量通过）；同步更新中英双语 `README`、`guide`、`algorithm` 与 `implementation`。
+
+---
+
 ## [0.1.3] - 2026-12-16
 
 ### 性能优化

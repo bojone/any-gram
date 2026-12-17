@@ -6,6 +6,18 @@ This file records any-gram releases starting from the initial release **`0.1.0`*
 
 ---
 
+## [0.1.4] - In Development
+
+### Added
+- **Full-prefix geometric document cache (`cache` parameter on `score / scores / bpb / ppl / next_probs / generate / score_delete_words`; derivations in [algorithm_en.md](algorithm_en.md) Section 7)**:
+  - **Zero calibration, zero `.agm` changes, backwards-compatible C ABI**: Works on any existing `.agm` model and preserves all existing C ABI symbols (adding `ag_score_cache`, `ag_next_probs_cache`, `ag_generate_cache`, `ag_score_delete_words_cache`) without adding extra `Cache` template instantiations (a single `pc == nullptr` check; ~200 KB `.so` delta). Mirrors `loo`'s numeric convention exactly: negative `cache` (default `-1.0`) disables the cache, while $`\beta \in [0, 1]`$ (`0` = 1-step recency cache, recommended `0.995`, `1` = uniform full-prefix cache) enables untruncated exponentially decayed in-document prefix caching;
+  - **Dirichlet–Witten-Bell posterior predictive**: Reuses the exact total backoff mass $`b(h) = \prod \gamma_k \in (0, 1]`$ and $`O(1)`$ decayed distinct count $`S_t`$ via prior concentration $`\alpha_t(h) = S_t / b(h)`$, giving $`P_{\mathrm{AG+cache}}(w \mid h) = (S_t\,P_{\mathrm{AG}} + b(h)\,m_t(w)) / (S_t + b(h)\,Z_t)`$ with no calibration parameters. Strictly normalized (`next_probs` sums to 1 within $`< 10^{-12}`$) and composable across every order ($`1 \le n \le \infty`$) and with `loo` (`loo=1.0` + `cache` matches brute-force leave-one-out retraining + `cache` to $`< 10^{-11}`$ under fixed discounts);
+  - **Cache-aware $`k \ge 2`$ deletion perturbation (`score_delete_words(..., cache=...)`)**: Combines exact left-side cache mixing, right-side `tail_prod` bridge mixing, exact nonlinear active-piece cache hits (~3 probes/token across all 50k vocabulary candidates), and an $`O(L)`$ reverse-adjoint pass for $`Z`$-dilution and straddling decay-shift loss, achieving $`r = 0.974`$ ($`r = 0.998`$, $`\rho = 0.998`$ at $`n = 1`$) against brute-force replace-and-refit at only ~+18% runtime overhead;
+  - **900 MB measured impact** (50k vocab, 24 MB held-out = 8 MB ZH + 8 MB EN + 8 MB code, 32 threads, flat view): `cache=0.995` reduces BPB by **8.2%–16.5%** across every order—$`n = 1`$: `2.7138 → 2.2649` (`-0.4489`, 2,011 MB/s), $`n = 2`$: `1.9705 → 1.8093` (`-0.1612`, 442 MB/s), $`n = 6`$: `1.5801 → 1.4459` (`-0.1342`, 298 MB/s), $`n = \infty`$: `1.5627 → 1.4261` (`-0.1366`, 283 MB/s; ZH `-0.1263`, EN `-0.0771`, code `-0.2063`).
+- **Tests & docs**: Adds `test_prefix_cache` in `tests/test_any_gram.py` (exact pure-Python reference parity across orders/decays, long-document `dt >= 64` path, compact/mmap/unpack, `next_probs`/`generate`, exact LOO + cache parity, cache-aware `score_delete_words` backend parity & refit correlation, and validation; passes ASan + UBSan); updates bilingual `README`, `guide`, `algorithm`, and `implementation`.
+
+---
+
 ## [0.1.3] - 2026-12-16
 
 ### Performance

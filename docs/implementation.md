@@ -78,6 +78,7 @@
 - **有限阶按需准备（`prepare_top_impl`）**：`resolve_query_order` 统一检查查询阶合法性并触发 `prepare_top(order)`。该函数仅扫 `S_rep` 统计覆盖长度 `order` 的频次直方图，用精确恒等式 $`n_1^{\mathrm{raw}}(n) = (M - n + 1) - \sum \mathrm{occ}[v]`$ 恢复单例数得到 `D_top`，再用 `RankBits top_idx` 稀疏构建覆盖长度 `order - 1` 的状态顶层回退权重 `top_vals`。
 - **单模型零重训文档级 LOO 与防污染打分（`ag_score_loo` → `score_impl` → `score_doc<Compact, LOO>` / `score_step<Compact, LOO>`）**：普通打分与 LOO 共用同一单步模板 `score_step<Compact, LOO>` 与 `Cursor::apply_hits<Compact, LOO>`，`LOO=false` 经 `if constexpr` 编译期裁剪为零额外分支的原生热循环。首次启用 LOO 时惰性一次统计 `loo_total_tokens` 与 `loo_tot_c1`（不改 `.agm` 格式）。每个工作线程跨文档复用 `ExclTable`（统一开放寻址表 `FlatMap<K>` 替代每文档 `std::unordered_map` 堆分配，POD `ExclNode` 内联首条后继边 `tok0 / cnt0` 并配扁平边池 `std::vector<ExclEdge>`）：若待评集合经并行切片校验完全匹配训练流 `SEP · d_0 · SEP · ... · SEP`，则跳过逐文档匹配并由全部文档字典序邻居 LCP 一次给出句首唯一位置 `leaf_from`；否则先调 `find_exact_doc` 检查 `SEP · d · SEP`（顺带记录 `leaf_from`），未命中再调 `find_matched_doc` 维护每候选文档 `last_end` 在 $`O(1)`$/步内累加唯一匹配区间 `[i - st.l + 1, i]` 的并集覆盖长度，当 `best.cnt > 0 && best.cnt >= threshold * L` 时定位对应训练文档。随后 `build_excl_table` 仅在每个位置记录代表状态 `st.v_rep`，再在诱导后缀链接树上按 Kahn 拓扑队列自底向上 $`O(|T|)`$ 聚合得到全部祖先状态的 `occ_e / eff_e / next_e / d_cstar`（同时直接沿缓存的局部 `parent[vi]` 传播 `eff_e` 与 `d_cstar`）。打分主循环对每个祖先状态仅查一次排除表，通过 `alive_dst` / `cstar_at` 过滤失效态并由 `ensure_cont_cache` / `top_gamma_loo` 惰性差分更新回退权重（`disc_of(0) = 0`）。300 MB 语料 32 线程 `compact=False` 实测吞吐：`loo=1` 训练集 **218 MB/s**（1.38 s 完成全量留一；64 线程 **407 MB/s**）、干净测试集 **580 MB/s**（追平关闭 LOO），`loo=0.5` 干净测试集 **498 MB/s**。越界 token 通过独立的 `std::atomic<int> bad_tok` 上报（不复用 `doc_bits` 负值哨兵），逐 token 比特数钳制下界 `0.0`，避免 $`V = 1`$ 等退化词表下 `p = 1 + 1 ulp` 产生负比特。
 - **精确分布与自回归采样（`ag_next_probs` / `ag_generate` → `sample_impl`）**：合并为单一虚接口 `ModelBase::sample` 与单一 `sample_impl`：推进 `prefix` 后，若 `out_probs != nullptr` 则调用 `fill_next_probs`（沿后缀链稀疏累加全部非 `SEP` 出边并叠加 `prod * p1[w]`）输出归一化的 `float64[V]`（浮点求和与 1 的误差约 $`10^{-16}`$）；否则循环 `max_tokens` 步，支持贪心（`temperature=0`）、原分布（`temperature=1`）或按 `pow(p / pmax, 1/T)` 数值稳定温度缩放后以 `SplitMix64` PRNG 确定性采样，命中 `eos_token` 提前返回。
+- **全前文几何衰减缓存（`PrefixCache`，C API `ag_score_cache` / `ag_next_probs_cache` / `ag_generate_cache` / `ag_score_delete_words_cache`）**：每个工作线程跨文档复用一个 L1 常驻 `PrefixCache`（基于 `FlatMap<uint32_t, 1024>` + 单数组 16 字节 `Entry{val, last_t, cnt}` 惰性时间戳递推 + 64 项预计算幂表 `bp[64]`，同步 $`O(1)`$ 维护衰减去重词数 $`S_t`$）。`score_step<Compact, LOO, RecordTail>`（可选输出统一收拢为轻量 `StepOut`）复用同一单步算出的精确回退质量 `prod`，通过 Dirichlet–Witten-Bell 混合 `(S * p + b * m) / (S + b * Z)` 原地融合（关闭缓存时以单次 `pc == nullptr` 判断零额外模板实例，控制 `.so` 体积与编译耗时）；`fill_next_probs` 通过可选 `out_prod` 透传同一 `prod` 供 `next_probs / generate` 使用；`score_delete_words_impl<Compact, LOO>` 复用同一 `PrefixCache`（前向 + 逆向伴随 `query_back / add_back`）与活跃子词倒排池 `active_head / active_pool` 在 $`O(L)`$ 内单遍计算全部候选词的缓存感知微扰。既有 C ABI 符号（`ag_score` / `ag_score_loo` / `ag_next_probs` / `ag_generate` / `ag_score_delete_words` 等）保持完全不变。
 
 ---
 
@@ -130,7 +131,7 @@
 
 - `_normalize_order` 接受正整数 `n >= 1` 及 `'inf'`（不区分大小写，亦兼容 `'infinity'`、`math.inf`、`None`），拒绝 `bool`、非整浮点与非法字符串。
 - `__init__` 立即校验 `m_prior` / `eps`（正有限数）与 `n_threads >= 1`；`fit()` 校验 `1 <= vocab_size < 2^23` 及所有 token ID 越界；`_pack_docs` 支持 Python 嵌套列表、二维 NumPy 数组及零拷贝 `(flat, lens)` 对，并对 `(flat, lens)` 严格校验非负且 `lens.sum() == len(flat)`，杜绝向 C++ 传入越界切片。
-- `_resolve_query_order` 拦截对有限阶模型显式查询更高阶或 `'inf'` 的调用，而 `order=None` 默认沿用模型训练阶数；`_normalize_loo` 校验 `loo` 为有限实数且 $`\le 1`$（负数关闭、`[0, 1]` 为阈值），拒绝 `bool`、非数值、`> 1`、非有限数以及在 `order=1` 模型上开启 LOO。
+- `_resolve_query_order` 拦截对有限阶模型显式查询更高阶或 `'inf'` 的调用，而 `order=None` 默认沿用模型训练阶数；`_normalize_loo` 与 `_normalize_cache` 共用 `_check_unit_bound` 校验有限实数且 $`\le 1`$（负数关闭、`[0, 1]` 开启并分别设定重叠率阈值或衰减率 $`\beta`$），拒绝 `bool`、非数值、`> 1`、非有限数以及在 `order=1` 模型上开启 LOO。
 - 支持上下文管理器 `__enter__ / __exit__`，配合 `with AnyGram.load(...) as lm:` 确定性释放 `mmap` 句柄。
 
 ---
@@ -190,4 +191,4 @@
 | 10 GB / 50k（Tier 0 纯构建，64 线程） | `47.0 min` → **1.4 min**（33.7×） | `389.9 GB` → **76.2 GB**（-80%） | `0.000e+00` |
 | 30 GB / 20k（Tier 2 纯构建，64 线程） | `251.7 min` → **5.3 min**（47.2×） | `1,255.5 GB` → **267.3 GB**（-79%） | `0.000e+00` |
 
-整个 C++17 单文件核心共 **4,402 行**（其中核心构建/打分/LOO 引擎约 3,565 行，微扰引擎约 835 行）。
+整个 C++17 单文件核心共 **4,766 行**（其中核心构建/打分/LOO/缓存引擎约 3,734 行，微扰引擎约 1,032 行）。

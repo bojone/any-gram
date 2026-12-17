@@ -34,6 +34,7 @@ any-gram 是一个统一的**任意阶 Modified Kneser-Ney（MKN）语言模型*
 - **任意阶严格统一**：有限阶 $`n`$ 与 $`n \to \infty`$ 共用同一个收缩 MKN（Shrinkage-MKN）定义——各阶 Chen & Goodman 折扣按有效样本量向全语料共享先验平滑收缩并以先验为上界，彻底消除了高阶 Good-Turing 退化（$`D_1 \to 1`$）。当 $`n - 1`$ 超过最长匹配上文长度时，$`n`$ 阶模型输出与 $`\infty`$ 阶模型**严格收敛到同一数值**。
 - **一次训练，任意阶评测**：全局先验、逐阶回退折扣与重复状态后缀自动机只依赖语料，与 $`n`$ 无关。只需训练一次 `AnyGram(order='inf')`，即可通过 `score(docs, order=n)` 直接评测任意有限阶，结果与单独训练 $`n`$ 阶模型**逐位一致**。
 - **单模型零重训文档级留一法（LOO）与防污染打分**：不增加任何 `.agm` 额外存储开销，`score / scores / bpb / ppl` 原生支持统一数值参数 `loo`（默认 `-1.0`，负数关闭，`[0, 1]` 为重叠率阈值）：`loo=1` 仅当文档 100% 匹配训练文档时精确动态扣减其频次、$`c^\ast`$ 与回退权重（固定折扣下与“删 1 篇重训 $`D`$ 次”逐 token 误差 $`\lt 10^{-12}`$，无 100% 匹配的干净测试文档上自动不扣减）；传入 $`\tau \in [0, 1]`$（如 `0.5`）按唯一匹配区间并集覆盖率自动扣减高重合训练文档（`loo=0` 总是扣减最相近的训练文档）。
+- **全前文几何衰减文档缓存（`cache`）**：不修改 `.agm` 格式也无需额外训练，直接复用任意已有模型；`score / scores / bpb / ppl / next_probs / generate / score_delete_words` 原生支持 `cache`（默认 `-1.0`，负数关闭，`[0, 1]` 开启并指定衰减率 $`\beta`$，如 `0.995`），以 $`O(1)`$/token 无截断追踪整篇上文词频与衰减去重词数 $`S_t`$，基于先验集中度为 $`S_t / b(h)`$ 的 Dirichlet–Witten-Bell 后验预测自适应融合（无需校准超参、严格归一），与 `loo`、删词微扰及任意阶（$`1 \le n \le \infty`$）天然正交；900 MB 混合留出集上 `cache=0.995` 使全阶 BPB 下降 **8.2%～16.5%**（$`n = \infty`$ 下降 **-0.1366 BPB**，代码降 **-0.2063 BPB**）。
 - **精确无界平滑概率**：原生 infini-gram 在去重留出集上有 56%～59% 的零概率，无法单独计算困惑度；`any-gram` 在所有阶数上直接输出严格归一的正概率分布，原生支持 `ppl`、`bpb`、`next_probs` 与 `generate`。
 - **全核并行极速构建、流式打分与无损紧凑存储**：线性空间全核并行构建，900 MB 语料训练加保存仅需 **7.2 秒 / 6.69 GB 内存**（比 KenLM-6 快 82×～117×，比仅建后缀数组的官方 infini-gram 快 29×）；$`O(1)`$ 整段回退跳跃使 32 线程打分吞吐达**数百 MB/s**；单文件 `.agm` 采用免解压无损紧凑布局（仅 12～17 B/token，接近信息论熵下界的 1.4×），支持 `mmap` 零拷贝毫秒级冷启动，内存充裕时可用 `AnyGram.load(..., unpack=True)` 展开平铺视图获得最高吞吐。
 
@@ -76,9 +77,12 @@ token_bits = lm.scores(test_docs)  # 逐 token 比特数，求和等于 score() 
 print('Train LOO BPB-inf:', lm.bpb(train_docs, byte_lens=[20, 16, 16], loo=1))
 print('Test anti-contamination BPB-inf:', lm.bpb(test_docs, byte_lens=[16, 12], loo=0.5))
 
-# 下一词概率分布与自回归随机采样（支持空 prefix、任意阶与温度缩放）
-probs = lm.next_probs(prefix=[1, 2])
-sampled = lm.generate(prefix=[1, 2], max_tokens=16, temperature=0.8, seed=42)
+# 全前文几何衰减缓存（默认 cache=-1 关闭；[0, 1] 开启并指定衰减率，可与 loo / 任意阶自由组合）
+print('BPB-inf + cache:', lm.bpb(test_docs, byte_lens=[16, 12], cache=0.995))
+
+# 下一词概率分布与自回归随机采样（支持空 prefix、任意阶、温度缩放与 cache）
+probs = lm.next_probs(prefix=[1, 2], cache=0.995)
+sampled = lm.generate(prefix=[1, 2], max_tokens=16, temperature=0.8, seed=42, cache=0.995)
 
 # 保存与加载
 lm.save('model.agm')

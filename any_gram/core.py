@@ -158,28 +158,40 @@ class AnyGram:
         return q_order
 
     @staticmethod
+    def _check_unit_bound(val: float, name: str, hint: str) -> float:
+        if (isinstance(val, bool) or not isinstance(val, (int, float)) or not (-1e308 <= val <= 1.0)
+                or (isinstance(val, float) and not math.isfinite(val))):
+            raise ValueError(f'{name} must be a finite number <= 1 ({hint}), got {val!r}')
+        return float(val)
+
+    @staticmethod
     def _normalize_loo(loo: float) -> float:
-        if (isinstance(loo, bool) or not isinstance(loo, (int, float)) or not (-1e308 <= loo <= 1.0)
-                or (isinstance(loo, float) and not math.isfinite(loo))):
-            raise ValueError(
-                f'loo must be a finite number <= 1 (negative disables LOO, [0, 1] sets threshold), '
-                f'got {loo!r}')
-        return float(loo)
+        return AnyGram._check_unit_bound(loo, 'loo', 'negative disables LOO, [0, 1] sets threshold')
+
+    @staticmethod
+    def _normalize_cache(cache: float) -> float:
+        return AnyGram._check_unit_bound(cache, 'cache',
+                                         'negative disables cache, [0, 1] sets decay')
 
     def _score_bits(self,
                     flat: np.ndarray,
                     lens: np.ndarray,
                     order,
                     out: np.ndarray | None,
-                    loo: float = -1.0) -> float:
+                    loo: float = -1.0,
+                    cache: float = -1.0) -> float:
         q_order = self._resolve_query_order(order)
         loo_thr = self._normalize_loo(loo)
+        cache_beta = self._normalize_cache(cache)
         if loo_thr >= 0.0 and self._order_code == 1:
             raise ValueError("loo requires a model fitted with order >= 2 or 'inf'.")
         if len(flat) == 0:
             return 0.0
         out_ptr = out.ctypes.data if out is not None else None
-        if loo_thr < 0.0:
+        if cache_beta >= 0.0:
+            bits = self._lib.ag_score_cache(self._handle, flat, lens, len(lens), q_order, loo_thr,
+                                            cache_beta, self.n_threads, out_ptr)
+        elif loo_thr < 0.0:
             bits = self._lib.ag_score(self._handle, flat, lens, len(lens), q_order, self.n_threads,
                                       out_ptr)
         else:
@@ -189,15 +201,20 @@ class AnyGram:
             raise ValueError('invalid query order or token ID out of vocabulary range.')
         return float(bits)
 
-    def next_probs(self, prefix=(), order=None) -> np.ndarray:
+    def next_probs(self, prefix=(), order=None, cache: float = -1.0) -> np.ndarray:
         """Return the exact next-token probability distribution P(. | prefix) as float64[V]."""
         q_order = self._resolve_query_order(order)
+        cache_beta = self._normalize_cache(cache)
         pref = np.ascontiguousarray(_to_u32(prefix, 'prefix token IDs'))
         if pref.size and int(pref.max()) >= self.vocab_size:
             raise ValueError('prefix token ID exceeds vocab_size - 1')
         out = np.empty(self.vocab_size, dtype=np.float64)
-        rc = self._lib.ag_next_probs(self._handle, pref, len(pref), q_order, self.n_threads,
-                                     out.ctypes.data)
+        if cache_beta >= 0.0:
+            rc = self._lib.ag_next_probs_cache(self._handle, pref, len(pref), q_order, cache_beta,
+                                               self.n_threads, out.ctypes.data)
+        else:
+            rc = self._lib.ag_next_probs(self._handle, pref, len(pref), q_order, self.n_threads,
+                                         out.ctypes.data)
         if rc != 0:
             raise ValueError('invalid query order or prefix token ID out of vocabulary range.')
         return out
@@ -208,13 +225,15 @@ class AnyGram:
                  order=None,
                  temperature: float = 1.0,
                  eos_token: int | None = None,
-                 seed: int | None = None) -> list[int]:
+                 seed: int | None = None,
+                 cache: float = -1.0) -> list[int]:
         """Autoregressively sample up to ``max_tokens`` new token IDs given an optional ``prefix``.
 
         ``temperature=0.0`` selects greedy decoding; returns only the newly generated token IDs
         (including ``eos_token`` if encountered).
         """
         q_order = self._resolve_query_order(order)
+        cache_beta = self._normalize_cache(cache)
         max_tokens = int(max_tokens)
         if max_tokens < 0:
             raise ValueError(f'max_tokens must be >= 0, got {max_tokens}')
@@ -231,53 +250,63 @@ class AnyGram:
             return []
         seed_u64 = secrets.randbits(64) if seed is None else (int(seed) & ((1 << 64) - 1))
         out = np.empty(max_tokens, dtype=np.uint32)
-        n = self._lib.ag_generate(self._handle, pref, len(pref), max_tokens, q_order, temperature,
-                                  eos, seed_u64, self.n_threads, out)
+        if cache_beta >= 0.0:
+            n = self._lib.ag_generate_cache(self._handle, pref, len(pref), max_tokens, q_order,
+                                            temperature, eos, seed_u64, cache_beta, self.n_threads,
+                                            out)
+        else:
+            n = self._lib.ag_generate(self._handle, pref, len(pref), max_tokens, q_order,
+                                      temperature, eos, seed_u64, self.n_threads, out)
         if n < 0:
             raise RuntimeError('ag_generate failed (invalid arguments or token ID out of range).')
         return out[:n].tolist()
 
-    def scores(self, docs, order=None, loo: float = -1.0) -> list[np.ndarray]:
+    def scores(self, docs, order=None, loo: float = -1.0, cache: float = -1.0) -> list[np.ndarray]:
         """Return per-token bits (-log2 P) as float64 arrays, one per document (sums to score()[0]).
 
         Negative ``loo`` (default ``-1.0``) disables LOO. A threshold in ``[0, 1]`` enables
         zero-retrain document-level LOO, deducting the closest training document whenever its
         unique-span coverage reaches ``loo`` (``1`` deducts only 100%-matched training documents;
         ``0`` always deducts the closest matching training document).
+        Negative ``cache`` (default ``-1.0``) disables the full-prefix geometric cache; ``cache``
+        in ``[0, 1]`` sets its geometric decay factor ``beta`` (``0`` = 1-step recency cache,
+        e.g. ``0.995`` recommended, ``1`` = uniform full-prefix cache).
         """
         flat, lens = _pack_docs(docs)
         out = np.zeros(len(flat), dtype=np.float64)
-        self._score_bits(flat, lens, order, out, loo=loo)
+        self._score_bits(flat, lens, order, out, loo=loo, cache=cache)
         offsets = np.concatenate([[0], np.cumsum(lens, dtype=np.int64)])
         return [out[offsets[i]:offsets[i + 1]] for i in range(len(lens))]
 
-    def score(self, docs, order=None, loo: float = -1.0) -> tuple[float, int]:
+    def score(self, docs, order=None, loo: float = -1.0, cache: float = -1.0) -> tuple[float, int]:
         """Return (total_bits, total_tokens) = (-sum log2 p, N_tokens)."""
         flat, lens = _pack_docs(docs)
-        return self._score_bits(flat, lens, order, None, loo=loo), int(len(flat))
+        return self._score_bits(flat, lens, order, None, loo=loo, cache=cache), int(len(flat))
 
-    def ppl(self, docs, order=None, loo: float = -1.0) -> float:
+    def ppl(self, docs, order=None, loo: float = -1.0, cache: float = -1.0) -> float:
         """Perplexity per token: 2 ** (total_bits / total_tokens)."""
-        bits, n_tokens = self.score(docs, order=order, loo=loo)
+        bits, n_tokens = self.score(docs, order=order, loo=loo, cache=cache)
         return float(2.0**(bits / max(n_tokens, 1)))
 
-    def bpb(self, docs, byte_lens, order=None, loo: float = -1.0) -> float:
+    def bpb(self, docs, byte_lens, order=None, loo: float = -1.0, cache: float = -1.0) -> float:
         """Bits per byte: total_bits / sum(byte_lens), where byte_lens[i] is doc i's UTF-8 byte length."""
-        bits, _ = self.score(docs, order=order, loo=loo)
+        bits, _ = self.score(docs, order=order, loo=loo, cache=cache)
         return float(bits / max(float(np.sum(byte_lens)), 1.0))
 
-    def score_delete_words(self, docs, splits, order=None, loo: float = 1.0):
+    def score_delete_words(self, docs, splits, order=None, loo: float = 1.0, cache: float = -1.0):
         """First-order perturbation of LOO n-gram NLL when replacing w -> (a_0, ..., a_{k-1}).
 
         ``splits`` is either an (M, 3) array of ``(w, u, v)`` triples or a sequence of
         ``(w, (a_0, ..., a_{k-1}))`` pairs with ``k >= 2``.
-        ``loo`` uses the same numeric threshold convention as ``score()``: negative disables LOO,
-        and ``[0, 1]`` enables document-level LOO at that overlap threshold (default ``1.0``).
+        ``loo`` and ``cache`` follow the same numeric convention as ``score()``: negative disables,
+        and ``[0, 1]`` enables (LOO overlap threshold, default ``1.0``; cache decay, default
+        ``-1.0``).
         Returns (left_gain, right_gain, counts); total deletion loss is -(left_gain + right_gain).
         """
         flat, lens = _pack_docs(docs)
         q_order = self._resolve_query_order(order)
         loo_thr = self._normalize_loo(loo)
+        cache_beta = self._normalize_cache(cache)
         if self._order_code == 1:
             raise ValueError("score_delete_words requires a model fitted with order >= 2 or 'inf'.")
         if isinstance(splits, np.ndarray):
@@ -325,8 +354,14 @@ class AnyGram:
         cc = np.zeros(n, dtype=np.uint64)
         if n == 0:
             return lg, rg, cc
-        rc = self._lib.ag_score_delete_words(self._handle, flat, lens, len(lens), cw, stoks, soffs,
-                                             n, q_order, loo_thr, self.n_threads, lg, rg, cc)
+        if cache_beta >= 0.0:
+            rc = self._lib.ag_score_delete_words_cache(self._handle, flat, lens, len(lens), cw,
+                                                       stoks, soffs, n, q_order, loo_thr,
+                                                       cache_beta, self.n_threads, lg, rg, cc)
+        else:
+            rc = self._lib.ag_score_delete_words(self._handle, flat, lens, len(lens), cw, stoks,
+                                                 soffs, n, q_order, loo_thr, self.n_threads, lg, rg,
+                                                 cc)
         if rc != 0:
             raise ValueError('ag_score_delete_words failed.')
         return lg, rg, cc

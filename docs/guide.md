@@ -21,13 +21,13 @@ AnyGram(order='inf', m_prior=1e5, eps=1e-4, n_threads=32, verbose=False)
 | 接口 | 说明 |
 | :--- | :--- |
 | `fit(docs, vocab_size=None, compact=True)` | 在语料上训练模型并返回 `self`。`docs` 支持嵌套列表、二维 NumPy 数组或零拷贝 `(flat, lens)`（`flat` 支持连续 `uint32` 或 `int32`，`lens` 为 `uint32`）；`compact=False` 跳过紧凑编码直建内存平铺视图（可随时再 `save()`）。 |
-| `score(docs, order=None, loo=-1.0)` | 返回 `(total_bits, total_tokens)`，即 $`-\sum \log_2 P(w_i \mid w_{ < i })`$ 与总 token 数；`order=None` 沿用训练阶，`loo < 0` 关闭，`[0, 1]` 为留一重叠率阈值。 |
-| `scores(docs, order=None, loo=-1.0)` | 返回 `list[np.ndarray]`，每篇文档一个 `float64` 逐 token 比特数（$`-\log_2 P`$）数组，求和严格等于 `score()` 的总比特数。 |
-| `ppl(docs, order=None, loo=-1.0)` | 返回逐 token 困惑度 $`2^{\text{total\_bits} / \text{total\_tokens}}`$。 |
-| `bpb(docs, byte_lens, order=None, loo=-1.0)` | 返回每字节比特数 $`\text{total\_bits} / \sum \text{byte\_lens}`$。 |
-| `score_delete_words(docs, splits, order=None, loo=1.0)` | 一阶微扰评估将每个候选词 $`w`$ 全局替换为 $`(a_0, \dots, a_{k-1})`$（$`k \ge 2`$）的 $`n`$ 阶 NLL 变化，`loo` 口径与 `score()` 统一（默认 `1.0`，负数关闭，`[0, 1]` 为重叠率阈值），返回 `(left_gain, right_gain, counts)`（删除损失为 `-(left_gain + right_gain)`）。 |
-| `next_probs(prefix=(), order=None)` | 返回给定 `prefix`（可为空）的精确下一词分布 `float64[V]`（归一化，浮点求和与 `1` 的误差约 $`10^{-16}`$）。 |
-| `generate(prefix=(), max_tokens=64, order=None, temperature=1.0, eos_token=None, seed=None)` | 自回归采样最多 `max_tokens` 个新 token ID（`temperature=0` 为贪心）。 |
+| `score(docs, order=None, loo=-1.0, cache=-1.0)` | 返回 `(total_bits, total_tokens)`，即 $`-\sum \log_2 P(w_i \mid w_{ < i })`$ 与总 token 数；`order=None` 沿用训练阶，`loo < 0` 关闭，`[0, 1]` 为留一重叠率阈值；`cache < 0` 关闭，`[0, 1]` 为全前文几何缓存衰减率 $`\beta`$。 |
+| `scores(docs, order=None, loo=-1.0, cache=-1.0)` | 返回 `list[np.ndarray]`，每篇文档一个 `float64` 逐 token 比特数（$`-\log_2 P`$）数组，求和严格等于 `score()` 的总比特数。 |
+| `ppl(docs, order=None, loo=-1.0, cache=-1.0)` | 返回逐 token 困惑度 $`2^{\text{total\_bits} / \text{total\_tokens}}`$。 |
+| `bpb(docs, byte_lens, order=None, loo=-1.0, cache=-1.0)` | 返回每字节比特数 $`\text{total\_bits} / \sum \text{byte\_lens}`$。 |
+| `score_delete_words(docs, splits, order=None, loo=1.0, cache=-1.0)` | 一阶微扰评估将每个候选词 $`w`$ 全局替换为 $`(a_0, \dots, a_{k-1})`$（$`k \ge 2`$）的 $`n`$ 阶 NLL 变化，`loo` 与 `cache` 口径与 `score()` 统一（负数关闭，`[0, 1]` 开启），返回 `(left_gain, right_gain, counts)`（删除损失为 `-(left_gain + right_gain)`）。 |
+| `next_probs(prefix=(), order=None, cache=-1.0)` | 返回给定 `prefix`（可为空）的精确下一词分布 `float64[V]`（归一化，浮点求和与 `1` 的误差约 $`10^{-16}`$）；支持 `cache` 衰减率 $`\beta \in [0, 1]`$。 |
+| `generate(prefix=(), max_tokens=64, order=None, temperature=1.0, eos_token=None, seed=None, cache=-1.0)` | 自回归采样最多 `max_tokens` 个新 token ID（`temperature=0` 为贪心；支持 `cache`）。 |
 | `save(path)` / `AnyGram.load(path, n_threads=32, unpack=False)` | 保存或零拷贝 `mmap` 加载 `.agm`（`ANYGRAM1`）；`unpack=True` 展开为内存平铺视图以获得更高打分吞吐。 |
 | `free()` / `with AnyGram.load(...) as lm:` | 显式释放底层 C++ 内存与 `mmap` 句柄（也支持上下文管理器自动释放）。 |
 | `order` / `vocab_size` / `global_discount` | 只读属性：训练阶数（`'inf'` 或整数）、词表大小、全局先验折扣三元组 $`(\bar{D}_1, \bar{D}_2, \bar{D}_3)`$。 |
@@ -89,6 +89,30 @@ eval_closest_bpb = lm.bpb(test_docs, test_byte_lens, order='inf', loo=0)
 300 MB 开源语料（32 线程，内存平铺视图 `compact=False`）上，`loo=1` 在训练集上吞吐达 **218 MB/s**（全量 300 MB 留一仅 1.38 s；64 线程达 **407 MB/s**）、在干净测试集上达 **580 MB/s**（基本追平关闭 LOO，干净中文/英文 BPB 变动均为 `0.0000`）；`loo=0.5` 在干净测试集上达 **498 MB/s**，可将 90%～100% 近重复污染样本拉回正常留出水平（98% 重合从 `0.3631` 恢复至 `1.6229`），干净中文 / 英文变动仅 `+0.002`～`+0.005`。
 
 两点边界说明：(1) 所有频次、$`c^\ast`$ 与回退权重均精确动态扣减，仅全局折扣 $`\hat{D}_k`$ 固定为全语料估计值（若连折扣一起重估，差异为单篇文档长度占比 $`O(L_d / N)`$）；(2) 防污染模式每次至多扣减重合度最高的一篇训练文档，且依赖全语料唯一匹配（`occ == 1`）定位重合片段，数学细节见[算法文档 §5](algorithm.md#5-单模型零重训文档级留一法loo与防污染打分)。
+
+### 全前文几何衰减缓存（`cache`）
+
+`score()`、`scores()`、`bpb()`、`ppl()`、`next_probs()`、`generate()` 与 `score_delete_words()` 均接受可选参数 `cache`（默认 `-1.0`，负数关闭，`[0, 1]` 开启并设置衰减率，与 `loo` 口径完全对称），无需额外训练、不修改 `.agm` 文件，可直接用于任何已有模型与任意阶数（$`1 \le n \le \infty`$），并与 `loo` 及删词微扰完全正交：
+
+```python
+# 推荐配置：全前文几何衰减 cache=0.995（衰减半衰期约 138 token，不截断前文长度）
+eval_bpb = lm.bpb(test_docs, test_byte_lens, order='inf', cache=0.995)
+
+# 与留一法、精确分布、自回归采样及删词微扰自由组合
+loo_cache_bpb = lm.bpb(train_docs, train_byte_lens, order='inf', loo=1, cache=0.995)
+probs = lm.next_probs(prefix=[10, 25, 300], order='inf', cache=0.995)
+gen = lm.generate(prefix=[10, 25, 300], max_tokens=32, seed=42, cache=0.995)
+lg, rg, cc = lm.score_delete_words(train_docs, [(300, (10, 25))], order='inf', loo=1, cache=0.995)
+```
+
+| `cache` 取值 | 行为说明 |
+| :--- | :--- |
+| 负数（默认 `-1.0`） | 关闭缓存，走原生打分 / 采样路径。 |
+| `0` / `0.0` | 1 步近邻缓存（按 $`0^0 = 1`$ 约定，仅对紧邻前词 $`w_{t-1}`$ 赋予权重 $`1`$）。 |
+| $`0 < \beta < 1`$（推荐 `0.995`） | 开启全前文指数衰减缓存，距当前词距离 $`g`$ 的前文权重为 $`\beta^{g-1}`$，以先验集中度 $`S_t / b(h)`$ 按 Dirichlet–Witten-Bell 后验预测自适应融合（无需校准超参，严格归一）。 |
+| `1` / `1.0` | 全前文均匀缓存（等价于不衰减的文档内经验词频分布）。 |
+
+900 MB 混合语料（50k 词表，24 MB 留出集 = 8 MB 中文 + 8 MB 英文 + 8 MB 代码，32 线程平铺视图）实测：`cache=0.995` 在全阶显著降熵且吞吐几乎无损——$`n = 1`$ 由 `2.7138` 降至 **`2.2649`**（`-0.4489` / `-16.5%`，2,011 MB/s），$`n = 6`$ 由 `1.5801` 降至 **`1.4459`**（`-0.1342` / `-8.5%`，298 MB/s），$`n = \infty`$ 由 `1.5627` 降至 **`1.4261`**（`-0.1366` / `-8.7%`，283 MB/s；其中中文 `-0.1263`、英文 `-0.0771`、代码 `-0.2063`），详见[算法文档 §7](algorithm.md#7-全前文几何衰减缓存cache)与[性能基准](benchmarks.md)。
 
 ### 大规模语料零拷贝输入
 
