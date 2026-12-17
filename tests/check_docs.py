@@ -1,14 +1,17 @@
 """Lint Markdown & GitHub MathJax formatting across all project documentation.
 
-Checks:
-  1. No mid-line ``\\\\`` inside ``$$ ... $$`` display math (GitHub MathJax requires a newline
-     after ``\\\\`` for line breaks in ``cases`` / ``aligned`` / ``array`` environments).
-  2. No ``\\!`` negative thin-space command inside math (rendered literally by GitHub in some cases).
-  3. No bare inline ``$...$`` math (GitHub requires ``$`...`$``).
-  4. Balanced ``$$`` display blocks and ``$`...`$`` inline math delimiters.
-  5. No unescaped ``|`` inside inline math within Markdown table rows.
-  6. All relative Markdown links and ``#anchor`` targets exist.
-  7. Bilingual symmetry: every doc file has a matching ``*_en.md`` pair.
+Enforces GitHub Flavored Markdown + MathJax safety rules:
+  1. Inside ``$$ ... $$`` display math: no ``\\`` + ASCII punctuation except ``\\\\`` immediately
+     followed by a newline (GitHub's CommonMark parser unescapes ``\\,`` -> ``,``, ``\\;`` -> ``;``,
+     ``\\{`` -> ``{``, ``\\}`` -> ``}``, ``\\!`` -> ``!``, and mid-line ``\\\\`` -> ``\\``; use
+     ``\\thinspace``, ``\\thickspace``, ``\\lbrace``, ``\\rbrace``, and put a newline after ``\\\\``).
+  2. Inside both ``$$ ... $$`` and ``$`...`$`` math: no raw ``<`` or ``>`` (GitHub's
+     ``<math-renderer>`` double-escapes inline ``<``/``>`` to ``&amp;lt;``/``&amp;gt;``, causing
+     MathJax ``Extra open brace or missing close brace``; always use ``\\lt`` / ``\\gt``).
+  3. Inside ``$`...`$`` inline math: no ``\\!``, no ``\\\\``, and no unescaped ``|`` in tables.
+  4. No bare inline ``$...$`` math, and balanced ``$$`` and ``$`...`$`` delimiters.
+  5. All relative Markdown links and ``#anchor`` targets exist.
+  6. Bilingual symmetry: every doc file has a matching ``*_en.md`` pair.
 """
 
 from __future__ import annotations
@@ -19,6 +22,7 @@ import unicodedata
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
+_CM_PUNCT_RE = re.compile(r'\\([!"#$%&\'()*+,\-./:;<=>?@\[\\\]^_`{|}~])')
 
 
 def _github_slug(heading: str) -> str:
@@ -58,17 +62,25 @@ def check_file(path: Path, anchor_cache: dict[Path, set[str]]) -> list[str]:
     if len(fence_lines) % 2 != 0:
         errs.append(f'{rel}: unbalanced $$ fence (count={len(fence_lines)})')
 
-    # 2. Display math: no mid-line \\ and no \!.
+    # 2. Display math: no CommonMark-eaten \<punct> (except \\\n), and no raw < / >.
     for m in re.finditer(r'\$\$(.*?)\$\$', no_code, flags=re.S):
         blk = m.group(1)
         line0 = no_code[:m.start()].count('\n') + 1
-        for bm in re.finditer(r'\\\\(?!\s*(?:\n|$))', blk):
-            ln = line0 + blk[:bm.start()].count('\n')
-            errs.append(f'{rel}:{ln}: mid-line \\\\ inside $$ (put a newline after \\\\)')
-        if r'\!' in blk:
-            errs.append(f'{rel}:{line0}: forbidden \\! inside display math')
+        for pm in _CM_PUNCT_RE.finditer(blk):
+            ch = pm.group(1)
+            if ch == '\\' and re.match(r'\s*(?:\n|$)', blk[pm.end():]):
+                continue
+            ln = line0 + blk[:pm.start()].count('\n')
+            if ch == '\\':
+                errs.append(f'{rel}:{ln}: mid-line \\\\ inside $$ (put a newline after \\\\)')
+            else:
+                errs.append(f'{rel}:{ln}: \\{ch} inside $$ is unescaped by GitHub CommonMark '
+                            f'(use \\thinspace / \\thickspace / \\lbrace / \\rbrace instead)')
+        for cm in re.finditer(r'[<>]', blk):
+            ln = line0 + blk[:cm.start()].count('\n')
+            errs.append(f'{rel}:{ln}: raw {cm.group(0)!r} inside $$ (use \\lt / \\gt)')
 
-    # 3. Inline $`...`$ checks: no \!, no \\, and balanced delimiters.
+    # 3. Inline $`...`$ checks: no \!, no \\, no raw < / >, and balanced delimiters.
     no_disp = re.sub(r'\$\$.*?\$\$', lambda m: '\n' * m.group(0).count('\n'), no_code, flags=re.S)
     for m in re.finditer(r'\$`(.*?)`\$', no_disp, flags=re.S):
         ln = no_disp[:m.start()].count('\n') + 1
@@ -77,6 +89,9 @@ def check_file(path: Path, anchor_cache: dict[Path, set[str]]) -> list[str]:
             errs.append(f'{rel}:{ln}: forbidden \\! inside inline math')
         if r'\\' in body:
             errs.append(f'{rel}:{ln}: \\\\ inside inline math')
+        if '<' in body or '>' in body:
+            errs.append(
+                f'{rel}:{ln}: raw </> inside $`...`$ is double-escaped by GitHub (use \\lt / \\gt)')
 
     no_inline = re.sub(r'\$`.*?`\$', lambda m: '\n' * m.group(0).count('\n'), no_disp, flags=re.S)
     for i, line in enumerate(no_inline.splitlines(), 1):
@@ -120,7 +135,6 @@ def main() -> int:
     anchor_cache: dict[Path, set[str]] = {}
     errs: list[str] = []
 
-    # Bilingual pairing check.
     rel_set = {p.relative_to(ROOT) for p in md_files}
     for rel in sorted(rel_set):
         if rel.name.endswith('_en.md'):

@@ -26,7 +26,7 @@ The 96M / 300M / 900M experiments use **publicly available open corpora** (Chine
 - **Hardware**: Intel Xeon Platinum 8575C (192 vCPU), Python 3.12, Linux x86_64.
 - **Model**: `any-gram` uses the Shrinkage-MKN model with the `ANYGRAM1` succinct index format. Memory is reported in decimal GB (kernel KiB converted using 1024 bytes per KiB).
 - **Protocol**: Training runs in an isolated subprocess with kernel-tracked peak RSS. All engines consume the **exact same tokenized stream** (one document per line, `<s>` at start, `</s>` never charged during scoring).
-- **BPB (bits per byte, lower is better)**: $`-\frac{1}{N_{\mathrm{bytes}}} \sum_i \log_2 P(w_i \mid w_{ < i })`$, where $`w_i`$ is the $`i`$-th test token, $`w_{ < i }`$ its within-document prefix, and $`N_{\mathrm{bytes}}`$ the total UTF-8 byte length of the test set.
+- **BPB (bits per byte, lower is better)**: $`-\frac{1}{N_{\mathrm{bytes}}} \sum_i \log_2 P(w_i \mid w_{ \lt i })`$, where $`w_i`$ is the $`i`$-th test token, $`w_{ \lt i }`$ its within-document prefix, and $`N_{\mathrm{bytes}}`$ the total UTF-8 byte length of the test set.
 - **Baselines**: **KenLM 0.3.0** (`lmplz` + `build_binary`, Modified Kneser-Ney with `--discount_fallback`, default `KENLM_MAX_ORDER=6`; both **probing** hash-table and **8-bit quantized array-trie** formats) and **official infini-gram** (unsmoothed suffix-array index).
 
 ## 3. Accuracy, Training Cost & Model Size

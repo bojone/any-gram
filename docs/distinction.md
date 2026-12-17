@@ -26,7 +26,7 @@
 - **硬件环境**：Intel Xeon Platinum 8575C（192 vCPU），Python 3.12，Linux x86_64。
 - **模型版本**：`any-gram` 使用 Shrinkage-MKN 模型与 `ANYGRAM1` 紧凑索引格式；内存统一以十进制 GB 计（内核 KiB 按 1024 字节换算）。
 - **公平性协议**：训练在**独立子进程**中进行并读取内核记录的峰值物理内存；各引擎输入**完全相同的 token 流**（每篇文档一行，句首 `<s>`，打分均不对句尾 `</s>` 计费）。
-- **BPB（每字节比特数，越低越好）**：$`-\frac{1}{N_{\mathrm{bytes}}} \sum_i \log_2 P(w_i \mid w_{ < i })`$，其中 $`w_i`$ 为测试集第 $`i`$ 个 token，$`w_{ < i }`$ 为其文档内上文，$`N_{\mathrm{bytes}}`$ 为测试集 UTF-8 总字节数。
+- **BPB（每字节比特数，越低越好）**：$`-\frac{1}{N_{\mathrm{bytes}}} \sum_i \log_2 P(w_i \mid w_{ \lt i })`$，其中 $`w_i`$ 为测试集第 $`i`$ 个 token，$`w_{ \lt i }`$ 为其文档内上文，$`N_{\mathrm{bytes}}`$ 为测试集 UTF-8 总字节数。
 - **对比基线**：**KenLM 0.3.0**（`lmplz` + `build_binary`，Modified Kneser-Ney 配 `--discount_fallback`，按官方默认 `KENLM_MAX_ORDER=6` 编译；同时评测 **probing 哈希表**与 **8-bit 量化 array-trie** 两种格式）与 **官方 infini-gram**（无平滑后缀数组索引）。
 
 ## 3. 精度、训练成本与模型体积对比

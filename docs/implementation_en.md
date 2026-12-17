@@ -32,13 +32,13 @@ Core reusable building blocks inside `_core.cpp`:
 ## 2. Index Representation (`SAM<IdxT>` & `AnyGramModel<IdxT>`)
 
 - **Smooth 4-tier per-field index widths + 5-byte `U40`**: `fit_dispatch` decouples build arrays by actual value range into position/length/count `PosT` (`sa / isa / lcp / bwt_pos / st_len / st_occ / st_tot`), repeated-state ID `StateT` (`leaf_parent / st_link`), and edge offset `EdgeT` (`st_ehd`), replacing monolithic 8-byte `uint64_t` arrays above 32 bits with byte-aligned 5-byte unsigned 40-bit integers `struct U40` (`sizeof == 5, alignof == 1`, zero word-tearing races under parallel scatter writes, covering up to $`2^{40} \approx 1.1 \times 10^{12}`$):
-  - Tier 0 ($`M < 2^{31} - 64`$, 0–10 GB): `IdxT=u32, PosT=u32, StateT=u32, EdgeT=u32` (**37.0 B/token** on 10 GB; auto-fallback on `E_rep` overflow);
-  - Tier 1 ($`M < 2^{32} - 64`$, 10–20 GB): `IdxT=u64, PosT=u32, StateT=u32, EdgeT=U40` (**38.2 B/token** on 10 GB, only +3.2% across 10 GB);
-  - Tier 2 ($`M \ge 2^{32} - 64`$ and $`S_{\mathrm{rep}} < 2^{32} - 1`$, 20–60 GB): `IdxT=u64, PosT=U40, StateT=u32, EdgeT=U40` (**38.5 B/token** on 30 GB; **39.7 B/token** on 10 GB);
+  - Tier 0 ($`M \lt 2^{31} - 64`$, 0–10 GB): `IdxT=u32, PosT=u32, StateT=u32, EdgeT=u32` (**37.0 B/token** on 10 GB; auto-fallback on `E_rep` overflow);
+  - Tier 1 ($`M \lt 2^{32} - 64`$, 10–20 GB): `IdxT=u64, PosT=u32, StateT=u32, EdgeT=U40` (**38.2 B/token** on 10 GB, only +3.2% across 10 GB);
+  - Tier 2 ($`M \ge 2^{32} - 64`$ and $`S_{\mathrm{rep}} \lt 2^{32} - 1`$, 20–60 GB): `IdxT=u64, PosT=U40, StateT=u32, EdgeT=U40` (**38.5 B/token** on 30 GB; **39.7 B/token** on 10 GB);
   - Tier 3 ($`S_{\mathrm{rep}} \ge 2^{32} - 1`$, 60 GB–5 TB): `IdxT=u64, PosT=U40, StateT=U40, EdgeT=U40` (**40.3 B/token** on 30 GB; **41.6 B/token** on 10 GB, flat up to 5 TB).
   `compact_from` encodes `ANYGRAM1` directly from these narrow build arrays without materializing 8-byte intermediates, keeping the binary format 100% unchanged (header `flags` bit 0 records `IdxT` width).
-- **Packed edges & vocab cap $`V < 2^{23}`$**: `SAM<IdxT>` packs each edge as `(uint64_t(w) << TOK_SHIFT) | uint64_t(dst)` with `TOK_SHIFT = 32` (32-bit) or `40` (64-bit, supporting up to $`2^{40}`$ states and leaving 24 high bits for token IDs + `SEP = V`, hence $`V < 2^{23}`$ ≈ 8.38M). Sorting `uint64_t` orders edges by token directly; lookups scan linearly for out-degree $`\le 8`$ and binary-search above.
-- **Repeat-only sub-automaton (`S_rep`) + raw stream (`corpus`)**: ~77% of full SAM states are `occ == 1` unique prefixes. `AnyGramModel` **never materializes unique-prefix states**, keeping only root `0` and repeated states `1..S_rep-1` (~23% of states, ~53% of edges). Edges targeting a unique prefix at position `pos` encode target `S_rep + pos`, paired with the raw stream `corpus = SEP doc_0 SEP ... SEP` (`uint16_t` when $`V < 65535`$, `uint32_t` otherwise).
+- **Packed edges & vocab cap $`V \lt 2^{23}`$**: `SAM<IdxT>` packs each edge as `(uint64_t(w) << TOK_SHIFT) | uint64_t(dst)` with `TOK_SHIFT = 32` (32-bit) or `40` (64-bit, supporting up to $`2^{40}`$ states and leaving 24 high bits for token IDs + `SEP = V`, hence $`V \lt 2^{23}`$ ≈ 8.38M). Sorting `uint64_t` orders edges by token directly; lookups scan linearly for out-degree $`\le 8`$ and binary-search above.
+- **Repeat-only sub-automaton (`S_rep`) + raw stream (`corpus`)**: ~77% of full SAM states are `occ == 1` unique prefixes. `AnyGramModel` **never materializes unique-prefix states**, keeping only root `0` and repeated states `1..S_rep-1` (~23% of states, ~53% of edges). Edges targeting a unique prefix at position `pos` encode target `S_rep + pos`, paired with the raw stream `corpus = SEP doc_0 SEP ... SEP` (`uint16_t` when $`V \lt 65535`$, `uint32_t` otherwise).
 - **Per-state stats & closed-form backoff weights**: `len`, `occ`, `cstar`, and `tot_cs` live only on `S_rep` as `SparseU8`; `deg_non_sep(v)` and `eff_count(v) = occ(v) - occ_any(sep_dst(v))` are computed inline in $`O(1)`$ (since `SEP = V` is the largest ID, any `SEP` edge is always the last edge `ee - 1`). ~84% of `gamma_cont` values match the exact closed form `closed_gamma(tot, deg, D)` ($`D_{L+1,1}`$ when `tot == deg`, or $`D_{L+1}(\mathrm{tot})/\mathrm{tot}`$ when `deg == 1`); `compact()` checks bit-equality and stores only the ~16% exceptions via `RankBits gamma_idx` + `gamma_vals`.
 - **Discount table & interval-product cache**: `D_glob[3]` and trimmed variable-length `D_cont` (index `k - 2` = order `k`, final row = `D_glob`; trailing rows equal to `D_glob` are popped so high-order lookups stay in L1 cache—e.g. only 5 rows on 10 GB). `prepare_products()` rebuilds 32-entry block-local `prefix_products` and `long double` `prefix_logs` on fit/load (not serialized), giving $`O(1)`$ underflow-safe `interval_product(a, b)`.
 - **Lazy finite-order top cache**: `top_idx` (`RankBits`), `top_vals`, and `D_top[3]` are not serialized and are built on demand by `prepare_top(q_order)` over `S_rep` on first finite-order query.
@@ -54,7 +54,7 @@ Core reusable building blocks inside `_core.cpp`:
 `fit_impl<IdxT>` validates all `tokens[i] < vocab_size` in parallel. For `order == 1` or empty corpora (`N + n_docs == 0`), `init_trivial()` creates a single-root placeholder and runs `compact()` so persistence stays uniform. Otherwise five stages run:
 
 1. **Reversed stream & parallel SA + Kasai LCP (`parallel_sa_lcp`)**:
-   - Build reversed stream $`T^R`$ in parallel across documents (values shifted by `+1`, padded with eight `0` sentinels; stored as `uint16_t` when $`V < 65535`$ to halve memory, else `uint32_t`).
+   - Build reversed stream $`T^R`$ in parallel across documents (values shifted by `+1`, padded with eight `0` sentinels; stored as `uint16_t` when $`V \lt 65535`$ to halve memory, else `uint32_t`).
    - Run `parallel_bucket_sort` for 1-gram buckets, split oversized 1-gram buckets ($`\gt \max(2^{18}, M / P)`$) in parallel by their 2nd token to eliminate many-core stragglers, then refine tasks largest-first via lock-free work stealing with **5-token** (`uint16_t`: 4 tokens packed into `uint64_t`) or **3-token** (`uint32_t`: 2 tokens) sorting, resolving ties $`\le 64`$ up to depth 32 via `cmp32`.
    - Split residual ties into `large` (`> 64`, single-block stealing) and `small` (`<= 64`, 512-batched stealing to eliminate atomic contention) for $`O(M \log M)`$ parallel prefix doubling: 2-item direct compare, stack insertion sort for $`\le 16`$, and `isa` updates only on split sub-blocks. Record `rank_of_last = isa[M - 1]`, compute `lcp` in parallel via Kasai in $`O(M / P)`$, and release `isa`.
 2. **Zero-coupling parallel reversed suffix tree (`build_suffix_tree`)**:
@@ -67,7 +67,7 @@ Core reusable building blocks inside `_core.cpp`:
    - `estimate_discounts` accumulates full-order $`c^\ast`$ histograms in parallel over `S_rep` and `(sa, leaf_parent)`: orders `< hot` (`hot = 256`) use thread-local counters while longer orders use shared atomics; suffix differences recover singleton counts `n[0]`, followed by `D_glob`, shrinkage + suffix-minimum `D_cont`, interval-product caches, and **immediate release of `sa` and `leaf_parent`** (reclaiming peak memory before allocating `corpus` or `FlatNode`).
    - Write `corpus16` / `corpus32` in parallel across documents; build `p_emp` and `p1` from `root_trans`; then compute `tot_cs` and `gamma_cont` in one parallel pass over `S_rep` (when `compact=False`, fuse directly into `FlatNode` writes and immediately release `link/len/occ/edge_head/cstar`, eliminating `tot_cs / gamma_cont` allocation and the second copy pass).
 5. **In-place compaction (`compact()`)**:
-   - Build `gamma_idx / gamma_vals`, adaptive 32-bit `link32` / `root32` (`build_slim32`), four `SparseU8` tables, and `CompactCSR`. When $`V < 65535`$ and $`S_{\mathrm{rep}} + M \le 2^{32}`$, `pack_edges6` packs 6-byte edges forward in place within the 8-byte `edge_td` buffer (reclaiming tail pages via `madvise(MADV_DONTNEED)` on Linux), releasing all wide build arrays.
+   - Build `gamma_idx / gamma_vals`, adaptive 32-bit `link32` / `root32` (`build_slim32`), four `SparseU8` tables, and `CompactCSR`. When $`V \lt 65535`$ and $`S_{\mathrm{rep}} + M \le 2^{32}`$, `pack_edges6` packs 6-byte edges forward in place within the 8-byte `edge_td` buffer (reclaiming tail pages via `madvise(MADV_DONTNEED)` on Linux), releasing all wide build arrays.
 
 ---
 
@@ -91,7 +91,7 @@ An `.agm` file consists of a **64-byte fixed header** followed by **27 length-pr
 | Offset | Type | Field | Description |
 | ---: | :--- | :--- | :--- |
 | `0..7` | `char[8]` | `MAGIC` | Fixed magic `ANYGRAM1` |
-| `8..11` | `uint32_t` | `V` | Vocabulary size ($`1 \le V < 2^{23}`$) |
+| `8..11` | `uint32_t` | `V` | Vocabulary size ($`1 \le V \lt 2^{23}`$) |
 | `12..15` | `int32_t` | `order` | Fitted order (`0` = `'inf'`, $`\ge 1`$ = finite order) |
 | `16..23` | `double` | `m_prior` | Empirical-Bayes prior strength |
 | `24..31` | `double` | `eps` | 1st-order additive smoothing floor |
@@ -130,7 +130,7 @@ An `.agm` file consists of a **64-byte fixed header** followed by **27 length-pr
 ## 6. Python Front End & Input Validation (`core.py`)
 
 - `_normalize_order` accepts positive integers $`n \ge 1`$ and `'inf'` (case-insensitive; also accepts `'infinity'`, `math.inf`, `None`), rejecting booleans, non-integer floats, and invalid strings.
-- `__init__` validates finite positive `m_prior` / `eps` and `n_threads >= 1`; `fit()` enforces $`1 \le V < 2^{23}`$ and token range bounds; `_pack_docs` accepts nested Python sequences, 2D NumPy arrays, or zero-copy `(flat, lens)` pairs while verifying non-negative lengths and `lens.sum() == len(flat)` before touching C++.
+- `__init__` validates finite positive `m_prior` / `eps` and `n_threads >= 1`; `fit()` enforces $`1 \le V \lt 2^{23}`$ and token range bounds; `_pack_docs` accepts nested Python sequences, 2D NumPy arrays, or zero-copy `(flat, lens)` pairs while verifying non-negative lengths and `lens.sum() == len(flat)` before touching C++.
 - `_resolve_query_order` forbids querying a higher order or `'inf'` on a finite-order model while letting `order=None` default to the fitted order; `_normalize_loo` and `_normalize_cache` share `_check_unit_bound`, requiring a finite number $`\le 1`$ (negative disables, `[0, 1]` sets overlap threshold or decay $`\beta`$) while rejecting booleans, non-numeric values, values `> 1`, and LOO on `order=1` models.
 - Context-manager hooks (`__enter__ / __exit__`) support deterministic cleanup via `with AnyGram.load(...) as lm:`.
 

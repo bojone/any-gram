@@ -21,7 +21,7 @@ AnyGram(order='inf', m_prior=1e5, eps=1e-4, n_threads=32, verbose=False)
 | Method / Property | Description |
 | :--- | :--- |
 | `fit(docs, vocab_size=None, compact=True)` | Fit the model and return `self`. `docs` accepts nested sequences, 2D NumPy arrays, or zero-copy `(flat, lens)` (`flat` as contiguous `uint32` or `int32`, `lens` as `uint32`); `compact=False` skips compact encoding and builds an in-memory flat view directly (still supports `save()`). |
-| `score(docs, order=None, loo=-1.0, cache=-1.0)` | Return `(total_bits, total_tokens)` where bits = $`-\sum \log_2 P(w_i \mid w_{ < i })`$; `order=None` uses the fitted order; `loo < 0` disables LOO and `[0, 1]` sets the overlap threshold; `cache < 0` disables cache and `[0, 1]` sets the full-prefix geometric decay $`\beta`$. |
+| `score(docs, order=None, loo=-1.0, cache=-1.0)` | Return `(total_bits, total_tokens)` where bits = $`-\sum \log_2 P(w_i \mid w_{ \lt i })`$; `order=None` uses the fitted order; `loo < 0` disables LOO and `[0, 1]` sets the overlap threshold; `cache < 0` disables cache and `[0, 1]` sets the full-prefix geometric decay $`\beta`$. |
 | `scores(docs, order=None, loo=-1.0, cache=-1.0)` | Return `list[np.ndarray]`, one `float64` array of per-token bits ($`-\log_2 P`$) per document (sums to `score()`'s total bits). |
 | `ppl(docs, order=None, loo=-1.0, cache=-1.0)` | Return per-token perplexity $`2^{\text{total\_bits} / \text{total\_tokens}}`$. |
 | `bpb(docs, byte_lens, order=None, loo=-1.0, cache=-1.0)` | Return bits per byte $`\text{total\_bits} / \sum \text{byte\_lens}`$. |
@@ -79,8 +79,8 @@ eval_closest_bpb = lm.bpb(test_docs, test_byte_lens, order='inf', loo=0)
 | :--- | :--- | :--- |
 | Negative (default `-1.0`) | Standard held-out evaluation | Native streaming scoring without deduction. |
 | `1` / `1.0` | In-corpus LOO / exact-copy removal | Deducts a training document's exact counts, $`c^\ast`$, and backoff weights iff the input matches 100% (exact full-document membership `SEP · d · SEP`, including duplicated training docs, or 100% unique-span coverage); becomes a no-op when no 100% match exists. |
-| $`0 < \tau < 1`$ (e.g. `0.5`) | Unknown test sets with possible near-duplicates | Computes each training document $`d'`$'s **unique-span union coverage** $`\mathrm{overlap}(d, d') \in [0, 1]`$; deducts the closest document $`d^\ast`$ iff $`\mathrm{overlap}(d, d^\ast) \ge \tau`$, scoring clean documents natively. |
-| `0` / `0.0` | Strictest anti-contamination probe | **Always** deducts the closest matching training document $`d^\ast`$ whenever any unique match exists ($`\mathrm{overlap} > 0`$). |
+| $`0 \lt \tau \lt 1`$ (e.g. `0.5`) | Unknown test sets with possible near-duplicates | Computes each training document $`d'`$'s **unique-span union coverage** $`\mathrm{overlap}(d, d') \in [0, 1]`$; deducts the closest document $`d^\ast`$ iff $`\mathrm{overlap}(d, d^\ast) \ge \tau`$, scoring clean documents natively. |
+| `0` / `0.0` | Strictest anti-contamination probe | **Always** deducts the closest matching training document $`d^\ast`$ whenever any unique match exists ($`\mathrm{overlap} \gt 0`$). |
 
 On a 300 MB corpus (32 threads, flat view `compact=False`), `loo=1` reaches **218 MB/s** on training documents (1.38 s for a full 300 MB LOO pass; **407 MB/s** at 64 threads) and **580 MB/s** on clean held-out sets (matching non-LOO, with `+0.0000` shift on clean ZH/EN); `loo=0.5` reaches **498 MB/s** on clean eval, recovering held-out BPB across 90%–100% near-duplicates (`0.3631 → 1.6229` at 98% overlap) while shifting clean ZH/EN BPB by only `+0.002`–`+0.005`.
 
@@ -105,7 +105,7 @@ lg, rg, cc = lm.score_delete_words(train_docs, [(300, (10, 25))], order='inf', l
 | :--- | :--- |
 | Negative (default `-1.0`) | Disables the cache (native scoring/sampling path). |
 | `0` / `0.0` | 1-step recency cache (under $`0^0 = 1`$, places weight $`1`$ solely on the immediately preceding token $`w_{t-1}`$). |
-| $`0 < \beta < 1`$ (recommended `0.995`) | Enables full-prefix exponential decay where a token at distance $`g`$ receives weight $`\beta^{g-1}`$, combined via the Dirichlet–Witten-Bell posterior predictive with prior concentration $`S_t / b(h)`$ (no calibration parameters, strictly normalized). |
+| $`0 \lt \beta \lt 1`$ (recommended `0.995`) | Enables full-prefix exponential decay where a token at distance $`g`$ receives weight $`\beta^{g-1}`$, combined via the Dirichlet–Witten-Bell posterior predictive with prior concentration $`S_t / b(h)`$ (no calibration parameters, strictly normalized). |
 | `1` / `1.0` | Uniform full-prefix cache (undecayed in-document empirical token distribution). |
 
 On a 900 MB mixed corpus (50k vocab, 24 MB held-out = 8 MB ZH + 8 MB EN + 8 MB code, 32 threads, flat view), `cache=0.995` reduces BPB substantially across every order at near-native throughput: $`n = 1`$ drops `2.7138 → 2.2649` (`-0.4489` / `-16.5%`, 2,011 MB/s), $`n = 6`$ drops `1.5801 → 1.4459` (`-0.1342` / `-8.5%`, 298 MB/s), and $`n = \infty`$ drops `1.5627 → 1.4261` (`-0.1366` / `-8.7%`, 283 MB/s; ZH `-0.1263`, EN `-0.0771`, code `-0.2063`)—see [Algorithm §7](algorithm_en.md#7-full-prefix-geometric-cache-cache) and [Benchmarks](benchmarks_en.md).
@@ -164,5 +164,5 @@ For multi-GB corpora, pass zero-copy `(flat, lens)` via `numpy.memmap` (`flat` a
 ## 4. Notes
 
 - **Document boundaries & EOS**: Each document is modeled independently (`<s>` at start; `</s>` is not charged). If you want an explicit stopping EOS token (for a normalized distribution over $`\mathcal{V}^\ast`$ or natural stopping during `generate()`), append `<eos>` as an ordinary token ID from your tokenizer/data pipeline to every document and pass `eos_token=eos_id` to `generate()`.
-- **Token IDs**: Non-negative integers `< vocab_size` (supports up to $`V < 2^{23}`$, ~8.38M tokens). When passing `(flat, lens)` zero-copy arrays, `lens.sum()` must equal `len(flat)`.
+- **Token IDs**: Non-negative integers `< vocab_size` (supports up to $`V \lt 2^{23}`$, ~8.38M tokens). When passing `(flat, lens)` zero-copy arrays, `lens.sum()` must equal `len(flat)`.
 - **Thread safety**: A single model handle is **not thread-safe**—finite-order queries lazily rebuild its top-level backoff cache, so do not call methods concurrently on the same object from multiple threads (especially at different `order` values). Use one `load()` handle per process (physical pages are shared automatically under `mmap`), and batch scoring by `order` within a process.

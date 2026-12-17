@@ -32,13 +32,13 @@
 ## 2. 索引结构与内存布局（`SAM<IdxT>` 与 `AnyGramModel<IdxT>`）
 
 - **分字段独立位宽 + 5 字节 `U40` 四档平滑升宽**：`fit_dispatch` 将构建期数组按值域解耦为位置/长度/频次 `PosT`（`sa / isa / lcp / bwt_pos / st_len / st_occ / st_tot`）、重复状态 ID `StateT`（`leaf_parent / st_link`）与边偏移 `EdgeT`（`st_ehd`），并在超过 32 位后采用字节对齐的 5 字节无符号 40 位整数 `struct U40`（`sizeof == 5, alignof == 1`，并发写相邻元素零数据竞争，覆盖至 $`2^{40} \approx 1.1 \times 10^{12}`$）替代一刀切 8 字节 `uint64_t`：
-  - Tier 0（$`M < 2^{31} - 64`$，0～10 GB）：`IdxT=u32, PosT=u32, StateT=u32, EdgeT=u32`（10 GB 实测 **37.0 B/token**，`E_rep` 溢出自动回退）；
-  - Tier 1（$`M < 2^{32} - 64`$，10～20 GB）：`IdxT=u64, PosT=u32, StateT=u32, EdgeT=U40`（10 GB 实测 **38.2 B/token**，跨 10 GB 仅 +3.2%）；
-  - Tier 2（$`M \ge 2^{32} - 64`$ 且 $`S_{\mathrm{rep}} < 2^{32} - 1`$，20～60 GB）：`IdxT=u64, PosT=U40, StateT=u32, EdgeT=U40`（30 GB 实测 **38.5 B/token**，10 GB 同口径 **39.7 B/token**）；
+  - Tier 0（$`M \lt 2^{31} - 64`$，0～10 GB）：`IdxT=u32, PosT=u32, StateT=u32, EdgeT=u32`（10 GB 实测 **37.0 B/token**，`E_rep` 溢出自动回退）；
+  - Tier 1（$`M \lt 2^{32} - 64`$，10～20 GB）：`IdxT=u64, PosT=u32, StateT=u32, EdgeT=U40`（10 GB 实测 **38.2 B/token**，跨 10 GB 仅 +3.2%）；
+  - Tier 2（$`M \ge 2^{32} - 64`$ 且 $`S_{\mathrm{rep}} \lt 2^{32} - 1`$，20～60 GB）：`IdxT=u64, PosT=U40, StateT=u32, EdgeT=U40`（30 GB 实测 **38.5 B/token**，10 GB 同口径 **39.7 B/token**）；
   - Tier 3（$`S_{\mathrm{rep}} \ge 2^{32} - 1`$，60 GB～5 TB）：`IdxT=u64, PosT=U40, StateT=U40, EdgeT=U40`（30 GB 实测 **40.3 B/token**，10 GB 同口径 **41.6 B/token**，此后平坦至 5 TB）。
   压缩器 `compact_from` 直接从这些窄构建数组生成 `ANYGRAM1`（不物化 8 字节中间数组），存盘文件格式零变更，文件头 `flags` 第 0 位记录模型 `IdxT` 位宽。
-- **打包转移边与词表上限 $`V < 2^{23}`$**：`SAM<IdxT>` 将每条出边打包为单个 `uint64_t`：`pack_edge(w, dst) = (uint64_t(w) << TOK_SHIFT) | uint64_t(dst)`，其中 `TOK_SHIFT` 在 32 位模式下为 32、64 位模式下为 40（支持最高 $`2^{40}`$ 个状态，留给 token ID 高 24 位；扣除分隔符 `SEP = V` 与安全余量后，词表上限为 $`V < 2^{23}`$ ≈ 838 万）。因为 `tok` 在高位，直接按 `uint64_t` 升序排序即按 token 排序；边表内查询在出度 $`\le 8`$ 时线性扫描，更大出度二分查找。
-- **重复状态子自动机（`S_rep`）+ 原始语料流（`corpus`）**：完整正向 SAM 中约 77% 的状态是 `occ == 1` 的唯一语料前缀。`AnyGramModel` 从构建起就**从未物化过任何唯一前缀状态**，仅保存根 `0` 与全部重复状态 `1..S_rep-1`（约 23% 状态、53% 出边）。指向唯一前缀（原流下标 `pos`）的边直接编码为 `S_rep + pos`，并附带原始流 `corpus = SEP doc_0 SEP ... SEP`（词表 $`V < 65535`$ 用 `uint16_t`，否则 `uint32_t`）。
+- **打包转移边与词表上限 $`V \lt 2^{23}`$**：`SAM<IdxT>` 将每条出边打包为单个 `uint64_t`：`pack_edge(w, dst) = (uint64_t(w) << TOK_SHIFT) | uint64_t(dst)`，其中 `TOK_SHIFT` 在 32 位模式下为 32、64 位模式下为 40（支持最高 $`2^{40}`$ 个状态，留给 token ID 高 24 位；扣除分隔符 `SEP = V` 与安全余量后，词表上限为 $`V \lt 2^{23}`$ ≈ 838 万）。因为 `tok` 在高位，直接按 `uint64_t` 升序排序即按 token 排序；边表内查询在出度 $`\le 8`$ 时线性扫描，更大出度二分查找。
+- **重复状态子自动机（`S_rep`）+ 原始语料流（`corpus`）**：完整正向 SAM 中约 77% 的状态是 `occ == 1` 的唯一语料前缀。`AnyGramModel` 从构建起就**从未物化过任何唯一前缀状态**，仅保存根 `0` 与全部重复状态 `1..S_rep-1`（约 23% 状态、53% 出边）。指向唯一前缀（原流下标 `pos`）的边直接编码为 `S_rep + pos`，并附带原始流 `corpus = SEP doc_0 SEP ... SEP`（词表 $`V \lt 65535`$ 用 `uint16_t`，否则 `uint32_t`）。
 - **每状态统计与闭式回退权重**：`len`、`occ`、`cstar`、`tot_cs` 全部只在 `S_rep` 上维护，压缩后均为 `SparseU8`；`deg_non_sep(v)` 与有效文档内频次 `eff_count(v) = occ(v) - occ_any(sep_dst(v))` 均内联现算（`SEP = V` 为最大 ID，若存在必在边表最末位 `ee - 1`，`sep_dst` 为 $`O(1)`$）。约 84% 重复状态的 `gamma_cont` 精确等于闭式 `closed_gamma(tot, deg, D)`（`tot == deg` 时为 $`D_{L+1,1}`$，`deg == 1` 时为 $`D_{L+1}(\mathrm{tot})/\mathrm{tot}`$）；`compact()` 逐比特核对，仅将剩余约 16% 例外通过 `RankBits gamma_idx` 存入 `gamma_vals`。
 - **折扣表与区间乘积缓存**：`D_glob[3]` 与变长 `D_cont`（下标 `k - 2` 对应阶数 `k`，末行恒为全局先验 `D_glob`）。取后缀最小值后，末尾与先验完全相等的冗余行会被裁掉（10 GB 模型仅保留 2～6 阶共 5 行），常驻 L1 缓存。`prepare_products()` 在构建与加载时重建 32 项分块前缀积 `prefix_products` 与 `long double` 对数前缀和 `prefix_logs`（不入盘），`interval_product(a, b)` 同块用商、跨块或下溢风险时用 `exp(A(b) - A(a-1))` 精确 $`O(1)`$ 返回。
 - **懒加载有限阶顶层缓存**：`top_idx`（`RankBits`）、`top_vals` 与 `D_top[3]` 不序列化，仅当首次以有限阶 `q_order >= 2` 查询时由 `prepare_top(q_order)` 在 `S_rep` 上按需构建。
@@ -54,7 +54,7 @@
 `fit_impl<IdxT>` 先并行校验全部 `tokens[i] < vocab_size`；若 `order == 1` 或语料为空（`N + n_docs == 0`），直接走 `init_trivial()` 建立单根占位模型后 `compact()` 返回，保证后续存取路径完全一致。一般情形下执行五个清晰阶段：
 
 1. **反转流与并行后缀数组 + Kasai LCP（`parallel_sa_lcp`）**：
-   - 多线程并行将文档倒序写入反转流 $`T^R`$（所有值偏移 `+1`，末尾补 8 个 `0` 哨兵；词表 $`V < 65535`$ 用 `uint16_t` 省一半内存，否则用 `uint32_t`）。
+   - 多线程并行将文档倒序写入反转流 $`T^R`$（所有值偏移 `+1`，末尾补 8 个 `0` 哨兵；词表 $`V \lt 65535`$ 用 `uint16_t` 省一半内存，否则用 `uint32_t`）。
    - 先用 `parallel_bucket_sort` 并行完成 1-gram 桶排；对超均值的巨型 1-gram 桶（长度 $`\gt \max(2^{18}, M / P)`$）按第 2 个 token 并行二次分桶切块，消除多核单桶拖尾；随后按任务大小降序以无锁任务窃取并行执行 **5-token**（`uint16_t` 打包 4 词入 64 位键）或 **3-token**（`uint32_t` 打包 2 词）精排；对大小 $`\le 64`$ 的等价小块直接用 `cmp32` 比较到深度 32。
    - 残余等价块拆为 `large`（`> 64`，按大到小单块领取）与 `small`（`<= 64`，512 块批量领取彻底消除原子争用），执行严格 $`O(M \log M)`$ 并行前缀倍增：2-元素块直比、`<= 16` 块栈上插入排序，且仅对分裂子块写回 `isa`（省去 ~40% 更新）。结束后记录 `rank_of_last = isa[M - 1]`，以并行 Kasai 算法在 $`O(M / P)`$ 内算出 `lcp` 后立即释放 `isa`。
 2. **零耦合全并行反转后缀树（`build_suffix_tree`）**：
@@ -67,7 +67,7 @@
    - `estimate_discounts` 在 `S_rep` 与 `(sa, leaf_parent)` 上并行累加全阶 $`c^\ast`$ 直方图：为避免高并发原子争用，前 `hot = 256` 阶使用线程私有累加数组，更高长尾阶使用共享原子数组；再做后缀差分恢复单例计数 `n[0]`，池化估计 `D_glob`，收缩并取后缀最小值裁剪冗余尾部得到 `D_cont`，重建区间乘积缓存后**立即释放 `sa` 与 `leaf_parent`**（在写 `corpus` 与 `FlatNode` 之前释放峰值内存）。
    - 多线程并行写出紧凑原始流 `corpus16` / `corpus32`；由 `root_trans` 一次扫出经验 1 阶分布 `p_emp` 与 KN 续接 1 阶分布 `p1`；随后在 `S_rep` 上单趟并行计算 `tot_cs` 与 `gamma_cont`（`compact=False` 训练视图模式直接融合写入 `FlatNode` 并立即释放 `link/len/occ/edge_head/cstar`，省去 `tot_cs / gamma_cont` 分配与二次拷贝）。
 5. **原地紧凑化（`compact()`）**：
-   - 并行构建 `gamma_idx / gamma_vals`、`link32` / `root32`（`build_slim32` 检查最大值是否落入 32 位）、4 张 `SparseU8`、`CompactCSR`；若满足 $`V < 65535`$ 且 $`S_{\mathrm{rep}} + M \le 2^{32}`$，`pack_edges6` 在原 8 字节 `edge_td` 缓冲区内顺序前向压成 6 字节边（Linux 下对尾部空闲页调用 `madvise(MADV_DONTNEED)` 及时归还物理页），最后释放全部构建期宽数组。
+   - 并行构建 `gamma_idx / gamma_vals`、`link32` / `root32`（`build_slim32` 检查最大值是否落入 32 位）、4 张 `SparseU8`、`CompactCSR`；若满足 $`V \lt 65535`$ 且 $`S_{\mathrm{rep}} + M \le 2^{32}`$，`pack_edges6` 在原 8 字节 `edge_td` 缓冲区内顺序前向压成 6 字节边（Linux 下对尾部空闲页调用 `madvise(MADV_DONTNEED)` 及时归还物理页），最后释放全部构建期宽数组。
 
 ---
 
@@ -91,7 +91,7 @@
 | 字节偏移 | 类型 | 字段 | 说明 |
 | ---: | :--- | :--- | :--- |
 | `0..7` | `char[8]` | `MAGIC` | 固定魔数 `ANYGRAM1` |
-| `8..11` | `uint32_t` | `V` | 词表大小（$`1 \le V < 2^{23}`$） |
+| `8..11` | `uint32_t` | `V` | 词表大小（$`1 \le V \lt 2^{23}`$） |
 | `12..15` | `int32_t` | `order` | 训练阶数（`0` 表示 `'inf'`，$`\ge 1`$ 表示有限阶） |
 | `16..23` | `double` | `m_prior` | 经验贝叶斯先验强度 |
 | `24..31` | `double` | `eps` | 1 阶基分布平滑系数 |
