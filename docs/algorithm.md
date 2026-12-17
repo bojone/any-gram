@@ -515,7 +515,12 @@ $$
 对单篇文档 $`w_0, w_1, \dots, w_{L-1}`$ 与给定衰减率 $`\beta \in [0, 1]`$（约定 $`0^0 = 1`$），在预测位置 $`t \ge 1`$ 时定义全前文指数衰减频次、总质量与衰减去重词数（Witten-Bell 有效词类数）：
 
 $$
-m_t(v) = \sum_{g=1}^{t} \beta^{g-1}\,\mathbb{1}[w_{t-g} = v], \qquad Z_t = \sum_{g=1}^{t} \beta^{g-1} = \begin{cases} t, & \beta = 1 \\ \dfrac{1 - \beta^t}{1 - \beta}, & 0 \le \beta < 1 \end{cases}, \qquad S_t = \sum_{g=1}^{t} \beta^{g-1}\,\mathbb{1}\big[w_{t-g} \notin \{w_{t-g+1}, \dots, w_{t-1}\}\big]
+m_t(v) = \sum_{g=1}^{t} \beta^{g-1}\,\mathbb{1}[w_{t-g} = v], \qquad
+Z_t = \sum_{g=1}^{t} \beta^{g-1} = \begin{cases}
+t, & \beta = 1 \\
+\dfrac{1 - \beta^t}{1 - \beta}, & 0 \le \beta < 1
+\end{cases}, \qquad
+S_t = \sum_{g=1}^{t} \beta^{g-1}\,\mathbb{1}\big[w_{t-g} \notin \{w_{t-g+1}, \dots, w_{t-1}\}\big]
 $$
 
 三者共用同一指数衰减核 $`\beta^{g-1}`$：$`Z_t`$ 计入全部前文位置，$`m_t(v)`$ 计入词 $`v`$ 的出现位置，$`S_t`$ 仅计入每个不同词在 $`w_{<t}`$ 中的**最近一次**出现位置（记其下标为 $`t_{\mathrm{last}}(v)`$）。由此立即可得：$`\sum_v m_t(v) = Z_t`$，且对任意文档长度与任意 $`\beta \in [0, 1]`$ 恒有 $`1 \le S_t \le Z_t`$（$`g = 1`$ 恒满足条件故下界为 $`\beta^0 = 1`$）。特别地，$`\beta = 0`$ 时仅 $`g = 1`$ 存活，退化为仅关注紧邻前词 $`w_{t-1}`$ 的 1 步近邻缓存（$`Z_t = S_t = 1`$）；$`\beta = 1`$ 时退化为整篇前文的均匀经验分布（$`Z_t = t`$，$`S_t = |\{w_0, \dots, w_{t-1}\}|`$）；$`0 < \beta < 1`$ 时（推荐 $`\beta = 0.995`$，半衰期约 138 token）兼顾近期主题与全前文记忆。

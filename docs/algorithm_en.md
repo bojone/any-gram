@@ -502,7 +502,12 @@ Both natural language and source code exhibit strong **within-document burstines
 For a document $`w_0, w_1, \dots, w_{L-1}`$ and decay factor $`\beta \in [0, 1]`$ (with the convention $`0^0 = 1`$), define the exponentially decayed prefix count, total mass, and decayed distinct type count (Witten-Bell effective vocabulary) at position $`t \ge 1`$:
 
 $$
-m_t(v) = \sum_{g=1}^{t} \beta^{g-1}\,\mathbb{1}[w_{t-g} = v], \qquad Z_t = \sum_{g=1}^{t} \beta^{g-1} = \begin{cases} t, & \beta = 1 \\ \dfrac{1 - \beta^t}{1 - \beta}, & 0 \le \beta < 1 \end{cases}, \qquad S_t = \sum_{g=1}^{t} \beta^{g-1}\,\mathbb{1}\big[w_{t-g} \notin \{w_{t-g+1}, \dots, w_{t-1}\}\big]
+m_t(v) = \sum_{g=1}^{t} \beta^{g-1}\,\mathbb{1}[w_{t-g} = v], \qquad
+Z_t = \sum_{g=1}^{t} \beta^{g-1} = \begin{cases}
+t, & \beta = 1 \\
+\dfrac{1 - \beta^t}{1 - \beta}, & 0 \le \beta < 1
+\end{cases}, \qquad
+S_t = \sum_{g=1}^{t} \beta^{g-1}\,\mathbb{1}\big[w_{t-g} \notin \{w_{t-g+1}, \dots, w_{t-1}\}\big]
 $$
 
 All three share the same exponential kernel $`\beta^{g-1}`$: $`Z_t`$ sums over all prefix positions, $`m_t(v)`$ sums over occurrences of $`v`$, and $`S_t`$ sums over only the **most recent** occurrence $`t_{\mathrm{last}}(v)`$ of each distinct token in $`w_{<t}`$. This immediately yields $`\sum_v m_t(v) = Z_t`$ and $`1 \le S_t \le Z_t`$ for all document lengths and all $`\beta \in [0, 1]`$ (the $`g = 1`$ term always contributes $`\beta^0 = 1`$). In particular, $`\beta = 0`$ keeps only $`g = 1`$ (a 1-step recency cache on $`w_{t-1}`$ with $`Z_t = S_t = 1`$); $`\beta = 1`$ yields an undecayed uniform full-prefix cache ($`Z_t = t`$, $`S_t = |\{w_0, \dots, w_{t-1}\}|`$); and $`0 < \beta < 1`$ (recommended $`\beta = 0.995`$, half-life ~138 tokens) balances recency with untruncated full-prefix memory.

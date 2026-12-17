@@ -8,6 +8,7 @@ Python 测试仅依赖标准库 `unittest` 与 `numpy`（无需 `pytest`）；�
 
 ```bash
 python3 tests/test_any_gram.py
+python3 tests/check_docs.py
 mkdir -p build
 g++ -O2 -std=c++17 -pthread tests/test_core.cpp -o build/test_core
 ./build/test_core

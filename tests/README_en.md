@@ -8,6 +8,7 @@ Python tests use only the standard library (`unittest`) and `numpy`; native test
 
 ```bash
 python3 tests/test_any_gram.py
+python3 tests/check_docs.py
 mkdir -p build
 g++ -O2 -std=c++17 -pthread tests/test_core.cpp -o build/test_core
 ./build/test_core
