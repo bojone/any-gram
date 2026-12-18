@@ -1,0 +1,93 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="960" height="363" viewBox="0 0 960 363" role="img" aria-labelledby="title desc">
+  <title id="title">先对齐原位置，再分配收益</title>
+  <desc id="desc">两个 w 分别展开成 a b。分块对应左端、右端、左端，重估折扣影响所有块。</desc>
+  <style>
+    text { font-family: "DejaVu Sans", "PingFang SC", "Microsoft YaHei", "Noto Sans CJK SC", "Noto Sans SC", sans-serif; fill: #16233b; }
+    .mono { font-family: "DejaVu Sans Mono", Consolas, monospace; }
+    .frame { fill: #fff; stroke: #d6dee9; }
+    .line { stroke: #d6dee9; }
+    .sub { fill: #53647b; }
+    .ink { fill: #16233b; }
+    .base { fill: #f4f7fb; stroke: #d6dee9; }
+    .vi { fill: #6136bd; }
+    .vb { fill: #f3efff; stroke: #d1c0ff; }
+    .vl { stroke: #8155d7; }
+    .te { fill: #066f65; }
+    .tb { fill: #e6f8f3; stroke: #a3dfd1; }
+    .tl { stroke: #118c7d; }
+    .am { fill: #a44c08; }
+    .ab { fill: #fff5df; stroke: #f3d298; }
+    .al { stroke: #c4731d; }
+    @media (prefers-color-scheme: dark) {
+      text, .ink { fill: #edf2fc; }
+      .frame { fill: #151c29; stroke: #354158; }
+      .line { stroke: #37475f; }
+      .sub { fill: #b5c3d9; }
+      .base { fill: #212b3d; stroke: #40516b; }
+      .vi { fill: #d2baff; }
+      .vb { fill: #31274c; stroke: #60478d; }
+      .vl { stroke: #b291ff; }
+      .te { fill: #80e7d6; }
+      .tb { fill: #143639; stroke: #28635b; }
+      .tl { stroke: #51cbbb; }
+      .am { fill: #ffc983; }
+      .ab { fill: #392d20; stroke: #755428; }
+      .al { stroke: #ebb368; }
+    }
+  </style>
+  <rect x="1" y="1" width="958" height="361" rx="14" class="frame"/>
+  <rect x="24" y="17" width="42" height="30" rx="8" class="vb"/>
+  <text x="45" y="37.4" font-size="16" font-weight="700" text-anchor="middle" class="vi">01</text>
+  <text x="82" y="39.5" font-size="22" font-weight="700" text-anchor="start" class="ink">先对齐原位置，再分配收益</text>
+  <text x="932" y="37.8" font-size="17" font-weight="500" text-anchor="end" class="sub mono">w → a b</text>
+  <path d="M 24 63 H 936" fill="none" stroke-width="1" stroke-linecap="round" stroke-linejoin="round" class="line"/>
+  <text x="28" y="104.8" font-size="17" font-weight="600" text-anchor="start" class="sub">原位置</text>
+  <text x="28" y="191.8" font-size="17" font-weight="600" text-anchor="start" class="sub">展开后的块</text>
+  <text x="28" y="275.8" font-size="17" font-weight="600" text-anchor="start" class="sub">固定折扣</text>
+  <text x="28" y="327.8" font-size="17" font-weight="600" text-anchor="start" class="sub">重估折扣</text>
+  <text x="241" y="104.4" font-size="16" font-weight="500" text-anchor="end" class="sub">i = 0</text>
+  <rect x="259" y="79" width="60" height="40" rx="8" class="vb"/>
+  <text x="289" y="106.5" font-size="22" font-weight="700" text-anchor="middle" class="vi mono">w</text>
+  <rect x="176" y="153" width="226" height="69" rx="10" class="base"/>
+  <path d="M 289 121 C 289 140 230 134 230 162" fill="none" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="vl"/>
+  <path d="M 230 162 l -5 -7 m 5 7 l 5 -7" fill="none" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round" class="vl"/>
+  <rect x="206" y="170" width="48" height="36" rx="8" class="vb"/>
+  <text x="230" y="194.8" font-size="20" font-weight="700" text-anchor="middle" class="vi mono">a</text>
+  <path d="M 289 121 C 289 140 290 134 290 162" fill="none" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="vl"/>
+  <path d="M 290 162 l -5 -7 m 5 7 l 5 -7" fill="none" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round" class="vl"/>
+  <rect x="266" y="170" width="48" height="36" rx="8" class="vb"/>
+  <text x="290" y="194.8" font-size="20" font-weight="700" text-anchor="middle" class="vi mono">b</text>
+  <text x="359" y="193.4" font-size="16" font-weight="500" text-anchor="middle" class="sub mono">[0,2)</text>
+  <text x="289" y="252.8" font-size="17" font-weight="700" text-anchor="middle" class="vi">左端</text>
+  <text x="289" y="281.1" font-size="18" font-weight="600" text-anchor="middle" class="vi">A₀ − C₀</text>
+  <text x="507" y="104.4" font-size="16" font-weight="500" text-anchor="end" class="sub">i = 1</text>
+  <rect x="525" y="79" width="60" height="40" rx="8" class="tb"/>
+  <text x="555" y="106.5" font-size="22" font-weight="700" text-anchor="middle" class="te mono">x</text>
+  <rect x="442" y="153" width="226" height="69" rx="10" class="base"/>
+  <path d="M 555 121 C 555 140 526 134 526 162" fill="none" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="tl"/>
+  <path d="M 526 162 l -5 -7 m 5 7 l 5 -7" fill="none" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round" class="tl"/>
+  <rect x="502" y="170" width="48" height="36" rx="8" class="tb"/>
+  <text x="526" y="194.8" font-size="20" font-weight="700" text-anchor="middle" class="te mono">x</text>
+  <text x="597" y="193.4" font-size="16" font-weight="500" text-anchor="middle" class="sub mono">[2,3)</text>
+  <text x="555" y="252.8" font-size="17" font-weight="700" text-anchor="middle" class="te">右端</text>
+  <text x="555" y="281.1" font-size="18" font-weight="600" text-anchor="middle" class="te">(A₁ − H₁) + (H₁ − C₁)</text>
+  <text x="773" y="104.4" font-size="16" font-weight="500" text-anchor="end" class="sub">i = 2</text>
+  <rect x="791" y="79" width="60" height="40" rx="8" class="vb"/>
+  <text x="821" y="106.5" font-size="22" font-weight="700" text-anchor="middle" class="vi mono">w</text>
+  <rect x="708" y="153" width="226" height="69" rx="10" class="base"/>
+  <path d="M 821 121 C 821 140 762 134 762 162" fill="none" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="vl"/>
+  <path d="M 762 162 l -5 -7 m 5 7 l 5 -7" fill="none" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round" class="vl"/>
+  <rect x="738" y="170" width="48" height="36" rx="8" class="vb"/>
+  <text x="762" y="194.8" font-size="20" font-weight="700" text-anchor="middle" class="vi mono">a</text>
+  <path d="M 821 121 C 821 140 822 134 822 162" fill="none" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="vl"/>
+  <path d="M 822 162 l -5 -7 m 5 7 l 5 -7" fill="none" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round" class="vl"/>
+  <rect x="798" y="170" width="48" height="36" rx="8" class="vb"/>
+  <text x="822" y="194.8" font-size="20" font-weight="700" text-anchor="middle" class="vi mono">b</text>
+  <text x="891" y="193.4" font-size="16" font-weight="500" text-anchor="middle" class="sub mono">[3,5)</text>
+  <text x="821" y="252.8" font-size="17" font-weight="700" text-anchor="middle" class="vi">左端</text>
+  <text x="821" y="281.1" font-size="18" font-weight="600" text-anchor="middle" class="vi">A₂ − C₂</text>
+  <rect x="176" y="302" width="758" height="40" rx="8" class="ab"/>
+  <text x="289" y="328.1" font-size="18" font-weight="600" text-anchor="middle" class="am">C₀ − F₀</text>
+  <text x="555" y="328.1" font-size="18" font-weight="600" text-anchor="middle" class="am">C₁ − F₁</text>
+  <text x="821" y="328.1" font-size="18" font-weight="600" text-anchor="middle" class="am">C₂ − F₂</text>
+</svg>

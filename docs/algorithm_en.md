@@ -1,4 +1,4 @@
-[Home](../README_en.md) · [Guide](guide_en.md) · **Algorithm** · [Implementation](implementation_en.md) · [Benchmarks](benchmarks_en.md) · [Comparison](distinction_en.md) · [Changelog](CHANGELOG_en.md) · [Tests](../tests/README_en.md) &nbsp;|&nbsp; [中文](algorithm.md)
+[Home](../README_en.md) · [Guide](guide_en.md) · **Algorithm** · [Perturbation](perturbation_en.md) · [Implementation](implementation_en.md) · [Benchmarks](benchmarks_en.md) · [Comparison](distinction_en.md) · [Changelog](CHANGELOG_en.md) · [Tests](../tests/README_en.md) &nbsp;|&nbsp; [中文](algorithm.md)
 
 # Algorithm & Mathematical Principles of any-gram
 
@@ -457,69 +457,9 @@ Both endpoints are clean and continuous:
 
 ## 6. Deletion perturbation
 
-In vocabulary optimization (such as high-order BytePiece pruning) and sequence compression, a central query is: how much does the document-level LOO $`n`$-gram NLL change if a token $`w`$ is replaced everywhere by a length-$`k`$ ($`k \ge 2`$) sequence $`\mathbf{a} = (a_0, a_1, \dots, a_{k-1})`$? Rebuilding the suffix automaton $`|V|`$ times is intractable; reusing the existing SAM and Section 5's LOO deduction, a single pass evaluates the first-order perturbation for all candidates simultaneously.
+`score_delete_words()` estimates how many bits a corpus would save by splitting every original occurrence of a token. Each candidate starts from the same segmentation. The left side scores the blocks replacing the source; the right side covers all other positions, including count effects in other documents. The estimated change in loss is `-(left_gain + right_gain)`.
 
-### 6.1 Local First-Order Decomposition
-
-Replacing every occurrence of $`w`$ with $`(a_0, \dots, a_{k-1})`$ decomposes the NLL change into the occurrences of $`w`$ themselves (left) plus the immediately following context window (right):
-
-$$
-\Delta \widehat{\mathcal{L}}_n^{\mathrm{del}}\big(w \to (a_0, \dots, a_{k-1})\big) = -\big(\Delta_{\mathrm{left}}(w) + \Delta_{\mathrm{right}}(w)\big)
-$$
-
-Smaller deletion loss favors splitting. Per-position scoring uses the document exclusions in Section 5. The active vocabulary in the predecessor overlap estimate also excludes types unique to that document. Candidates are evaluated individually; batch deletions, resegmentation and re-estimation of discounts can introduce additional changes.
-
-### 6.2 Left Side: $`k`$-Step Conditional Prediction & Probability Conservation
-
-At an occurrence $`e`$ of $`w`$ in document $`d`$ with history $`h = A_{d, \lt e}`$ and baseline loss $`b_d(e) = -\log_2 \hat{P}_n^{(-d)}(w \mid h)`$, the split predicts $`a_0, a_1, \dots, a_{k-1}`$ sequentially:
-
-$$
-\Delta_{\mathrm{left}}\big|_{(d,e)} = b_d(e) - \sum_{j=0}^{k-1} \Big(-\log_2 \widetilde{P}_n^{(-d)}\big(a_j \mid h \cdot p_j\big)\Big), \qquad p_j = a_0 \cdots a_{j-1}
-$$
-
-- **$`n = 1`$ or document start ($`j = 0`$ and $`e = 0`$)** uses exact empirical 1st-order probabilities:
-
-$$
-\widetilde{P}_{\mathrm{emp}}(a_j) = \frac{c(a_j) + m_j c(w) + \varepsilon}{N + (k - 1)\thinspace c(w) + \varepsilon V}, \qquad m_j = \sum_{i=0}^{k-1} \mathbb{1}[a_i = a_j]
-$$
-
-#### Finite-order top layer: raw counts
-
-Let $`m = n - 1`$. After following $`p_j`$, walk up suffix links until $`L_{\min}(u) \lt m \le L_{\max}(u)`$. Write $`(C, c_{\mathrm{tgt}}, \mathrm{sd})`$ for the effective count, target follower count, and discount sum after the leave-one-out deduction.
-
-- **$`j = 0`$ (context $`s`$, length $`n - 1`$)** — occurrences of $`s \cdot a_0`$ and $`s \cdot w`$ are disjoint and $`w`$ converts to $`a_0`$, conserving the denominator exactly: $`C'(s) = C(s)`$, $`c'(s, a_0) = c(s, a_0) + c(s, w)`$. The discount sum becomes
-
-$$
-\mathrm{sd}'(s) = \mathrm{sd}(s) - D_n(c(s, a_0)) - D_n(c(s, w)) + D_n(c'(s, a_0))
-$$
-
-- **$`j \ge 1`$ (context $`s \cdot p_j`$, length $`n - 1`$**, including $`n - 1 \lt j`$ falling inside $`p_j`$) — each $`s \cdot w`$ creates a new $`s \cdot p_j`$ followed by $`a_j`$: $`C'(s \cdot p_j) = C(s \cdot p_j) + c(s, w)`$, $`c'(s \cdot p_j, a_j) = c(s \cdot p_j, a_j) + c(s, w)`$. The discount sum becomes
-
-$$
-\mathrm{sd}' = \mathrm{sd} - D_n(c(s \cdot p_j, a_j)) + D_n(c'(s \cdot p_j, a_j))
-$$
-
-#### Backoff layers: continuation counts and hypergeometric overlap
-
-When merging two left-neighbor sets of sizes $`c_1, c_2`$ inside a parent context with left-neighbor bound $`L_{\mathrm{par}}`$ ($`c^\ast(s)`$ for non-empty $`s`$, or active vocabulary size $`V_{\mathrm{active}}`$ for $`s = \varepsilon`$), overlap is estimated by
-
-$$
-c_{\cap} = \mathrm{round}\left(\frac{c_1 c_2}{\max(L_{\mathrm{par}},\thinspace c_1,\thinspace c_2,\thinspace 1)}\right) \in [0,\thinspace \min(c_1, c_2)]
-$$
-
-- **$`j = 0`$ (merging outgoing edges $`a_0`$ and $`w`$)** — $`c^{\ast\prime}(s\cdot a_0) = c_a + c_w - c_{\cap}`$, $`T'(s) = T(s) - c_{\cap}`$, and $`\mathrm{sd}' = \mathrm{sd} - D(c_a) - D(c_w) + D(c^{\ast\prime})`$, preserving exact local normalization; on non-maximal telescoping intervals ($`L_{\mathrm{par}} = 1`$), effective degree decrements by $`1`$ when both $`a_0`$ and $`w`$ are alive;
-- **$`j \ge 1`$ (adding continuation $`a_j`$ to $`s \cdot p_j`$)** — $`c^{\ast\prime}(s\cdot p_j\cdot a_j) = c_{pa} + c_w - c_{\cap}`$, $`T'(s\cdot p_j) = T(s\cdot p_j) + c_w - c_{\cap}`$, and $`\mathrm{sd}' = \mathrm{sd} - D(c_{pa}) + D(c^{\ast\prime})`$; for proper suffixes $`a_{j-m}\cdots a_{j-1}`$ inside $`p_j`$ ($`1 \le m \lt j`$, present when $`k \ge 3`$), the left neighbor is fixed at $`a_{j-m-1}`$, so $`c_w = 1`$ and $`c_{\cap} \in \{0, 1\}`$ is decided exactly by querying $`a_{j-m-1}\cdots a_j`$ in the SAM;
-- **1st-order continuation base ($`m = 0`$)** — for $`j = 0`$, $`c_1' = c^\ast(a_0) + c^\ast(w) - c_{\cap,0}`$ and $`\mathrm{tc}_1' = \mathrm{tc}_1 - c_{\cap,0}`$; for $`j \ge 1`$, $`c_1' = c^\ast(a_j) + 1`$ and $`\mathrm{tc}_1' = \mathrm{tc}_1 + 1`$ whenever 2-gram $`(a_{j-1}, a_j)`$ is unseen in the original stream.
-
-### 6.3 Right Side: Strictly Ordered $`(k - 1)`$-Layer Backoff-Bridge Restoration
-
-For the $`t`$-th token $`z_t = A_{d, e+1+t}`$ after $`w`$ (intervening tokens $`R_t = r_0 \cdots r_{t-1}`$; horizon $`t \lt n - 1`$ for finite $`n`$, $`t \lt 8`$ for $`\infty`$), the context changes from $`h \cdot w \cdot R_t`$ to $`h \cdot a_0 \cdots a_{k-1} \cdot R_t`$ with shift $`\mathrm{shift} = k - 1`$. To compose backoff operators in strictly decreasing context length, the walk splits into three segments:
-
-1. **Upper segment (pre-deletion length $`l \ge t + 1`$, containing $`w`$)** — non-maximal telescoping intervals and unique leaves shift to length $`l + \mathrm{shift}`$ with discounts $`\hat{D}_{l+1+\mathrm{shift}}`$, while maximal repeated-state layers retain their stored native $`\hat{D}_{l+1}`$ and $`\gamma_{l+1}`$ (preserving exact local normalization). Any state straddling $`t`$ ($`L_{\min}(v) \lt t \lt l`$) processes only $`[t + 1,\, l]`$ and pauses at $`l = t`$, preserving state $`v`$ for the lower segment;
-2. **Middle segment ($`k - 1`$ restored bridge layers, lengths $`m = t + \mathrm{shift}`$ down to $`t + 1`$)** — for each suffix $`a_{k-j}\cdots a_{k-1} \cdot R_t`$ ($`j = \mathrm{shift}, \dots, 1`$), the bridge context is located in the SAM under LOO rules and injected with the LOO surviving follower count $`d_w`$ of $`w \cdot R_t`$ (each follower gains fixed left neighbor $`a_{k-j-1}`$, adding $`d_w`$ to the denominator and $`+1`$ to the numerator if $`w \cdot R_t \cdot z_t`$ survives; when $`m = n - 1`$ is the finite-order top layer, raw counts and top discount sums are merged instead);
-3. **Lower segment (pre-deletion length $`l \le t`$, excluding $`w`$)** — resumes from $`(v, l)`$ down through $`[1,\, t]`$ to the 1st-order continuation base with unchanged lengths and discounts.
-
-Lookahead stops only when the pre-deletion cursor no longer contains $`w`$ ($`l \le t`$) **and** all $`k - 1`$ bridge contexts have mismatched, ensuring rare or single-document words still receive accurate bridge restoration.
+For uncached unigrams on the training corpus, the result is exact at fixed vocabulary size. Higher orders update local rows and restore at most eight downstream positions per occurrence. See [Deletion perturbations](perturbation_en.md) for a worked example, the [refit reference](perturbation_en.md#2-position-aligned-refitting), and [how to extend the model](perturbation_en.md#7-implementing-a-perturbation-for-a-new-feature).
 
 ## 7. Online Document Cache (`cache`)
 
@@ -557,28 +497,7 @@ $$
 
 ### 7.3 How does splitting a token affect the cache?
 
-As in Section 6, replace each $`w`$ with $`(a_0, \dots, a_{k-1})`$, adding $`s = k - 1`$ tokens per occurrence. Beyond the replacement and its immediate context, later predictions see different token counts and prefix lengths.
-
-Each update in Section 7.2 is affine in the previous prediction. If position $`i`$ matches $`m_i`$ nodes, their composition is
-
-$$
-\begin{aligned}
-P_{\mathrm{final},i} &= R_{\mathrm{trie},i} + p_{\mathrm{trie},i} P^{(1)}_i \\
-p_{\mathrm{trie},i} &= \prod_{j=1}^{m_i} \frac{U_{u_j}}{U_{u_j} + f_j(Z_{u_j}-U_{u_j}/2)}
-\end{aligned}
-$$
-
-The intercept collects direct contributions from the nodes. The product tells us how much of a change in the token-frequency layer reaches the output. `score_delete_words(..., cache=True)` uses this to estimate four effects:
-
-1. **Left replacement ($`x_i = w`$)** — mixes each sub-step's perturbed $`(\tilde{P}_{\mathrm{AG}}, \tilde{b}_j)`$ from Section 6.2 with exact updated order-1 counts $`(c'_{i,j}, t'_{i,j}, U'_{i,j})`$, then walks the perturbed local suffix trie: $`j = 0`$ merges followers of $`w`$ and $`a_0`$, while $`j \ge 1`$ injects the internal transitions created by earlier splits of $`w`$ ($`c_i(w)`$ at depths $`\le j`$, and the original trie count $`c_h(w)`$ at depths $`\gt j`$);
-2. **Right dual backoff bridge ($`q = i + 1 + t`$)** — maps the restored global SAM bridge from Section 6.3 + `tail_prod` through $`R_{\mathrm{trie},q} + p_{\mathrm{trie},q} P^{(1)}_r`$, while inline in the forward pass (exact causal trie state) inserting the $`k - 1`$ new local bridge layers $`(a_{k-m}\cdots a_{k-1} R_t)`$ between $`(R_{\mathrm{lo}}, p_{\mathrm{lo}})`$ and $`(R_{\mathrm{hi}}, p_{\mathrm{hi}})`$ with zero double-counting;
-3. **Subword hit gain** — keep the suffix gates from the original scan and write $`B_q=U_q+b_q(q-U_q/2)`$ for the frequency-layer denominator. When splitting increases the prefix count of $`x_q`$ from $`c`$ to $`c+\Delta`$, where $`\Delta=\mathrm{mult}(w,x_q)c_q(w)`$, the hit gain is
-
-$$
-\log_2\left(1+\frac{p_{\mathrm{trie},q} b_q [a(c+\Delta)-a(c)]}{B_q P_{\mathrm{final},q}}\right)
-$$
-
-4. **Prefix-length dilution loss** — with $`g_q^{(Z)} = \frac{p_{\mathrm{trie},q} b_q P^{(1)}_q}{B_q P_{\mathrm{final},q} \ln 2}`$, one backward suffix sum yields $`s \sum_{q \gt i} g_q^{(Z)}`$ (canceling self-occurrences of $`w`$).
+A split changes both global probability and the backoff mass used for gating. Replay the edited suffix path with the new pair, then account for changes in document hits and prefix length. For the finite differences, backward length sum and interaction checks, see [Deletion perturbations §6](perturbation_en.md#6-online-document-cache).
 
 Before half-count discounting, replacing and refitting separately for 30 candidates on 1,500 mixed-domain documents gave the following Pearson correlations. They measure agreement with refitting, not exact equality.
 

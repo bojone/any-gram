@@ -1,4 +1,4 @@
-[Home](../README_en.md) · [Guide](guide_en.md) · [Algorithm](algorithm_en.md) · **Implementation** · [Benchmarks](benchmarks_en.md) · [Comparison](distinction_en.md) · [Changelog](CHANGELOG_en.md) · [Tests](../tests/README_en.md) &nbsp;|&nbsp; [中文](implementation.md)
+[Home](../README_en.md) · [Guide](guide_en.md) · [Algorithm](algorithm_en.md) · [Perturbation](perturbation_en.md) · **Implementation** · [Benchmarks](benchmarks_en.md) · [Comparison](distinction_en.md) · [Changelog](CHANGELOG_en.md) · [Tests](../tests/README_en.md) &nbsp;|&nbsp; [中文](implementation.md)
 
 # Implementation Walkthrough
 
@@ -120,7 +120,7 @@ At each document boundary, `PrefixCache::reset()` clears counts and reuses the a
 | Distribution and generation | `mix_probs` | Combine scale factors in reverse and add local counts to the vocabulary distribution. |
 | Deletion perturbation | `query_only` / `update_only` | Separate queries from updates so candidates share the same prefix. |
 
-The C entry points are `ag_score_cache`, `ag_next_probs_cache`, `ag_generate_cache`, and `ag_score_delete_words_cache`. See [Algorithm §7](algorithm_en.md#7-online-document-cache-cache).
+The C entry points are `ag_score_cache`, `ag_next_probs_cache`, `ag_generate_cache`, and `ag_score_delete_words_cache`. See [Algorithm §7](algorithm_en.md#7-online-document-cache-cache) and the [perturbation implementation checklist](perturbation_en.md#7-implementing-a-perturbation-for-a-new-feature).
 
 ## 5. Single-File Binary Format (`ANYGRAM1`) & Zero-Copy `mmap`
 
@@ -163,7 +163,8 @@ An `.agm` file consists of a **64-byte fixed header** followed by **27 length-pr
 - **Parallel I/O (`write_blobs_parallel`)**: On POSIX, pre-sizes via `ftruncate` and writes 32 MiB chunks across up to 16 `pwrite` threads; on Linux, pipelines 128 MiB writeback windows via `sync_file_range` + `posix_fadvise(POSIX_FADV_DONTNEED)` to bound dirty pages on 100 GB+ files.
 - **Load validation (`load()`)**: Strictly verifies magic `ANYGRAM1`, header parameter bounds, exact blob lengths, exact EOF, valid per-row discount bounds in `D_cont`, and exact match between the tail row of `D_cont` and `D_glob`.
 - **`unpack=True`, `fit(..., compact=False)` & re-save**: `unpack()` expands `S_rep` in parallel into cache-line-aligned `FlatNode` structs + 8-byte edges + owned `corpus / p_emp / p1 / D_cont`, releasing all compact containers and closing `mmap`; `fit(..., compact=False)` (C API `ag_fit_trainer`) fuses `FlatNode` population directly into the backoff pass and immediately frees build-time arrays, skipping `tot_cs / gamma_cont` and compact/unpack roundtrips. A subsequent `save()` compacts directly from `FlatNode` in place into the standard `ANYGRAM1` layout with zero full-table copy.
-- **General $`k \ge 2`$ deletion perturbation (`score_delete_words_impl`)**: Reuses shared `detect_own_corpus` (parallel first-token bucketing + neighbor-LCP `doc_leaf_from`), compile-time-gated `score_step<Compact, LOO, RecordTail>` exact tail folding `tail_p` and shift-1 right-side upper-segment cache `Up1Slot` (zero instructions in standard scoring when `RecordTail=false`; covers `order='inf'` and `2..9`, sparsely populated via `up_lim` to eliminate repeated downstream upper walks), and precomputed candidate suffix states `suf_dst`. Left $`k`$-step conditional predictions (`del_score_step`, with cross-step `AncCache` caching `cw / par_cs`, precomputed `pair_dst`, `clamp_len`, exact finite-order raw-count top layers, and overlap estimation `est_cap`) run inline in the forward pass, followed by $`(k - 1)`$-layer right backoff-bridge restoration (`del_bridge_layer` advances bridge cursors in place from the same transition lookup, eliminating duplicate `extend_exact` calls); non-standard finite-order top nodes with degree $`\ge 16`$ cache raw discount sums lazily per worker (bounded) with exact LOO deduction.
+- **Deletion perturbation (`score_delete_words_impl`)**: Reuse `detect_own_corpus` and document-level LOO. For uncached unigrams, `UnigramDeletion` pools folds by excluded count and corrects only folds containing the source. Other paths scan by target position: score effects of earlier replacements on this target, predict each sub-step of the current splits with `del_score_step`, then update the document cache.
+- **Right-side workspace**: `score_step<Compact, LOO, RecordTail>` keeps lower-segment probabilities and backoff masses only for the current target. Two-piece splits at orders 2 through 9 and infinity reuse the upper segment from `Up1Slot` and the transition lookup from `del_bridge_layer`. Other cases use `del_score_restored` for the upper and middle segments. `windows` stores candidate cursors in an eight-slot ring by source position. `pending` records offsets within slots so that several splits of the same source can grow the cursor array safely. With caching enabled, replay `PrefixCache::bridge` with the new backoff mass before `update_only` and retain one `double` per position (`gZ_at`) for the backward length sum.
 
 ## 6. Python Front End & Input Validation (`core.py`)
 
@@ -227,4 +228,4 @@ On 900M (100k, 2.8 GB model ≫ LLC), single-thread `unpack=True` reaches **16.9
 | 10 GB / 50k (Tier 0 fit, 64T) | `47.0 min` → **1.4 min** (33.7×) | `389.9 GB` → **76.2 GB** (-80%) | `0.000e+00` |
 | 30 GB / 20k (Tier 2 fit, 64T) | `251.7 min` → **5.3 min** (47.2×) | `1,255.5 GB` → **267.3 GB** (-79%) | `0.000e+00` |
 
-The single-file C++17 core totals **4,918 lines** (~3,832 lines for the core build/scoring/LOO/cache engine plus ~1,086 lines for the perturbation engine).
+The single-file C++17 core totals about **5,100 lines**, including about 1,200 lines for deletion perturbations.

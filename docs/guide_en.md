@@ -1,4 +1,4 @@
-[Home](../README_en.md) · **Guide** · [Algorithm](algorithm_en.md) · [Implementation](implementation_en.md) · [Benchmarks](benchmarks_en.md) · [Comparison](distinction_en.md) · [Changelog](CHANGELOG_en.md) · [Tests](../tests/README_en.md) &nbsp;|&nbsp; [中文](guide.md)
+[Home](../README_en.md) · **Guide** · [Algorithm](algorithm_en.md) · [Perturbation](perturbation_en.md) · [Implementation](implementation_en.md) · [Benchmarks](benchmarks_en.md) · [Comparison](distinction_en.md) · [Changelog](CHANGELOG_en.md) · [Tests](../tests/README_en.md) &nbsp;|&nbsp; [中文](guide.md)
 
 # User Guide & API Reference
 
@@ -166,6 +166,8 @@ delete_loss = -(left + right)
 ```
 
 `splits` also accepts a two-dimensional array of ID triples. Smaller losses favor splitting. This method defaults to `loo=1.0`. Both deletion scoring and leave-one-out require a model fitted with `order >= 2` or `'inf'`.
+
+Each candidate is evaluated independently. `left` and `right` are total gains in bits, and `counts` counts source occurrences. See [Deletion perturbations](perturbation_en.md) for a hand calculation and a check against refitting.
 
 ### Zero-copy input for large corpora
 

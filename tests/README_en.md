@@ -1,4 +1,4 @@
-[Home](../README_en.md) · [Guide](../docs/guide_en.md) · [Algorithm](../docs/algorithm_en.md) · [Implementation](../docs/implementation_en.md) · [Benchmarks](../docs/benchmarks_en.md) · [Comparison](../docs/distinction_en.md) · [Changelog](../docs/CHANGELOG_en.md) · **Tests** &nbsp;|&nbsp; [中文](README.md)
+[Home](../README_en.md) · [Guide](../docs/guide_en.md) · [Algorithm](../docs/algorithm_en.md) · [Perturbation](../docs/perturbation_en.md) · [Implementation](../docs/implementation_en.md) · [Benchmarks](../docs/benchmarks_en.md) · [Comparison](../docs/distinction_en.md) · [Changelog](../docs/CHANGELOG_en.md) · **Tests** &nbsp;|&nbsp; [中文](README.md)
 
 # Test Suite
 
@@ -15,6 +15,25 @@ mkdir -p build
 g++ -O2 -std=c++17 -pthread tests/test_core.cpp -o build/test_core
 ./build/test_core
 ```
+
+## Acceptance criteria for deletion perturbations
+
+1. **Local recursion**: check row normalization and compare probability and backoff mass individually. Cover the finite top, unbounded order, LOO, duplicate and empty documents, recurrent sources across window boundaries and multi-piece splits. `local_left_step`, `local_right_step` and `cache_right_terms` in `test_any_gram.py` use explicit follower tables. For a new approximation, specify what stays fixed, what changes and an example distinguishing the formulas.
+2. **Single split**: on small corpora, use `reference_deletion` to separate history, counts and discounts ([Perturbation §2](../docs/perturbation_en.md#2-position-aligned-refitting)). On real data, `eval_deletion.py` first scores a batch, then samples observed candidates and refits after each independent global substitution. Preserve vocabulary size, IDs, document boundaries and `loo=1`. Re-estimate global discounts at every refit.
+3. **Training and held-out evaluation**: record actual segmentation and batch selection per round. Compare timings at equal thread counts, final vocabulary size, bytes/token and independent held-out BPB. Report uncached and cached scores separately.
+
+Save one round's token stream, internal vocabulary size (including unused IDs) and candidates as `snapshot.json`, for example:
+
+```json
+{"docs":[[4,4,1],[],[0,1,0,1,1],[1,3,1,3]],"vocab_size":6,"splits":[[4,[0,1]],[1,[3,0]]]}
+```
+
+```bash
+python3 tests/eval_deletion.py snapshot.json --order inf --sample 32 --seed 42 --details
+python3 tests/eval_deletion.py snapshot.json --order inf --sample 32 --seed 42 --cache
+```
+
+`perturbation_seconds` times one perturbation call on all candidates. `rows` gives total gains in bits by input index, with `refit_left` and `refit_right` aligned to original positions. `mae_bits_per_occurrence` divides each absolute error by the source count before averaging uniformly over sampled candidates. `false_deletes` and `missed_deletes` use BytePiece's unconstrained test: total gain times $`10^6`$ must reach $`0.5`$. Keep input order and seed fixed for paired comparisons.
 
 ## Coverage
 

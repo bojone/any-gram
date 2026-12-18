@@ -13,6 +13,7 @@
 <p align="center">
   <a href="https://github.com/bojone/any-gram/blob/main/docs/guide.md">使用指南</a> ·
   <a href="https://github.com/bojone/any-gram/blob/main/docs/algorithm.md">算法原理</a> ·
+  <a href="https://github.com/bojone/any-gram/blob/main/docs/perturbation.md">删词微扰</a> ·
   <a href="https://github.com/bojone/any-gram/blob/main/docs/implementation.md">代码实现</a> ·
   <a href="https://github.com/bojone/any-gram/blob/main/docs/benchmarks.md">性能基准</a> &emsp; &emsp;
   <a href="https://github.com/bojone/any-gram/blob/main/docs/distinction.md">引擎对比</a> ·

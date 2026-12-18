@@ -1,4 +1,4 @@
-[首页](../README.md) · [指南](guide.md) · [原理](algorithm.md) · [实现](implementation.md) · [基准](benchmarks.md) · **对比** · [日志](CHANGELOG.md) · [测试](../tests/README.md) &nbsp;|&nbsp; [English](distinction_en.md)
+[首页](../README.md) · [指南](guide.md) · [原理](algorithm.md) · [微扰](perturbation.md) · [实现](implementation.md) · [基准](benchmarks.md) · **对比** · [日志](CHANGELOG.md) · [测试](../tests/README.md) &nbsp;|&nbsp; [English](distinction_en.md)
 
 # 引擎对比与选型
 

@@ -13,6 +13,7 @@
 <p align="center">
   <a href="https://github.com/bojone/any-gram/blob/main/docs/guide_en.md">Guide</a> ·
   <a href="https://github.com/bojone/any-gram/blob/main/docs/algorithm_en.md">Algorithm</a> ·
+  <a href="https://github.com/bojone/any-gram/blob/main/docs/perturbation_en.md">Perturbation</a> ·
   <a href="https://github.com/bojone/any-gram/blob/main/docs/implementation_en.md">Code</a> ·
   <a href="https://github.com/bojone/any-gram/blob/main/docs/benchmarks_en.md">Benchmarks</a> &emsp; &emsp;
   <a href="https://github.com/bojone/any-gram/blob/main/docs/distinction_en.md">Comparison</a> ·

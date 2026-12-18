@@ -1,4 +1,4 @@
-[首页](../README.md) · [指南](guide.md) · **原理** · [实现](implementation.md) · [基准](benchmarks.md) · [对比](distinction.md) · [日志](CHANGELOG.md) · [测试](../tests/README.md) &nbsp;|&nbsp; [English](algorithm_en.md)
+[首页](../README.md) · [指南](guide.md) · **原理** · [微扰](perturbation.md) · [实现](implementation.md) · [基准](benchmarks.md) · [对比](distinction.md) · [日志](CHANGELOG.md) · [测试](../tests/README.md) &nbsp;|&nbsp; [English](algorithm_en.md)
 
 # any-gram 的算法与数学原理
 
@@ -470,69 +470,9 @@ $$
 
 ## 6. 删词微扰
 
-在词表优化（如高阶 BytePiece 剪枝）或序列压缩研究中，核心问题是：如果将语料中某个 token $`w`$ 全局替换为长度为 $`k \ge 2`$ 的替代序列 $`\mathbf{a} = (a_0, a_1, \dots, a_{k-1})`$，文档级 LOO 的 $`n`$ 阶总比特损失会改变多少？逐词重建 $`|V|`$ 次后缀自动机显然不可行；借助已有 SAM 与第 5 节的 LOO 扣减机制，可在单遍扫描内算出全部候选词的一阶微扰。
+`score_delete_words()` 估计把某个词的所有原始出现拆开后，整份语料能省多少 bit。每个候选从同一份分词出发。左端给替换源词的各个块打分，右端对应其余位置，也包括其他文档里的计数影响。估计的损失增量为 `-(left_gain + right_gain)`。
 
-### 6.1 局部一阶分解
-
-将语料中所有 $`w`$ 替换为 $`(a_0, \dots, a_{k-1})`$ 后的总比特增量近似分解为 $`w`$ 自身位置（左端）与紧随其后受影响的上下文窗口（右端）之和：
-
-$$
-\Delta \widehat{\mathcal{L}}_n^{\mathrm{del}}\big(w \to (a_0, \dots, a_{k-1})\big) = -\big(\Delta_{\mathrm{left}}(w) + \Delta_{\mathrm{right}}(w)\big)
-$$
-
-删除损失越小，预期拆词越有利。逐位置打分沿用第 5 节的文档扣减；估计左邻集合交集时，活跃词数也扣除仅在该文档出现的词。每个候选独立估计，批量删词、重新分词及重估折扣还会产生额外变化。
-
-### 6.2 左端：$`k`$ 步条件预测与计数守恒
-
-在文档 $`d`$ 中 $`w`$ 的某次出现位置 $`e`$（左文 $`h = A_{d, \lt e}`$），原 LOO 损失为 $`b_d(e) = -\log_2 \hat{P}_n^{(-d)}(w \mid h)`$；替换后需依次预测 $`a_0, a_1, \dots, a_{k-1}`$：
-
-$$
-\Delta_{\mathrm{left}}\big|_{(d,e)} = b_d(e) - \sum_{j=0}^{k-1} \Big(-\log_2 \widetilde{P}_n^{(-d)}\big(a_j \mid h \cdot p_j\big)\Big), \qquad p_j = a_0 \cdots a_{j-1}
-$$
-
-- **$`n = 1`$ 或文档首词（$`j = 0`$ 且 $`e = 0`$）**：直接使用经验 1 阶概率
-
-$$
-\widetilde{P}_{\mathrm{emp}}(a_j) = \frac{c(a_j) + m_j c(w) + \varepsilon}{N + (k - 1)\thinspace c(w) + \varepsilon V}, \qquad m_j = \sum_{i=0}^{k-1} \mathbb{1}[a_i = a_j]
-$$
-
-#### 有限阶顶层：原始频次
-
-令 $`m = n - 1`$。沿 $`p_j`$ 转移后，沿后缀链接回退到满足 $`L_{\min}(u) \lt m \le L_{\max}(u)`$ 的状态。记其留一后的有效频次、目标后继频次和折扣和为 $`(C, c_{\mathrm{tgt}}, \mathrm{sd})`$。
-
-- **$`j = 0`$（上下文 $`s`$，长度 $`n - 1`$）**：原流中 $`s \cdot a_0`$ 与 $`s \cdot w`$ 互斥且 $`w`$ 全部转为 $`a_0`$，分母严格守恒、分子严格相加：$`C'(s) = C(s)`$，$`c'(s, a_0) = c(s, a_0) + c(s, w)`$。折扣和更新为
-
-$$
-\mathrm{sd}'(s) = \mathrm{sd}(s) - D_n(c(s, a_0)) - D_n(c(s, w)) + D_n(c'(s, a_0))
-$$
-
-- **$`j \ge 1`$（上下文 $`s \cdot p_j`$，长度 $`n - 1`$，含 $`n - 1 \lt j`$ 时完全落在 $`p_j`$ 内部的情形）**：每次 $`s \cdot w`$ 都在新流中生成一次新的 $`s \cdot p_j`$ 且后继为 $`a_j`$：$`C'(s \cdot p_j) = C(s \cdot p_j) + c(s, w)`$，$`c'(s \cdot p_j, a_j) = c(s \cdot p_j, a_j) + c(s, w)`$。折扣和更新为
-
-$$
-\mathrm{sd}' = \mathrm{sd} - D_n(c(s \cdot p_j, a_j)) + D_n(c'(s \cdot p_j, a_j))
-$$
-
-#### 回退层：续接计数与超几何交集估计
-
-合并两支左邻集合（大小分别为 $`c_1, c_2`$，父上下文左邻上界为 $`L_{\mathrm{par}}`$：非空 $`s`$ 取 $`c^\ast(s)`$，$`s = \varepsilon`$ 取活跃词表大小 $`V_{\mathrm{active}}`$）时，用超几何交集期望估计重合左邻数
-
-$$
-c_{\cap} = \mathrm{round}\left(\frac{c_1 c_2}{\max(L_{\mathrm{par}},\thinspace c_1,\thinspace c_2,\thinspace 1)}\right) \in [0,\thinspace \min(c_1, c_2)]
-$$
-
-- **$`j = 0`$（合并出边 $`a_0`$ 与 $`w`$）**：$`c^{\ast\prime}(s\cdot a_0) = c_a + c_w - c_{\cap}`$，总分母同步扣减重叠 $`T'(s) = T(s) - c_{\cap}`$，折扣和同步变为 $`\mathrm{sd}' = \mathrm{sd} - D(c_a) - D(c_w) + D(c^{\ast\prime})`$，严格保持局部概率和为 $`1`$；在非最长望远镜区间内（$`L_{\mathrm{par}} = 1`$），若 $`a_0`$ 与 $`w`$ 均存活则有效出度减 $`1`$；
-- **$`j \ge 1`$（上下文 $`s \cdot p_j`$ 新增后继 $`a_j`$）**：$`c^{\ast\prime}(s\cdot p_j\cdot a_j) = c_{pa} + c_w - c_{\cap}`$，分母 $`T'(s\cdot p_j) = T(s\cdot p_j) + c_w - c_{\cap}`$，$`\mathrm{sd}' = \mathrm{sd} - D(c_{pa}) + D(c^{\ast\prime})`$；当上下文为 $`p_j`$ 的内部真后缀 $`a_{j-m}\cdots a_{j-1}`$（$`1 \le m \lt j`$，仅 $`k \ge 3`$ 存在）时，其左邻固定为 $`a_{j-m-1}`$，故 $`c_w = 1`$ 且重合指示 $`c_{\cap} \in \{0, 1\}`$ 通过查询原 SAM 是否已含 $`a_{j-m-1}\cdots a_j`$ 精确判定；
-- **1 阶续接基底（$`m = 0`$）**：$`j = 0`$ 时 $`c_1' = c^\ast(a_0) + c^\ast(w) - c_{\cap,0}`$、$`\mathrm{tc}_1' = \mathrm{tc}_1 - c_{\cap,0}`$；$`j \ge 1`$ 时若原流不含 2-gram $`(a_{j-1}, a_j)`$，则 $`c_1' = c^\ast(a_j) + 1`$、$`\mathrm{tc}_1' = \mathrm{tc}_1 + 1`$。
-
-### 6.3 右端：$`k - 1`$ 层回退桥的严格顺序恢复
-
-考察 $`w`$ 之后第 $`t`$ 个 token $`z_t = A_{d, e+1+t}`$（中间序列 $`R_t = r_0 \cdots r_{t-1}`$，有限阶前瞻上限 $`t \lt n - 1`$，无穷阶上限 $`t \lt 8`$）。替换后左文从 $`h \cdot w \cdot R_t`$ 变为 $`h \cdot a_0 \cdots a_{k-1} \cdot R_t`$，令平移量 $`\mathrm{shift} = k - 1`$。为保证回退权重严格按上下文长度递减复合，微扰将原游标与桥层划分为三段依次插值：
-
-1. **上段（原后缀长度 $`l \ge t + 1`$，含 $`w`$）**：非最长望远镜区间与唯一叶子长度平移为 $`l + \mathrm{shift}`$ 并使用平移折扣 $`\hat{D}_{l+1+\mathrm{shift}}`$，重复态最长串层沿用预存原生 $`\hat{D}_{l+1}`$ 与 $`\gamma_{l+1}`$（保持局部概率和严格为 $`1`$）。若某重复状态跨越边界 $`t`$（$`L_{\min}(v) \lt t \lt l`$），本段仅处理 $`[t + 1,\, l]`$ 并停在 $`l = t`$，保留状态 $`v`$ 交由下段续走；
-2. **中段（$`k - 1`$ 个恢复桥层，长度 $`m = t + \mathrm{shift}`$ 降至 $`t + 1`$）**：对每个后缀 $`a_{k-j}\cdots a_{k-1} \cdot R_t`$（$`j = \mathrm{shift}, \dots, 1`$），在原 SAM 中按 LOO 规则定位该桥层上下文，并注入来自 $`w \cdot R_t`$ 的 LOO 存活后继数 $`d_w`$（替换后每条存活后继获得固定左邻 $`a_{k-j-1}`$，故分母增量为 $`d_w`$，若 $`w \cdot R_t \cdot z_t`$ 存活则分子加 $`1`$；若桥层恰为有限阶顶层 $`m = n - 1`$，则改为合并两者原始频次与顶层折扣和）；
-3. **下段（原后缀长度 $`l \le t`$，不含 $`w`$）**：从上段停下的 $`(v, l)`$ 接着走完 $`[1,\, t]`$ 直至 1 阶续接基底，长度与折扣保持不变。
-
-当原游标不再包含 $`w`$（$`l \le t`$）**且**全部 $`k - 1`$ 个桥层上下文均已失配时停止前瞻，既保持早停效率，又确保低频或单篇独占词 $`w`$ 仍能准确获得桥层恢复收益。
+在训练语料上固定词表大小时，普通一阶可以精确求解。高阶采用局部行更新，每次出现最多恢复后面八个位置的上下文。详见[删词微扰专篇](perturbation.md)，包括手算例子、[逐位置重训基准](perturbation.md#2-逐位置重训基准)和[新特性的实现步骤](perturbation.md#7-给新特性实现微扰)。
 
 ## 7. 在线文档缓存（`cache`）
 
@@ -570,28 +510,7 @@ $$
 
 ### 7.3 删词后，缓存如何变化？
 
-沿用第 6 节的替换规则，将每个 $`w`$ 拆为 $`(a_0, \dots, a_{k-1})`$，每次替换使序列增加 $`s = k - 1`$ 个词。除了替换位置和紧随其后的上下文，后文读到的词频与前文长度也会改变。
-
-第 7.2 节的每次更新都是关于上一层预测的仿射变换。设位置 $`i`$ 匹配到 $`m_i`$ 个节点，将这些变换复合：
-
-$$
-\begin{aligned}
-P_{\mathrm{final},i} &= R_{\mathrm{trie},i} + p_{\mathrm{trie},i} P^{(1)}_i \\
-p_{\mathrm{trie},i} &= \prod_{j=1}^{m_i} \frac{U_{u_j}}{U_{u_j} + f_j(Z_{u_j}-U_{u_j}/2)}
-\end{aligned}
-$$
-
-其中截距是各节点对预测的直接贡献，乘积则表示词频层的变化能传递多少。`score_delete_words(..., cache=True)` 据此估计四项影响：
-
-1. **左端替换（$`x_i = w`$）**：对每个子步 $`j \in \{0, \dots, k - 1\}`$，将第 6.2 节的微扰 $`(\tilde{P}_{\mathrm{AG}}, \tilde{b}_j)`$ 与精确更新的 1 阶整数计数 $`(c'_{i,j}, t'_{i,j}, U'_{i,j})`$ 混合，再沿替换后局部后缀走在线后缀树——其中 $`j = 0`$ 合并原树中 $`w`$ 与 $`a_0`$ 的后继计数，$`j \ge 1`$ 注入由前文 $`w`$ 拆分带来的内部转移计数（深度 $`\le j`$ 注入 $`c_i(w)`$，深度 $`\gt j`$ 注入原树同后缀处 $`w`$ 的计数 $`c_{h}(w)`$）；
-2. **右端双层回退桥（$`q = i + 1 + t`$）**：全局 SAM 桥层由第 6.3 节与 `tail_prod` 给出微扰 $`P^{(1)}_r`$ 并经 $`R_{\mathrm{trie},q} + p_{\mathrm{trie},q} P^{(1)}_r`$ 映射；同时在前向扫描的精确因果状态下，利用 $`P_{\mathrm{final}} = R_{\mathrm{hi}} + p_{\mathrm{hi}}(R_{\mathrm{lo}} + p_{\mathrm{lo}} P^{(1)})`$ 在文档后缀树内插入 $`k - 1`$ 个新增桥层 $`(a_{k-m}\cdots a_{k-1} R_t)`$，与全局桥层零重复计数；
-3. **子词命中增益**：沿用原扫描的后缀门控，记词频层分母为 $`B_q=U_q+b_q(q-U_q/2)`$。若替换使子词 $`x_q`$ 的前文计数从 $`c`$ 增加到 $`c+\Delta`$，其中 $`\Delta=\mathrm{mult}(w,x_q)c_q(w)`$，则命中增益为：
-
-$$
-\log_2\left(1+\frac{p_{\mathrm{trie},q} b_q [a(c+\Delta)-a(c)]}{B_q P_{\mathrm{final},q}}\right)
-$$
-
-4. **前文变长的稀释损失**：令 $`g_q^{(Z)} = \frac{p_{\mathrm{trie},q} b_q P^{(1)}_q}{B_q P_{\mathrm{final},q} \ln 2}`$，单遍逆向后缀和即得 $`s \sum_{q \gt i} g_q^{(Z)}`$（并对 $`w`$ 自身后续出现抵消自项）。
+拆词既会改变全局概率，也会改变门控所需的回退质量。用新的二元组重放替换后的后缀路径，再估计文档命中和前缀长度的变化。逐项有限差、长度代价的逆向累加和双桥交互检验见[微扰专篇 §6](perturbation.md#6-在线文档缓存)。
 
 引入半计数折扣前，在 1,500 篇混合文档上，用 30 个候选词逐词替换并重训，得到以下 Pearson 相关系数。它衡量微扰估计与重训结果的一致程度，不表示两者相等。
 

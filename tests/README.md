@@ -1,4 +1,4 @@
-[首页](../README.md) · [指南](../docs/guide.md) · [原理](../docs/algorithm.md) · [实现](../docs/implementation.md) · [基准](../docs/benchmarks.md) · [对比](../docs/distinction.md) · [日志](../docs/CHANGELOG.md) · **测试** &nbsp;|&nbsp; [English](README_en.md)
+[首页](../README.md) · [指南](../docs/guide.md) · [原理](../docs/algorithm.md) · [微扰](../docs/perturbation.md) · [实现](../docs/implementation.md) · [基准](../docs/benchmarks.md) · [对比](../docs/distinction.md) · [日志](../docs/CHANGELOG.md) · **测试** &nbsp;|&nbsp; [English](README_en.md)
 
 # 测试套件
 
@@ -15,6 +15,25 @@ mkdir -p build
 g++ -O2 -std=c++17 -pthread tests/test_core.cpp -o build/test_core
 ./build/test_core
 ```
+
+## 删词微扰的验收标准
+
+1. **局部递推**：逐行检查归一化，分别对照概率和回退质量。覆盖有限阶顶层、无穷阶、留一、重复与空文档、跨窗口重复词和多段拆分。`test_any_gram.py` 中的 `local_left_step`、`local_right_step` 和 `cache_right_terms` 提供显式后继表参考。新增近似须写明固定量和改变的量，给出能区分新旧公式的例子。
+2. **单词替换**：小语料用 `reference_deletion` 分解历史、计数与折扣影响（[微扰专篇 §2](../docs/perturbation.md#2-逐位置重训基准)）。真实语料用 `eval_deletion.py` 对同一批候选打分，再抽取出现过的候选逐个全局替换并重训。固定词表大小、ID、文档边界和 `loo=1`，每次重训重估全局折扣。
+3. **训练与留出集**：记录每轮实际分词与批量选择。比较相同线程数下的耗时、最终词表大小、字节/token 和独立留出集 BPB。普通与缓存打分分别报告。
+
+将某一轮的 token 流、内部词表大小（含未出现的 ID）和候选保存为 `snapshot.json`，例如：
+
+```json
+{"docs":[[4,4,1],[],[0,1,0,1,1],[1,3,1,3]],"vocab_size":6,"splits":[[4,[0,1]],[1,[3,0]]]}
+```
+
+```bash
+python3 tests/eval_deletion.py snapshot.json --order inf --sample 32 --seed 42 --details
+python3 tests/eval_deletion.py snapshot.json --order inf --sample 32 --seed 42 --cache
+```
+
+`perturbation_seconds` 只计全部候选的一次微扰调用。`rows` 按输入下标给出总收益（bit），`refit_left` 与 `refit_right` 按原位置对齐。`mae_bits_per_occurrence` 先把各候选的绝对误差除以该词出现次数，再对抽样候选等权平均。`false_deletes` 和 `missed_deletes` 分别统计误删和漏删，判据是 BytePiece 加约束前的总收益乘 $`10^6`$ 后是否至少为 $`0.5`$。两次运行使用相同输入顺序和种子，便于配对比较。
 
 ## 测试覆盖
 

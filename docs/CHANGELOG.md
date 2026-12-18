@@ -1,4 +1,4 @@
-[首页](../README.md) · [指南](guide.md) · [原理](algorithm.md) · [实现](implementation.md) · [基准](benchmarks.md) · [对比](distinction.md) · **日志** · [测试](../tests/README.md) &nbsp;|&nbsp; [English](CHANGELOG_en.md)
+[首页](../README.md) · [指南](guide.md) · [原理](algorithm.md) · [微扰](perturbation.md) · [实现](implementation.md) · [基准](benchmarks.md) · [对比](distinction.md) · **日志** · [测试](../tests/README.md) &nbsp;|&nbsp; [English](CHANGELOG_en.md)
 
 # 更新日志
 
@@ -41,7 +41,7 @@
 
 ### 新增功能
 - **内存直建平铺视图（`AnyGram.fit(..., compact=False)` / C API `ag_fit_trainer`）**：在回退权重计算同一趟内直接融合写入 32/64 字节对齐的 `FlatNode` 查询视图并立即释放构建期数组，省去 `tot_cs / gamma_cont` 分配及紧凑/解包往返（300 MB 语料拟合 32 线程约 1.5 s、64 线程约 1.3 s）；若后续调用 `save()`，仍自动从 `FlatNode` 原地压缩写出标准 `ANYGRAM1` 文件，零格式变更。
-- **任意 $`k \ge 2`$ 段替换的 LOO 删除微扰引擎（`AnyGram.score_delete_words(docs, splits, order=None, loo=1.0)` / C API `ag_score_delete_words`；推导见 [algorithm.md](algorithm.md) 第 6 节）**：
+- **任意 $`k \ge 2`$ 段替换的 LOO 删除微扰引擎（`AnyGram.score_delete_words(docs, splits, order=None, loo=1.0)` / C API `ag_score_delete_words`；推导见[删词微扰](perturbation.md)）**：
   - 支持对每个候选 token $`w`$ 指定任意长度 $`k \ge 2`$ 的替代序列 $`(a_0, \dots, a_{k-1})`$，在单遍文档级 LOO 扫描中基于后缀自动机一阶微扰同时算出左端 $`k`$ 步条件预测变化（含有限阶原始频次顶层与非顶层超几何左邻交集守恒）与右端 $`k - 1`$ 层回退桥恢复，零重训评估删词对任意阶（$`1 \le n \le \infty`$）NLL 的影响；
   - 兼容紧凑视图与平铺视图、32/64 位索引；内部抽取共享 `detect_own_corpus`（首词分桶按桶大小降序并行排序 + 邻居 LCP 推导 `doc_leaf_from`）、`Cursor::advance<Compact, LOO>` 原生 LOO 游标、`score_step` 自底向上精确尾部折叠 `tail_p` 与位移 1 右端上段缓存 `Up1Slot`（覆及 `order='inf'` 与 `2..9`，按 `up_lim` 稀疏写入免下游重复重走上段）、预计算候选后缀状态 `suf_dst`、`del_bridge_layer` 原地复用查边推进桥游标（消除重复 `extend_exact`）、跨段祖先缓存 `AncCache`（缓存 `cw / par_cs`）、候选首对预查 `pair_dst` 与高出度非标准顶层节点（$`\ge 16`$）线程局部有界惰性 `aux_sd` 缓存；300 MB 语料删除微扰吞吐达 **96～108 MB/s（32 线程）**、**161～166 MB/s（64 线程）**。
 

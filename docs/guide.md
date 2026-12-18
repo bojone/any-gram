@@ -1,4 +1,4 @@
-[首页](../README.md) · **指南** · [原理](algorithm.md) · [实现](implementation.md) · [基准](benchmarks.md) · [对比](distinction.md) · [日志](CHANGELOG.md) · [测试](../tests/README.md) &nbsp;|&nbsp; [English](guide_en.md)
+[首页](../README.md) · **指南** · [原理](algorithm.md) · [微扰](perturbation.md) · [实现](implementation.md) · [基准](benchmarks.md) · [对比](distinction.md) · [日志](CHANGELOG.md) · [测试](../tests/README.md) &nbsp;|&nbsp; [English](guide_en.md)
 
 # 使用指南与 API 速查
 
@@ -166,6 +166,8 @@ delete_loss = -(left + right)
 ```
 
 `splits` 也可以是每行包含三个 ID 的二维数组。损失越小，越值得拆分。该方法默认 `loo=1.0`；它和留一打分都要求模型以 `order >= 2` 或 `'inf'` 训练。
+
+每个候选独立估计。`left`、`right` 是整份语料的收益（bit），`counts` 是源词出现次数。手算示例与重训对照见[删词微扰](perturbation.md)。
 
 ### 大规模语料零拷贝输入
 

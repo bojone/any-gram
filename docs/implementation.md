@@ -1,4 +1,4 @@
-[首页](../README.md) · [指南](guide.md) · [原理](algorithm.md) · **实现** · [基准](benchmarks.md) · [对比](distinction.md) · [日志](CHANGELOG.md) · [测试](../tests/README.md) &nbsp;|&nbsp; [English](implementation_en.md)
+[首页](../README.md) · [指南](guide.md) · [原理](algorithm.md) · [微扰](perturbation.md) · **实现** · [基准](benchmarks.md) · [对比](distinction.md) · [日志](CHANGELOG.md) · [测试](../tests/README.md) &nbsp;|&nbsp; [English](implementation_en.md)
 
 # 代码实现解析
 
@@ -120,7 +120,7 @@
 | 分布与生成 | `mix_probs` | 逆向合并各层缩放系数，将局部计数加到全词表分布上。 |
 | 删词微扰 | `query_only` / `update_only` | 分开查询与更新，让各候选词共享同一份前文。 |
 
-C 接口分别为 `ag_score_cache`、`ag_next_probs_cache`、`ag_generate_cache` 和 `ag_score_delete_words_cache`。参见[算法原理 §7](algorithm.md#7-在线文档缓存cache)。
+C 接口分别为 `ag_score_cache`、`ag_next_probs_cache`、`ag_generate_cache` 和 `ag_score_delete_words_cache`。参见[算法原理 §7](algorithm.md#7-在线文档缓存cache)和[微扰实现清单](perturbation.md#7-给新特性实现微扰)。
 
 ## 5. 二进制单文件格式（`ANYGRAM1`）与零拷贝 `mmap`
 
@@ -163,7 +163,8 @@ C 接口分别为 `ag_score_cache`、`ag_next_probs_cache`、`ag_generate_cache`
 - **写盘（`write_blobs_parallel`）**：POSIX 下先 `ftruncate` 预置文件大小，将全部块切为 32 MiB 分片，最多 16 线程并行 `pwrite`；Linux 下每 128 MiB 双窗口流水线调用 `sync_file_range` + `posix_fadvise(POSIX_FADV_DONTNEED)` 及时异步刷盘并回收脏页，防止百 GB 写盘触发内核脏页比例卡顿。
 - **加载校验（`load()`）**：严格检查魔数 `ANYGRAM1`、参数范围、每块长度一致性、文件末尾无多余字节、每一行 `D_cont` 处于合法区间且末行精确等于 `D_glob`，任何损坏或非本格式文件立即拒绝返回。
 - **`unpack=True`、`fit(..., compact=False)` 与再保存**：`unpack()` 并行把紧凑结构展开为缓存行对齐的 `FlatNode` 数组 + 8 字节边表 + 拥有内存的 `corpus / p_emp / p1 / D_cont`，随即释放全部紧凑数组并关闭 `mmap`；`fit(..., compact=False)`（C API `ag_fit_trainer`）则在回退权重计算同一趟内直接融合写入 `FlatNode` 并立即释放构建期宽数组，省去 `tot_cs / gamma_cont` 中间数组与紧凑/解包往返。若对平铺句柄调用 `save()`，`save()` 自动从 `FlatNode` 原地重新 `compact()` 后写出标准 `ANYGRAM1`，零多余整表拷贝。
-- **任意 $`k \ge 2`$ 删除微扰（`score_delete_words_impl`）**：复用 `detect_own_corpus`（首词分桶并行排序与邻居 LCP 推导 `doc_leaf_from`）、`score_step<Compact, LOO, RecordTail>` 零开销模板化精确尾部折叠 `tail_p` 与位移 1 右端上段缓存 `Up1Slot`（`RecordTail=false` 时对常规打分零指令开销；覆及 `order='inf'` 与 `2..9`，按 `up_lim` 稀疏写入免除下游每词重复重走上段）及预计算候选后缀状态 `suf_dst`，在基线扫描同一趟内紧接计算左端 $`k`$ 步替换预测（`del_score_step`，含 `AncCache` 跨段祖先缓存 `cw / par_cs`、预计算 `pair_dst`、`clamp_len` 对齐、有限阶原始频次顶层与超几何交集估计 `est_cap`），再完成右端 $`k - 1`$ 层回退桥恢复（`del_bridge_layer` 原地复用当步查边推进桥游标，消除重复 `extend_exact`）；有限阶非标准顶层高出度节点（出度 $`\ge 16`$）按线程有界惰性缓存原始折扣和并做 LOO 增量扣减。
+- **删词微扰（`score_delete_words_impl`）**：复用 `detect_own_corpus` 和文档级 LOO。普通一阶的 `UnigramDeletion` 按扣除次数汇总各折，再对出现源词的折做稀疏修正。其余路径按目标位置扫描，先结算早先替换对当前位置的影响，再用 `del_score_step` 预测当前位置的各拆分子步，最后更新文档缓存。
+- **右端工作区**：`score_step<Compact, LOO, RecordTail>` 仅为当前目标保留下段概率和回退质量。二段拆分在 2 至 9 阶和无穷阶复用 `Up1Slot` 的上段及 `del_bridge_layer` 的查边结果。其余情况用 `del_score_restored` 计算上段和中段。`windows` 按源位置循环存放最近 8 步的候选游标；`pending` 记录槽内偏移，允许同源候选的游标数组扩容。开启缓存时在 `update_only` 前以新回退质量重放 `PrefixCache::bridge`，另存每位置一个 `double`（`gZ_at`）供逆向累加长度项。
 
 ## 6. Python 前端与输入校验（`core.py`）
 
@@ -227,4 +228,4 @@ C 接口分别为 `ag_score_cache`、`ag_next_probs_cache`、`ag_generate_cache`
 | 10 GB / 50k（Tier 0 纯构建，64 线程） | `47.0 min` → **1.4 min**（33.7×） | `389.9 GB` → **76.2 GB**（-80%） | `0.000e+00` |
 | 30 GB / 20k（Tier 2 纯构建，64 线程） | `251.7 min` → **5.3 min**（47.2×） | `1,255.5 GB` → **267.3 GB**（-79%） | `0.000e+00` |
 
-整个 C++17 单文件核心共 **4,918 行**（其中核心构建/打分/LOO/缓存引擎约 3,832 行，微扰引擎约 1,086 行）。
+整个 C++17 单文件核心约 **5,100 行**，其中删词微扰约 1,200 行。
