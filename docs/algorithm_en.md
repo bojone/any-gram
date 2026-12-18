@@ -467,7 +467,7 @@ $$
 \Delta \widehat{\mathcal{L}}_n^{\mathrm{del}}\big(w \to (a_0, \dots, a_{k-1})\big) = -\big(\Delta_{\mathrm{left}}(w) + \Delta_{\mathrm{right}}(w)\big)
 $$
 
-Smaller (or negative) deletion loss means splitting $`w`$ is more favorable for lowering $`n`$-gram LOO cross-entropy. Both baseline and perturbed scores apply the exact same Section 5 document-level LOO deduction, eliminating systematic bias between baseline and perturbation.
+Smaller deletion loss favors splitting. Per-position scoring uses the document exclusions in Section 5. The active vocabulary in the predecessor overlap estimate also excludes types unique to that document. Candidates are evaluated individually; batch deletions, resegmentation and re-estimation of discounts can introduce additional changes.
 
 ### 6.2 Left Side: $`k`$-Step Conditional Prediction & Probability Conservation
 

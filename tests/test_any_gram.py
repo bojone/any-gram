@@ -466,6 +466,21 @@ class TestAnyGram(unittest.TestCase):
             b_rev = lm_long.score(rep_corpus[::-1], order='inf', loo=1.0)[0]
             self.assertAlmostEqual(b_all, b_rev, places=9)
 
+    def test_delete_loo_active_vocabulary(self):
+        # Excluding token 4 changes the estimated overlap from 2/5 (round down) to 2/4 (round up).
+        train, held_out = [[0, 0, 1, 2, 3]], [[4, 0]]
+        splits = [(0, (1, 2))]
+        opts = dict(m_prior=1e18, n_threads=1)
+        with AnyGram(**opts).fit(train + held_out, vocab_size=5) as full, \
+             AnyGram(**opts).fit(train, vocab_size=5) as ref:
+            self.assertEqual(full.global_discount, ref.global_discount)
+            for order in (2, 3, 'inf'):
+                for cache in (False, True):
+                    kwargs = dict(order=order, cache=cache)
+                    actual = full.score_delete_words(held_out, splits, loo=1, **kwargs)
+                    expected = ref.score_delete_words(held_out, splits, loo=-1, **kwargs)
+                    np.testing.assert_allclose(actual, expected, rtol=0., atol=1e-12)
+
     def test_save_load_and_metrics(self):
         with tempfile.TemporaryDirectory() as td:
             test_save_load_threads_and_metrics(Path(td))

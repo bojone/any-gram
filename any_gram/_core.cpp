@@ -1912,13 +1912,13 @@ struct AnyGramModel : ModelBase {
         std::vector<uint32_t> parent, indeg, queue;
         size_t e_beg = 0, e_end = 0;
         uint32_t excl_len = 0;
-        uint64_t lost_c1 = 0;
+        uint64_t lost_c1 = 0, lost_vocab = 0;
 
         void reset(uint32_t Le, size_t beg, size_t end) {
             node_idx.clear(); nodes.clear(); node_keys.clear();
             uni_cnt.clear(); uni_cs_loo.clear(); edges.clear();
             parent.clear(); indeg.clear(); queue.clear();
-            e_beg = beg; e_end = end; excl_len = Le; lost_c1 = 0;
+            e_beg = beg; e_end = end; excl_len = Le; lost_c1 = lost_vocab = 0;
         }
         inline ExclNode* find_node(IdxT k) { uint32_t v = node_idx.get(k); return v ? &nodes[v - 1] : nullptr; }
         inline const ExclNode* find_node(IdxT k) const { uint32_t v = node_idx.get(k); return v ? &nodes[v - 1] : nullptr; }
@@ -2171,7 +2171,11 @@ struct AnyGramModel : ModelBase {
             if (al && (!nd_r || nd_r->d_cstar == 0)) continue;
             uint32_t cs0 = loo_root_cs[w];
             uint32_t cs1 = al ? static_cast<uint32_t>(cstar_at<true>(vw, 0, rw, nd_r)) : 0;
-            if (cs1 != cs0) { ex.uni_cs_loo.upsert(w) = cs1 + 1; ex.lost_c1 += (cs0 - cs1); }
+            if (cs1 != cs0) {
+                ex.uni_cs_loo.upsert(w) = cs1 + 1;
+                ex.lost_c1 += cs0 - cs1;
+                ex.lost_vocab += (cs1 == 0);
+            }
         }
     }
 
@@ -3368,7 +3372,7 @@ struct AnyGramModel : ModelBase {
                 IdxT nd_p = (m == 1) ? (alive(r1) ? r1 : 0)
                                      : walk_seq<Compact, LOO>(vw, ex, 0, seq + (sh - m), m);
                 if (m == sh) {
-                    apply_cont(nd_p, m, w_rcs, std::max<uint64_t>(loo_active_vocab, 1), false,
+                    apply_cont(nd_p, m, w_rcs, loo_active_vocab - (LOO ? ex->lost_vocab : 0), false,
                                -1, m == 1 ? pair_ca : -1, m == 1);
                 } else {
                     uint32_t cw = w_alive ? 1u : 0u;
@@ -3382,7 +3386,7 @@ struct AnyGramModel : ModelBase {
         uint32_t ca1 = root_cs(aj), cs1 = ca1;
         uint64_t tc1_eff = tc1;
         if (sh == 0) {
-            uint32_t cap = est_cap(ca1, w_rcs, std::max<uint64_t>(loo_active_vocab, 1));
+            uint32_t cap = est_cap(ca1, w_rcs, loo_active_vocab - (LOO ? ex->lost_vocab : 0));
             cs1 = ca1 + w_rcs - cap;
             tc1_eff = tc1 > cap ? tc1 - cap : cs1;
         } else if (w_alive && !pair_alive) {
