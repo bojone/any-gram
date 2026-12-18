@@ -100,7 +100,7 @@ Column headings give the tokenizer and vocabulary size. BytePiece uses 0.9.3 (L2
 
 ### Online document cache
 
-**Which vocabulary works best with caching?** On the same 900 MB training set and independent 900 MB held-out set as above, 100k has the lowest mixed BPB at orders 1–4. The 16k vocabulary leads from order 5 onward. At unbounded order, 16k gives the lowest BPB (**1.3585**), while 100k scores fastest.
+**Half-count cache:** On the same 900 MB training set and full independent holdout, `cache=True` reduced mixed BPB in all 27 comparisons with the previous cache. At unbounded order, 100k, 16k and 8k score **1.3519, 1.3037 and 1.3021**, respectively. The tables, figure and CSV below retain the previous cache measurements (`b95fbe2`) for comparison.
 
 Each cell shows mixed BPB (cache off → on). Bold marks the lowest cached BPB in each row. Across all 27 combinations, caching reduced BPB by **15.4–21.4%**.
 

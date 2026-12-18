@@ -583,13 +583,16 @@ class TestAnyGram(unittest.TestCase):
             out = []
             uni = Counter()
             trie = {}  # reversed suffix tuple -> Counter of followers
+
+            def mix(p, counts, gate, target):
+                total = sum(c - 0.5 for c in counts.values())
+                local = max(counts[target] - 0.5, 0.)
+                return (len(counts) * p + gate * local) / (len(counts) + gate * total)
+
             for t, w in enumerate(doc):
-                p_base, prod = ref.prob_and_backoff(doc[:t], w)
-                if t > 0:
-                    U1 = len(uni)
-                    p = (U1 * p_base + prod * uni[w]) / (U1 + prod * t)
-                else:
-                    p = p_base
+                p, prod = ref.prob_and_backoff(doc[:t], w)
+                if t:
+                    p = mix(p, uni, prod, w)
                 lim = t if max_d is None else min(t, max_d)
                 matched = []
                 miss_key = None
@@ -599,8 +602,7 @@ class TestAnyGram(unittest.TestCase):
                         miss_key = key
                         break
                     fc = trie[key]
-                    alpha = len(fc) + 1.0
-                    p = (alpha * p + fc[w]) / (alpha + sum(fc.values()))
+                    p = mix(p, fc, 1.0 if d == max_d else prod**0.25, w)
                     matched.append(key)
                 out.append(max(0.0, -math.log2(max(p, 1e-300))))
                 for key in matched:

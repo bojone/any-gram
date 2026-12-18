@@ -531,33 +531,27 @@ Suppose an article repeatedly mentions a “suffix automaton”. The second time
 
 Let $`h = w_{\lt t}`$ be the current prefix, $`c_t(w)`$ the number of occurrences of $`w`$ in it, and $`U_t`$ the number of distinct tokens. Along with $`P_{\mathrm{AG}}(w \mid h)`$, the global model computes $`b(h)`$, the product of the backoff weights down to order 1.
 
-At $`t = 0`$, use the global prediction directly. Otherwise, take it as the prior mean with strength $`\alpha_t(h) = U_t / b(h)`$. The Dirichlet posterior predictive then takes the form
+At $`t = 0`$, use the global prediction directly. Otherwise each token contributes half a count on its first occurrence and one per repeat: $`a(c)=\max(c-1/2,0)`$. Set the prior strength to the number of distinct tokens:
 
 $$
-\begin{aligned}
-P^{(1)}(w \mid h) &= \frac{\alpha_t(h)\thinspace P_{\mathrm{AG}}(w \mid h) + c_t(w)}{\alpha_t(h) + t} \\
- &= \frac{U_t\thinspace P_{\mathrm{AG}}(w \mid h) + b(h)\thinspace c_t(w)}{U_t + b(h)\thinspace t}
-\end{aligned}
+P^{(1)}(w \mid h) = \frac{U_t P_{\mathrm{AG}}(w \mid h) + b(h)a(c_t(w))}{U_t + b(h)(t-U_t/2)}.
 $$
 
-Read this as a weighted average of the global prediction and the document frequency $`c_t(w)/t`$:
-
-- At full backoff, $`b(h) = 1`$ and the document frequency receives the Witten–Bell weight $`t/(U_t + t)`$. More repetition in the prefix increases this weight.
-- For fixed prefix counts, a smaller $`b(h)`$ reduces the local weight $`b(h)t/(U_t + b(h)t)`$, preserving more of the global prediction.
+At full backoff, $`b(h)=1`$, this gives Witten–Bell interpolation on discounted counts. For fixed prefix counts, a smaller $`b(h)`$ reduces the weight of the document frequencies.
 
 ### 7.2 What has followed this context before?
 
 At $`n = 1`$, the preceding section gives the final prediction. Otherwise, walk backward from the most recent token, matching suffixes of length $`1, 2, \dots`$ until the first missing suffix, the beginning of the document, or the limit $`n-1`$.
 
-**Prediction.** Each matched suffix corresponds to a trie node $`u`$. Let $`c_u(w)`$ be its recorded count of follower $`w`$, $`Z_u = \sum_w c_u(w)`$ the total count, and $`U_u`$ the number of distinct followers. For a suffix of length $`k-1`$, use the preceding prediction as the prior mean with strength $`1 + U_u`$:
+**Prediction.** A suffix of length $`j=k-1`$ corresponds to a trie node $`u`$ with follower counts $`c_u(w)`$, total count $`Z_u=\sum_w c_u(w)`$ and $`U_u`$ distinct followers. A suffix match provides more specific local evidence, so use $`f_j=b(h)^{1/4}`$, setting $`f_j=1`$ at the finite-order limit $`j=n-1`$. Apply the same half-count discount as in the frequency layer:
 
 $$
-P^{(k)}(w \mid h) = \frac{(1 + U_u)\thinspace P^{(k-1)}(w \mid h) + c_u(w)}{1 + U_u + Z_u}
+P^{(k)}(w \mid h) = \frac{U_u P^{(k-1)}(w \mid h) + f_j a(c_u(w))}{U_u + f_j(Z_u-U_u/2)}.
 $$
 
 **Update.** After reading $`w_t`$, update the document counts and the followers of all matched nodes. Create at most one node at the first missing edge, with $`w_t`$ as its first follower. A length-$`L`$ document therefore adds at most $`L`$ nodes. A node counts followers from its creation onward; it does not revisit earlier positions.
 
-**Normalization.** Sum each equation over the vocabulary. The count terms sum to $`t`$ and $`Z_u`$, respectively. If the previous prediction sums to one, so does the next. This gives the distribution used by `next_probs()` and `generate()`.
+**Normalization.** Each distinct follower loses half a count exactly once, so the discounted counts sum to $`t-U_t/2`$ and $`Z_u-U_u/2`$, respectively. If the previous prediction sums to one, so does the next. This gives the distribution used by `next_probs()` and `generate()`.
 
 **Leave-one-out.** The deduction in Section 5 affects the global prediction and backoff mass, not the document prefix. In fixed-discount tests, per-token differences from removing the training document, refitting, and enabling the cache were below $`10^{-11}`$.
 
@@ -570,7 +564,7 @@ Each update in Section 7.2 is affine in the previous prediction. If position $`i
 $$
 \begin{aligned}
 P_{\mathrm{final},i} &= R_{\mathrm{trie},i} + p_{\mathrm{trie},i} P^{(1)}_i \\
-p_{\mathrm{trie},i} &= \prod_{j=1}^{m_i} \frac{1 + U_{u_j}}{1 + U_{u_j} + Z_{u_j}}
+p_{\mathrm{trie},i} &= \prod_{j=1}^{m_i} \frac{U_{u_j}}{U_{u_j} + f_j(Z_{u_j}-U_{u_j}/2)}
 \end{aligned}
 $$
 
@@ -578,15 +572,15 @@ The intercept collects direct contributions from the nodes. The product tells us
 
 1. **Left replacement ($`x_i = w`$)** — mixes each sub-step's perturbed $`(\tilde{P}_{\mathrm{AG}}, \tilde{b}_j)`$ from Section 6.2 with exact updated order-1 counts $`(c'_{i,j}, t'_{i,j}, U'_{i,j})`$, then walks the perturbed local suffix trie: $`j = 0`$ merges followers of $`w`$ and $`a_0`$, while $`j \ge 1`$ injects the internal transitions created by earlier splits of $`w`$ ($`c_i(w)`$ at depths $`\le j`$, and the original trie count $`c_h(w)`$ at depths $`\gt j`$);
 2. **Right dual backoff bridge ($`q = i + 1 + t`$)** — maps the restored global SAM bridge from Section 6.3 + `tail_prod` through $`R_{\mathrm{trie},q} + p_{\mathrm{trie},q} P^{(1)}_r`$, while inline in the forward pass (exact causal trie state) inserting the $`k - 1`$ new local bridge layers $`(a_{k-m}\cdots a_{k-1} R_t)`$ between $`(R_{\mathrm{lo}}, p_{\mathrm{lo}})`$ and $`(R_{\mathrm{hi}}, p_{\mathrm{hi}})`$ with zero double-counting;
-3. **Subword hit gain** — maintains a per-document active-piece reverse list of candidates seen in $`d`$ (~3 probes/token across all 50k candidates), adding the exact nonlinear gain:
+3. **Subword hit gain** — keep the suffix gates from the original scan and write $`B_q=U_q+b_q(q-U_q/2)`$ for the frequency-layer denominator. When splitting increases the prefix count of $`x_q`$ from $`c`$ to $`c+\Delta`$, where $`\Delta=\mathrm{mult}(w,x_q)c_q(w)`$, the hit gain is
 
 $$
-\log_2\big(1 + \frac{p_{\mathrm{trie},q} b_q}{(U_q + b_q q) P_{\mathrm{final},q}}\mathrm{mult}(w, x_q) c_q(w)\big)
+\log_2\left(1+\frac{p_{\mathrm{trie},q} b_q [a(c+\Delta)-a(c)]}{B_q P_{\mathrm{final},q}}\right)
 $$
 
-4. **Prefix-length dilution loss** — with $`g_q^{(Z)} = \frac{p_{\mathrm{trie},q} b_q P^{(1)}_q}{(U_q + b_q q) P_{\mathrm{final},q} \ln 2}`$, one backward suffix sum yields $`s \sum_{q \gt i} g_q^{(Z)}`$ (canceling self-occurrences of $`w`$).
+4. **Prefix-length dilution loss** — with $`g_q^{(Z)} = \frac{p_{\mathrm{trie},q} b_q P^{(1)}_q}{B_q P_{\mathrm{final},q} \ln 2}`$, one backward suffix sum yields $`s \sum_{q \gt i} g_q^{(Z)}`$ (canceling self-occurrences of $`w`$).
 
-On 1,500 mixed-domain documents, replacing and refitting separately for 30 candidates gave the following Pearson correlations. They measure agreement with refitting, not exact equality.
+Before half-count discounting, replacing and refitting separately for 30 candidates on 1,500 mixed-domain documents gave the following Pearson correlations. They measure agreement with refitting, not exact equality.
 
 | `order` | 1 | 2 | 4 | `inf` |
 | :--- | ---: | ---: | ---: | ---: |

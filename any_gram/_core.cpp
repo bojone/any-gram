@@ -1746,10 +1746,24 @@ struct AnyGramModel : ModelBase {
     struct MatchHit { size_t end; uint32_t cnt; int64_t last_end; };
     struct LeafHit { uint32_t i, l; size_t pos; };
 
-    // Online document cache (Dirichlet-Witten-Bell):
-    //   Level 1 (k = 1): P^(1)(w | h) = (U_t * P_AG(w | h) + b(h) * c_t(w)) / (U_t + b(h) * t).
-    //   Levels k = 2..n (lazy O(L) online suffix trie, at most 1 new node per token):
-    //     P^(k)(w | h) = ((1 + U_u) * P^(k-1)(w | h) + c_u(w)) / (1 + U_u + Z_u).
+    // Each distinct follower contributes half a count on first sight, then one per repeat.
+    struct CacheMix {
+        double keep, scale;
+
+        static double mass(double c) { return std::max(0.0, c - 0.5); }
+        double apply(double p, uint32_t c) const { return keep * p + scale * mass(c); }
+
+        static CacheMix make(double f, uint32_t Z, uint32_t U) {
+            if (!Z) return {1.0, 0.0};
+            const double inv = 1.0 / (U + f * (Z - 0.5 * U));
+            return {U * inv, f * inv};
+        }
+        static double gate(double b) { return std::sqrt(std::sqrt(std::max(0.0, b))); }
+        static CacheMix suffix(double gate, uint32_t depth, uint32_t limit, uint32_t Z, uint32_t U) {
+            return make(depth == limit ? 1.0 : gate, Z, U);
+        }
+    };
+
     struct PrefixCache {
         struct TrieNode { uint32_t Z, U; int32_t fhead; };
         struct Foll { uint32_t tok, cnt; int32_t next; };
@@ -1777,9 +1791,7 @@ struct AnyGramModel : ModelBase {
             return 0u;
         }
         static inline double mix1_val(double p_ag, double b, uint32_t c, uint32_t t, uint32_t U) {
-            if (t == 0) return p_ag;
-            b = std::max(0.0, b);
-            return (double(U) * p_ag + b * double(c)) / (double(U) + b * double(t));
+            return CacheMix::make(std::max(0.0, b), t, U).apply(p_ag, c);
         }
         inline uint32_t update_node(TrieNode& nd, uint32_t w) {
             ++nd.Z;
@@ -1791,14 +1803,12 @@ struct AnyGramModel : ModelBase {
             ++nd.U;
             return 0;
         }
-        inline void query_only(double p_ag, double b, const uint32_t* doc, uint32_t pos,
+        inline void query_only(double p1, double gate, const uint32_t* doc, uint32_t pos,
                                uint32_t w, uint32_t max_depth,
-                               double& out_p, double& out_p1, double& out_pt,
+                               double& out_p, double& out_pt,
                                uint32_t* out_nodes = nullptr, double* out_R_lo = nullptr,
                                double* out_pt_lo = nullptr, uint32_t max_rec = 0,
                                uint32_t* out_depth = nullptr) const {
-            double p1 = mix1_val(p_ag, b, uni_count(w), pos, uni_distinct());
-            out_p1 = p1;
             double p = p1, pt = 1.0, R = 0.0;
             uint32_t depth = 0;
             if (out_R_lo && max_rec > 0) { out_R_lo[0] = 0.0; out_pt_lo[0] = 1.0; out_nodes[0] = 0; }
@@ -1808,11 +1818,11 @@ struct AnyGramModel : ModelBase {
                     uint32_t nxt = trie_edge.get(make_key(cur, doc[pos - d]));
                     if (!nxt) break;
                     const auto& nd = nodes[nxt - 1];
-                    double alpha = double(nd.U) + 1.0, inv = 1.0 / (alpha + double(nd.Z));
-                    double cw_u = double(foll_count(nxt, w));
-                    p = (alpha * p + cw_u) * inv;
-                    R = (alpha * R + cw_u) * inv;
-                    pt *= alpha * inv;
+                    const auto mix = CacheMix::suffix(gate, d, max_depth, nd.Z, nd.U);
+                    const uint32_t count = foll_count(nxt, w);
+                    p = mix.apply(p, count);
+                    R = mix.apply(R, count);
+                    pt *= mix.keep;
                     cur = nxt;
                     depth = d;
                     if (out_R_lo && d < max_rec) {
@@ -1829,7 +1839,7 @@ struct AnyGramModel : ModelBase {
         // Each suffix visits a distinct node. Use its pre-update counts exactly once.
         template <bool Mix>
         inline double update_trie(const uint32_t* doc, uint32_t pos, uint32_t w,
-                                  uint32_t max_depth, double p = 0.0) {
+                                  uint32_t max_depth, double p = 0.0, double gate = 1.0) {
             uint32_t cur = 0;
             for (uint32_t d = 1, lim = std::min(pos, max_depth); d <= lim; ++d) {
                 uint32_t& slot = trie_edge.upsert(make_key(cur, doc[pos - d]));
@@ -1844,10 +1854,7 @@ struct AnyGramModel : ModelBase {
                 auto& nd = nodes[cur - 1];
                 const uint32_t U = nd.U, Z = nd.Z;
                 const uint32_t count = update_node(nd, w);
-                if constexpr (Mix) {
-                    double alpha = double(U) + 1.0;
-                    p = (alpha * p + double(count)) / (alpha + double(Z));
-                }
+                if constexpr (Mix) p = CacheMix::suffix(gate, d, max_depth, Z, U).apply(p, count);
             }
             return p;
         }
@@ -1860,18 +1867,17 @@ struct AnyGramModel : ModelBase {
             const uint32_t U = uni_distinct();
             const uint32_t count = uni_idx.upsert(w)++;
             double p = mix1_val(p_ag, b, count, pos, U);
-            return update_trie<true>(doc, pos, w, max_depth, p);
+            return update_trie<true>(doc, pos, w, max_depth, p, CacheMix::gate(b));
         }
         inline void mix_probs(double b, const uint32_t* hist, uint32_t pos, uint32_t max_depth,
                               uint32_t V_, double* out) {
             if (pos == 0) return;
-            b = std::max(0.0, b);
-            double U1 = double(uni_distinct());
-            double inv1 = 1.0 / (U1 + b * double(pos)), keep1 = U1 * inv1, scale1 = b * inv1;
-            for (uint32_t w = 0; w < V_; ++w) out[w] *= keep1;
+            const auto root = CacheMix::make(std::max(0.0, b), pos, uni_distinct());
+            for (uint32_t w = 0; w < V_; ++w) out[w] *= root.keep;
             for (uint32_t i : uni_idx.used)
-                out[uni_idx.skey[i]] += scale1 * double(uni_idx.sval[i]);
+                out[uni_idx.skey[i]] += root.scale * CacheMix::mass(uni_idx.sval[i]);
             if (max_depth == 0) return;
+            const double gate = CacheMix::gate(b);
             uint32_t lim = std::min(pos, max_depth), cur = 0;
             matched.clear();
             for (uint32_t d = 1; d <= lim; ++d) {
@@ -1885,15 +1891,15 @@ struct AnyGramModel : ModelBase {
             double prod = 1.0;
             for (size_t j = matched.size(); j-- > 0;) {
                 const auto& nd = nodes[matched[j] - 1];
-                double alpha = double(nd.U) + 1.0, inv = 1.0 / (alpha + double(nd.Z));
-                w_node[j] = prod * inv;
-                prod *= alpha * inv;
+                const auto mix = CacheMix::suffix(gate, uint32_t(j + 1), max_depth, nd.Z, nd.U);
+                w_node[j] = prod * mix.scale;
+                prod *= mix.keep;
             }
             for (uint32_t w = 0; w < V_; ++w) out[w] *= prod;
             for (size_t j = 0; j < matched.size(); ++j) {
                 double wj = w_node[j];
                 for (int32_t f = nodes[matched[j] - 1].fhead; f >= 0; f = foll[f].next)
-                    out[foll[f].tok] += wj * double(foll[f].cnt);
+                    out[foll[f].tok] += wj * CacheMix::mass(foll[f].cnt);
             }
         }
     };
@@ -3707,22 +3713,23 @@ struct AnyGramModel : ModelBase {
                             U_i = pc.uni_distinct();
                             c_at[i] = cw_prev;
                             U_at[i] = U_i;
-                            double b_i = std::max(0.0, so.prod);
+                            const auto root = CacheMix::make(std::max(0.0, so.prod), i, U_i);
+                            const double gate = CacheMix::gate(so.prod);
+                            p1_i = root.apply(so.p_ag, cw_prev);
                             double p_c = 0.0;
-                            pc.query_only(so.p_ag, b_i, doc, i, w, max_d, p_c, p1_i, pt_i,
+                            pc.query_only(p1_i, gate, doc, i, w, max_d, p_c, pt_i,
                                           loc_nodes, loc_R_lo, loc_pt_lo, 10, &loc_depth);
                             R_tot_i = p_c - pt_i * p1_i;
                             pt_at[i] = pt_i;
                             R_trie_at[i] = R_tot_i;
                             bits[i] = std::max(0.0, -std::log2(std::max(p_c, 1e-300)));
                             if (i > 0) {
-                                double inv_D = 1.0 / (double(U_i) + b_i * double(i));
-                                double inv_pc = 1.0 / std::max(p_c, 1e-300);
-                                double scale = pt_i * b_i * inv_D * inv_pc;
+                                double scale = pt_i * root.scale / std::max(p_c, 1e-300);
                                 gZ_at[i] = scale * p1_i * INV_LN2;
                                 for (uint32_t e = active_head.get(w); e; e = active_pool[e - 1].next) {
                                     const auto& ae = active_pool[e - 1];
-                                    double dp_rel = scale * double(ae.mult) * double(pc.uni_count(cand_w[ae.cid]));
+                                    double added = double(ae.mult) * pc.uni_count(cand_w[ae.cid]);
+                                    double dp_rel = scale * (cw_prev ? added : CacheMix::mass(added));
                                     if (dp_rel > 0.0) lr[ae.cid] += std::log2(1.0 + dp_rel);
                                 }
                                 // Causal local suffix-trie right-side bridge for recent candidates doc[i-1-t]
@@ -3763,8 +3770,7 @@ struct AnyGramModel : ModelBase {
                                                     Zm = wZ; Um = wU; czm = wcz;
                                                 }
                                                 if (Zm > 0) {
-                                                    double alpha = double(Um) + 1.0;
-                                                    p_mid = (alpha * p_mid + double(czm)) / (alpha + double(Zm));
+                                                    p_mid = CacheMix::suffix(gate, t + m, max_d, Zm, Um).apply(p_mid, czm);
                                                     changed = true;
                                                 }
                                                 b_cur = nxt;
@@ -3814,6 +3820,12 @@ struct AnyGramModel : ModelBase {
                                 if (use_cache) {
                                     uint32_t t_cur = i + (k_seg - 1) * cw_prev;
                                     uint32_t U_cur = U_i;
+                                    if (cw_prev) {
+                                        --U_cur;
+                                        for (uint32_t r = 0; r < k_seg; ++r)
+                                            if ((seq[r] == w || !pc.uni_count(seq[r])) &&
+                                                std::find(seq, seq + r, seq[r]) == seq + r) ++U_cur;
+                                    }
                                     for (uint32_t j = 0; j < k_seg; ++j) {
                                         double p_j = 0.0, prod_j = 1.0;
                                         del_score_step<Compact, LOO>(
@@ -3827,41 +3839,36 @@ struct AnyGramModel : ModelBase {
                                         uint32_t c_cur = pc.uni_count(aj) + mult_w * cw_prev + prev_in_seq;
                                         double p_mix = PrefixCache::mix1_val(p_j, prod_j, c_cur, t_cur, U_cur);
                                         if (max_d > 0 && i + j > 0) {
+                                            const double gate = CacheMix::gate(prod_j);
                                             uint32_t lim = std::min(i + j, max_d), cur = 0;
                                             bool on_trie = true;
                                             for (uint32_t dep = 1; dep <= lim; ++dep) {
                                                 uint32_t htok = (dep <= j) ? seq[j - dep] : doc[i - (dep - j)];
                                                 uint32_t nxt = on_trie ? pc.trie_edge.get(PrefixCache::make_key(cur, htok)) : 0u;
                                                 if (!nxt) on_trie = false;
+                                                uint32_t Z_u = nxt ? pc.nodes[nxt - 1].Z : 0;
+                                                uint32_t U_u = nxt ? pc.nodes[nxt - 1].U : 0;
+                                                uint32_t ca = nxt ? pc.foll_count(nxt, aj) : 0;
                                                 if (j == 0) {
                                                     if (!nxt) break;
-                                                    const auto& nd = pc.nodes[nxt - 1];
-                                                    uint32_t ca = pc.foll_count(nxt, aj), cw_n = pc.foll_count(nxt, w);
-                                                    uint32_t U_u = nd.U - ((ca > 0 && cw_n > 0) ? 1u : 0u);
-                                                    double alpha = double(U_u) + 1.0;
-                                                    p_mix = (alpha * p_mix + double(ca + cw_n)) / (alpha + double(nd.Z));
+                                                    uint32_t cw_n = pc.foll_count(nxt, w);
+                                                    U_u -= (ca > 0 && cw_n > 0);
+                                                    ca += cw_n;
                                                 } else {
                                                     uint32_t add_w = (dep <= j) ? cw_prev
                                                                                 : ((dep - j <= h_cw_len) ? h_cw[dep - j - 1] : 0u);
-                                                    if (nxt) {
-                                                        const auto& nd = pc.nodes[nxt - 1];
-                                                        uint32_t ca = pc.foll_count(nxt, aj);
-                                                        uint32_t Z_u = nd.Z + add_w;
-                                                        uint32_t U_u = nd.U + ((add_w > 0 && ca == 0) ? 1u : 0u);
-                                                        double alpha = double(U_u) + 1.0;
-                                                        p_mix = (alpha * p_mix + double(ca + add_w)) / (alpha + double(Z_u));
-                                                    } else if (add_w > 0) {
-                                                        p_mix = (2.0 * p_mix + double(add_w)) / (2.0 + double(add_w));
-                                                    } else {
-                                                        break;
-                                                    }
+                                                    if (!nxt && !add_w) break;
+                                                    Z_u += add_w;
+                                                    U_u += (add_w > 0 && ca == 0);
+                                                    ca += add_w;
                                                 }
+                                                p_mix = CacheMix::suffix(gate, dep, max_d, Z_u, U_u).apply(p_mix, ca);
                                                 cur = nxt;
                                             }
                                         }
                                         b_sum += std::max(0.0, -std::log2(std::max(p_mix, 1e-300)));
                                         t_cur += 1;
-                                        if (prev_in_seq == 0 && pc.uni_count(aj) == 0) U_cur += 1;
+                                        if (!c_cur) ++U_cur;
                                     }
                                     if (cw_prev > 0)
                                         lr[cid] += double((k_seg - 1) * cw_prev) * gZ_at[i];
