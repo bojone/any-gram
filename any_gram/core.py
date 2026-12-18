@@ -291,6 +291,12 @@ class AnyGram:
         ``loo`` follows the same numeric threshold convention as ``score()`` (default ``1.0``),
         and ``cache=True`` enables the online document cache (default ``False``).
         Returns (left_gain, right_gain, counts); total deletion loss is -(left_gain + right_gain).
+        On the training corpus, order=1 without cache is exact for a single simultaneous
+        replacement at fixed vocabulary size. Its right gain covers all unchanged positions,
+        including those in documents without w. With cache at order=1 the left gain is exact;
+        the right gain estimates hits and length dilution (docs/perturbation_en.md, Section 6).
+        Higher-order context updates cover at most the next eight positions and stop before
+        the next occurrence of the same source. Each candidate is evaluated independently.
         """
         flat, lens = _pack_docs(docs)
         q_order = self._resolve_query_order(order)

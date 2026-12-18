@@ -7,6 +7,8 @@ import sys
 import tempfile
 import unittest
 from collections import Counter, defaultdict
+from copy import copy
+from dataclasses import dataclass
 from pathlib import Path
 
 import numpy as np
@@ -51,6 +53,7 @@ class RefShrinkageMKN:
         self.SEP = vocab_size
         self.D_glob = self.D_top = [0.5, 0.5, 0.5]
         self.D_cont = {}
+        self._ext = {'occ': {}, 'cstar': {}}
         if order == 1 or N == 0:
             self.p1 = np.full(vocab_size, 1.0 / vocab_size) if N == 0 else self.p_emp
             return
@@ -117,7 +120,6 @@ class RefShrinkageMKN:
 
         self.occ = occ
         self.cstar = cstar
-        self._ext = {}
         for name, counter in (('occ', occ), ('cstar', cstar)):
             index = defaultdict(list)
             for s, c in counter.items():
@@ -165,6 +167,306 @@ class RefShrinkageMKN:
 
     def prob(self, prefix, w):
         return self.prob_and_backoff(prefix, w)[0]
+
+    def bits(self, doc, cache=False):
+        def mix(p, counts, gate):
+            total = sum(c - 0.5 for c in counts.values())
+            local = max(counts[w] - 0.5, 0.)
+            return (len(counts) * p + gate * local) / (len(counts) + gate * total)
+
+        limit = None if self.order is None else self.order - 1
+        uni, tree = Counter(), {}
+        out = []
+        for i, w in enumerate(doc):
+            p, b = self.prob_and_backoff(doc[:i], w)
+            if cache:
+                if i:
+                    p = mix(p, uni, b)
+                for depth in range(1, (i if limit is None else min(i, limit)) + 1):
+                    key = tuple(doc[i - depth:i])
+                    if key not in tree:
+                        tree[key] = Counter({w: 1})
+                        break
+                    p = mix(p, tree[key], 1.0 if depth == limit else b**0.25)
+                    tree[key][w] += 1
+                uni[w] += 1
+            out.append(max(0.0, -math.log2(max(p, 1e-300))))
+        return np.array(out, dtype=np.float64)
+
+
+@dataclass
+class DeletionTrace:
+    """Per-document gains in bits, aligned to original positions. Endpoints retain native lengths."""
+    before: np.ndarray
+    after: np.ndarray
+    left: np.ndarray
+    history: np.ndarray
+    counts: np.ndarray
+    discount: np.ndarray
+
+    @property
+    def fixed_gain(self):
+        return self.left + self.history + self.counts
+
+
+def reference_deletion(docs, vocab_size, order, split, *, cache=False, loo=True, m_prior=1e5, eps=1e-4):
+    """Refitting oracle (perturbation_en.md, Section 2). Exclude by document identity."""
+    w, parts = split
+    docs = [list(d) for d in docs]
+    edited = [[u for x in d for u in (parts if x == w else (x,))] for d in docs]
+    n = None if order == 'inf' else order
+
+    def fit(data):
+        return RefShrinkageMKN(data, vocab_size, n, m_prior, eps)
+
+    def score(ref, d, discounts):
+        fold = copy(ref)
+        fold.D_glob, fold.D_cont, fold.D_top = discounts.D_glob, discounts.D_cont, discounts.D_top
+        return fold.bits(d, cache)
+
+    original, refitted = fit(docs), fit(edited)
+    traces = []
+    for j, (d, dst) in enumerate(zip(docs, edited)):
+        old = fit(docs[:j] + docs[j + 1:]) if loo else original
+        new = fit(edited[:j] + edited[j + 1:]) if loo else refitted
+        mask = np.array([x == w for x in d], dtype=bool)
+        starts = np.cumsum(np.where(mask, len(parts), 1))
+
+        def align(bits):
+            if not len(d):
+                return bits
+            return np.add.reduceat(bits, np.r_[0, starts[:-1]])
+
+        a = score(old, d, original)
+        h = align(score(old, dst, original))
+        c = align(score(new, dst, original))
+        after = score(new, dst, refitted)
+        traces.append(DeletionTrace(a, after, np.where(mask, a - c, 0.), np.where(mask, 0., a - h),
+                                    np.where(mask, 0., h - c), c - align(after)))
+    return traces
+
+
+@dataclass
+class UnigramCacheTerms:
+    """Non-source gains in bits, indexed by original position (perturbation_en.md, Section 6.2)."""
+    hit: np.ndarray
+    length: np.ndarray
+    support: np.ndarray
+    counts: np.ndarray
+    linear_length: np.ndarray
+
+    @property
+    def history(self):
+        return self.hit + self.length + self.support
+
+
+def unigram_cache_terms(docs, vocab_size, split, *, loo=True, eps=1e-4):
+    """Finite changes computed on original prefixes, without scoring the edited sequence."""
+    w, parts = split
+    mult, s = Counter(parts), len(parts) - 1
+    total = Counter(x for d in docs for x in d)
+    terms = []
+    for doc in docs:
+        train = total - Counter(doc) if loo else total
+        z = sum(train.values()) + eps * vocab_size
+        f = train[w]
+        row = UnigramCacheTerms(*np.zeros((5, len(doc))))
+        prefix = Counter()
+        for i, x in enumerate(doc):
+            if x != w:
+                p = (train[x] + eps) / z
+                new_p = (train[x] + eps + mult[x] * f) / (z + s * f)
+                if i == 0:
+                    row.counts[i] = math.log2(new_p / p)
+                else:
+                    h, u = prefix[w], len(prefix)
+                    du = sum(y == w or prefix[y] == 0 for y in mult) - 1 if h else 0
+                    a = max(0., prefix[x] - 0.5)
+                    new_a = max(0., prefix[x] + mult[x] * h - 0.5)
+                    b = i + u / 2
+                    row.hit[i] = math.log2((u * p + new_a) / (u * p + a))
+                    row.length[i] = -math.log1p(s * h / b) / math.log(2.)
+                    row.linear_length[i] = -s * h / (b * math.log(2.))
+                    row.support[i] = (math.log2(((u + du) * p + new_a) / (u * p + new_a))
+                                      - math.log2((b + s * h + du / 2) / (b + s * h)))
+                    row.counts[i] = math.log2(((u + du) * new_p + new_a) / ((u + du) * p + new_a))
+            prefix[x] += 1
+        terms.append(row)
+    return terms
+
+
+def left_row(ref, history, w, parts, j, m):
+    """Materialize one local follower row (perturbation_en.md, Section 4.2)."""
+    raw = ref.order is not None and m == ref.order - 1
+    prefix = tuple(history) + tuple(parts[:j])
+    ctx = prefix[-m:] if m else ()
+    x = parts[j]
+    source = ctx[:m - j] if m >= j else ()
+    row = Counter(dict(ref._ext['occ' if raw else 'cstar'].get(ctx, ())))
+    if j == 0 and x == w:
+        return row
+    if raw:
+        add = ref.occ.get(source + (w,), 0)
+    elif m < j:
+        add = int((w,) in ref.occ and tuple(parts[j - m - 1:j + 1]) not in ref.occ)
+    else:
+        incoming = ref.cstar.get(source + (w,), 0)
+        limit = ref.cstar.get(source, 0) if source else len(ref._ext['cstar'].get((), ()))
+        den = max(1, limit, incoming, row[x])
+        add = incoming - (incoming * row[x] + den // 2) // den
+    if j == 0:
+        row.pop(w, None)
+    if add:
+        row[x] += add
+    return row
+
+
+def interpolate_row(ref, row, ds, z, p, b):
+    total = sum(row.values())
+    if not total:
+        return p, b
+    disc = {y: ref._disc(c, ds) for y, c in row.items()}
+    gamma = sum(disc.values()) / total
+    direct = (row[z] - disc.get(z, 0.)) / total
+    assert 0 <= direct <= 1 and 0 <= gamma <= 1 + 1e-12 and direct + gamma <= 1 + 1e-12
+    return direct + gamma * p, gamma * b
+
+
+def local_left_step(ref, history, w, parts, j):
+    """Fold explicit rows bottom-up without SAM interval compression or early stopping."""
+    x = parts[j]
+    if not history and not j:
+        count = Counter(dict(ref._ext['occ'].get((), ())))
+        total = sum(count.values())
+        freq = count.pop(w, 0)
+        return ((count[x] + parts.count(x) * freq + ref.eps) /
+                (total + (len(parts) - 1) * freq + ref.eps * ref.V)), 1.
+    row = left_row(ref, history, w, parts, j, 0)
+    total = sum(row.values())
+    p = (1 - ref.eps) * row[x] / total + ref.eps / ref.V if total else 1. / ref.V
+    b = 1.
+    depth = len(history) + j
+    if ref.order is not None:
+        depth = min(depth, ref.order - 1)
+    for m in range(1, depth + 1):
+        row = left_row(ref, history, w, parts, j, m)
+        ds = ref.D_top if m + 1 == ref.order else ref.D_cont.get(m + 1, ref.D_glob)
+        p, b = interpolate_row(ref, row, ds, x, p, b)
+    return p, b
+
+
+def local_right_step(ref, full, prefix, t, parts, z):
+    """Fold lower tail, whole bridge rows and shifted upper suffixes, in that order."""
+    shift = len(parts) - 1
+    original = tuple(prefix[-(t + 1):])
+    rest = original[1:]
+    p, b = ref.p_cont_and_backoff(rest, z)
+    depth = len(prefix) + shift
+    if ref.order is not None:
+        depth = min(depth, ref.order - 1)
+    for m in range(t + 1, depth + 1):
+        raw = m + 1 == ref.order
+        rows = ref._ext['occ' if raw else 'cstar']
+        level = m + 1
+        if m <= t + shift:
+            ctx = tuple(parts[-(m - t):]) + rest
+            row = Counter(dict(rows.get(ctx, ())))
+            for y, count in rows.get(original, ()):
+                row[y] += count if raw else 1
+        else:
+            ctx = tuple(prefix[-(m - shift):])
+            row = Counter(dict(rows.get(ctx, ())))
+            if full.cstar.get(ctx, 0) > 1:
+                level = len(ctx) + 1
+        ds = ref.D_top if raw else ref.D_cont.get(level, ref.D_glob)
+        p, b = interpolate_row(ref, row, ds, z, p, b)
+    return p, b
+
+
+@dataclass
+class CacheRightTerms:
+    """Bit gains at each original position. Only the two bridges vary in the four-way contrast."""
+    sam_frozen: np.ndarray
+    document: np.ndarray
+    gate: np.ndarray
+    interaction: np.ndarray
+    hit: np.ndarray
+    length: np.ndarray
+    both: np.ndarray
+
+    @property
+    def separate(self):
+        return self.sam_frozen + self.document + self.hit + self.length
+
+    @property
+    def joint(self):
+        return self.both + self.hit + self.length
+
+
+def cache_right_terms(ref, full, doc, split):
+    """Independent local cache model. Only the original prefix updates the lazy suffix tree."""
+    w, parts = split
+    limit = ref.order - 1 if ref.order else math.inf
+    freq, tree = Counter(), {}
+    gains = CacheRightTerms(*np.zeros((7, len(doc))))
+    source = None
+
+    def mix(p, f, row):
+        if not row:
+            return p, 1.
+        u = len(row)
+        den = u + f * sum(c - 0.5 for c in row.values())
+        return (u * p + f * max(0., row[z] - 0.5)) / den, u / den
+
+    def replay(p, rows, backoff):
+        keep = 1.
+        for depth, row in enumerate(rows, 1):
+            if depth > limit:
+                break
+            p, factor = mix(p, 1. if depth == limit else backoff**0.25, row)
+            keep *= factor
+        return p, keep
+
+    for i, z in enumerate(doc):
+        prefix = tuple(doc[:i])
+        rows = []
+        for d in range(1, min(i, limit) + 1):
+            row = tree.setdefault(prefix[-d:], Counter())
+            rows.append(row)
+            if not row:
+                break
+        if z == w:
+            source = i
+        elif source is not None:
+            p, b = ref.prob_and_backoff(prefix, z)
+            root, _ = mix(p, b, freq)
+            score, keep = replay(root, rows, b)
+            t = i - source - 1
+            if t < min(8, limit):
+                pr, br = local_right_step(ref, full, prefix, t, parts, z)
+                new_root = mix(pr, br, freq)[0]
+                frozen = replay(new_root, rows, b)[0]
+                sam = replay(new_root, rows, br)[0]
+                orig = tree.get(prefix[source:], Counter())
+                bridge = [tree.get(tuple(parts[-j:]) + prefix[source + 1:], Counter()) + orig
+                          for j in range(1, len(parts))]
+                edited = rows[:t] + bridge + rows[t:]
+                local = replay(root, edited, b)[0]
+                both = replay(new_root, edited, br)[0]
+                gains.sam_frozen[i] = math.log2(frozen / score)
+                gains.document[i] = math.log2(local / score)
+                gains.gate[i] = math.log2(sam / frozen)
+                gains.interaction[i] = math.log2(both / sam) - math.log2(local / score)
+                gains.both[i] = math.log2(both / score)
+            added = parts.count(z) * freq[w]
+            hit = max(0., freq[z] + added - 0.5) - max(0., freq[z] - 0.5)
+            scale = keep * b / (len(freq) + b * (i - 0.5 * len(freq))) / score
+            gains.hit[i] = math.log1p(scale * hit) / math.log(2.)
+            gains.length[i] = -scale * root * (len(parts) - 1) * freq[w] / math.log(2.)
+        for row in rows:
+            row[z] += 1
+        freq[z] += 1
+    return gains
 
 
 def ag1_blob_widths(raw):
@@ -466,6 +768,294 @@ class TestAnyGram(unittest.TestCase):
             b_rev = lm_long.score(rep_corpus[::-1], order='inf', loo=1.0)[0]
             self.assertAlmostEqual(b_all, b_rev, places=9)
 
+    def test_deletion_reference(self):
+        # The first two documents collide after expanding 4; the last one is empty.
+        docs = [[4, 4, 2], [0, 1, 0, 1, 2], [2, 0, 2], [1, 4], []]
+        opts = dict(vocab_size=7, m_prior=25.)
+        for w, parts in [(4, (0, 1)), (4, (1, 1, 0)), (6, (0, 1))]:
+            edited = [[u for x in doc for u in (parts if x == w else (x,))] for doc in docs]
+            with AnyGram(n_threads=1, m_prior=25.).fit(docs, 7) as old, \
+                 AnyGram(n_threads=1, m_prior=25.).fit(edited, 7) as new:
+                for order in (1, 2, 3, 6, 'inf'):
+                    for cache in (False, True):
+                        for loo in (False, True):
+                            refs = reference_deletion(docs, order=order, split=(w, parts),
+                                                      cache=cache, loo=loo, **opts)
+                            query = dict(order=order, cache=cache, loo=1. if loo else -1.)
+                            a, f = old.scores(docs, **query), new.scores(edited, **query)
+                            for d, r, before, after in zip(docs, refs, a, f):
+                                np.testing.assert_allclose(r.before, before, rtol=0., atol=1e-11)
+                                np.testing.assert_allclose(r.after, after, rtol=0., atol=1e-11)
+                                offsets = np.r_[0, np.cumsum([len(parts) if x == w else 1 for x in d],
+                                                             dtype=np.int64)]
+                                aligned = [sum(after[i:j]) for i, j in zip(offsets, offsets[1:])]
+                                np.testing.assert_allclose(r.fixed_gain + r.discount, before - aligned,
+                                                           rtol=0., atol=1e-11)
+                                if w not in d:
+                                    self.assertFalse(r.left.any() or r.history.any())
+                                if order == 1:
+                                    self.assertFalse(r.discount.any())
+                                    if not cache:
+                                        self.assertFalse(r.history.any())
+                            if order == 1 and w == 4:
+                                self.assertTrue(refs[2].counts.any())
+
+    def test_refit_evaluation(self):
+        if __package__:
+            from .eval_deletion import evaluate
+        else:
+            from eval_deletion import evaluate
+        docs = [[], [4, 4, 1], [], [0, 1, 0, 1, 1], [1, 3, 1, 3], [4], []]
+        splits = [(4, (0, 1)), (6, (2, 1)), (4, (4, 4, 0)), (1, (3, 0))]
+        for order in (1, 3, 'inf'):
+            for cache in (False, True):
+                result = evaluate(docs, 8, splits, order=order, cache=cache, threads=2)
+                self.assertEqual([r['index'] for r in result['rows']], [0, 2, 3])
+                for row in result['rows']:
+                    w, parts = splits[row['index']]
+                    count = sum(doc.count(w) for doc in docs)
+                    self.assertEqual(row['count'], count)
+                    self.assertEqual(row['delta_tokens'], count * (len(parts) - 1))
+                    refs = reference_deletion(docs, 8, order, (w, parts), cache=cache)
+                    left = sum(r.left.sum() + r.discount[np.asarray(d) == w].sum()
+                               for d, r in zip(docs, refs))
+                    total = sum(r.before.sum() - r.after.sum() for r in refs)
+                    self.assertAlmostEqual(row['refit_left'], left, places=10)
+                    self.assertAlmostEqual(row['refit_right'], total - left, places=10)
+                if order == 1 and not cache:
+                    self.assertLess(max(result['mae_bits_per_occurrence'].values()), 1e-10)
+                    self.assertEqual(result['false_deletes'] + result['missed_deletes'], 0)
+
+    def test_unigram_deletion_terms(self):
+        # Different multiplicities, a source that occurs only in one document,
+        # nonrecursive replacement, duplicate documents, and a missing source.
+        docs = [[2, 0, 1, 0, 1, 0, 1], [2, 0, 1, 0, 1], [2, 1, 0, 2],
+                [0, 1, 2, 2, 1, 0], [], [3, 3, 0], [0, 4, 1], [0, 4, 1]]
+        splits = [(2, (0, 1)), (2, (1, 1, 0)), (3, (0, 4)), (4, (4, 1)), (5, (3, 0))]
+        for data in (docs, [[2, 0, 1, 2]]):
+            for loo in (False, True):
+                expected = []
+                for split in splits:
+                    rows = reference_deletion(data, 6, 1, split, loo=loo)
+                    expected.append([sum(t.left.sum() for t in rows), sum(t.counts.sum() for t in rows),
+                                     sum(d.count(split[0]) for d in data)])
+                for compact in (False, True):
+                    with AnyGram(n_threads=3).fit(data, 6, compact=compact) as model:
+                        for query in (data, data[::-1]):
+                            got = model.score_delete_words(query, splits, order=1, loo=1. if loo else -1.)
+                            np.testing.assert_allclose(np.array(got).T, expected, rtol=0., atol=1e-10)
+
+    def test_unigram_cache_terms(self):
+        docs = [[2, 2, 2, 1, 3], [0, 2, 1, 2, 3], [0, 1, 2, 2, 3], [0, 1, 3], [4, 4], []]
+        splits = [(2, (0, 1)), (2, (1, 1)), (2, (2, 0, 2)), (4, (0, 3)), (5, (0, 1))]
+        for loo in (False, True):
+            expected = []
+            for split in splits:
+                oracle = reference_deletion(docs, 6, 1, split, cache=True, loo=loo)
+                terms = unigram_cache_terms(docs, 6, split, loo=loo)
+                for trace, row in zip(oracle, terms):
+                    np.testing.assert_allclose(row.history, trace.history, rtol=0., atol=1e-11)
+                    np.testing.assert_allclose(row.counts, trace.counts, rtol=0., atol=1e-11)
+                    self.assertTrue(np.all(row.linear_length <= row.length + 1e-14))
+                expected.append([sum(t.left.sum() for t in oracle),
+                                 sum((t.hit + t.linear_length).sum() for t in terms),
+                                 sum(d.count(split[0]) for d in docs)])
+            for compact in (False, True):
+                with AnyGram(n_threads=2).fit(docs, 6, compact=compact) as lm:
+                    got = lm.score_delete_words(docs, splits, order=1, cache=True, loo=1. if loo else -1.)
+                    np.testing.assert_allclose(np.array(got).T, expected, rtol=0., atol=1e-10)
+
+    def test_local_left_rows(self):
+        docs = [[0, 0, 1, 2], [3, 2, 1, 0], [1, 0, 2, 3], [0, 1, 1, 0], []]
+        splits = [(0, (1, 2)), (1, (0, 2, 2)), (2, (3, 2, 1, 3)), (3, (3, 1))]
+        for corpus in (docs, [docs[0]], [[1, 3, 3, 1, 3, 3], [1, 3, 1, 2]]):
+            for order in (2, 3, 4, 6, 'inf'):
+                n = None if order == 'inf' else order
+                full = RefShrinkageMKN(corpus, 5, n, m_prior=23.)
+                with AnyGram(n_threads=1, m_prior=23.).fit(corpus, 5) as lm:
+                    for loo in (False, True):
+                        expected = np.zeros(len(splits))
+                        for d, doc in enumerate(corpus):
+                            ref = full
+                            if loo:
+                                ref = RefShrinkageMKN(corpus[:d] + corpus[d + 1:], 5, n)
+                                ref.D_glob, ref.D_cont, ref.D_top = full.D_glob, full.D_cont, full.D_top
+                            before = ref.bits(doc)
+                            for c, (w, parts) in enumerate(splits):
+                                for i, x in enumerate(doc):
+                                    if x == w:
+                                        after = [local_left_step(ref, doc[:i], w, parts, j)[0]
+                                                 for j in range(len(parts))]
+                                        expected[c] += before[i] + sum(map(math.log2, after))
+                        got = lm.score_delete_words(corpus, splits, order=order, loo=1. if loo else -1.)[0]
+                        np.testing.assert_allclose(got, expected, rtol=0., atol=1e-11)
+
+    def test_left_shared_row_and_full_recursion(self):
+        ref = RefShrinkageMKN([[2]], 3, 2)
+        parts = (0, 0, 1)
+        self.assertEqual(left_row(ref, [], 2, parts, 1, 1), {0: 1})
+        self.assertEqual(left_row(ref, [], 2, parts, 2, 1), {1: 1})
+        refit = RefShrinkageMKN([parts], 3, 2)
+        self.assertEqual(dict(refit._ext['occ'][(0,)]), {0: 1, 1: 1})
+
+        docs = [[2, 2, 0, 2, 2, 0, 2], [0, 1, 2, 2, 2, 2, 1, 2], [1], [2, 1, 2, 2, 2, 2, 0]]
+        parts = (1, 3, 3, 0)
+        ref = RefShrinkageMKN(docs, 4, None, m_prior=23.)
+        with AnyGram(n_threads=1, m_prior=23.).fit(docs, 4) as lm:
+            left, _, counts = lm.score_delete_words(docs, [(2, parts)], order='inf', loo=-1.)
+        exact = 0.
+        for doc in docs:
+            for i, w in enumerate(doc):
+                if w == 2:
+                    exact -= math.log2(ref.prob(doc[:i], w))
+                    for j in range(len(parts)):
+                        exact += math.log2(local_left_step(ref, doc[:i], w, parts, j)[0])
+        self.assertEqual(counts[0], sum(doc.count(2) for doc in docs))
+        self.assertAlmostEqual(left[0], exact, places=11)
+
+    def test_right_bridge_normalization(self):
+        # Both the source and the bridge have multiple common followers.
+        docs = [[0, 2], [1, 2], [0, 3], [1, 3]]
+        with AnyGram(n_threads=1).fit(docs, 5) as model:
+            for n in (2, 3, 6, None):
+                ref = RefShrinkageMKN(docs, 5, n)
+                for parts in ((4, 1), (3, 4, 1)):
+                    row = [local_right_step(ref, ref, [0], 0, parts, z) for z in range(ref.V)]
+                    self.assertAlmostEqual(sum(p for p, b in row), 1., places=13)
+                    self.assertEqual(len({b for p, b in row}), 1)
+                    for z, (p, _) in enumerate(row):
+                        _, right, _ = model.score_delete_words([[0, z]], [(0, parts)], order=n, loo=-1.)
+                        if z == 0:
+                            self.assertEqual(right[0], 0.)
+                        else:
+                            self.assertAlmostEqual(ref.prob([0], z) * 2**right[0], p, places=12)
+
+    def test_bridge_overlap_across_folds(self):
+        # Contexts 0,2 and 1,2 recur across documents; both rows lose followers under LOO.
+        docs = [[0, 2, 3, 1, 2, 3, 0, 2, 5, 1, 2, 6], [0, 2, 5, 1, 2, 3],
+                [0, 2, 6, 1, 2, 6, 0, 2, 3], [1, 2, 5, 0, 2, 3, 1, 2, 5]]
+        splits = [(0, (4, 1)), (0, (5, 4, 1)), (1, (6, 0))]
+        for order in (2, 3, 4, 6, 10, 'inf'):
+            n = None if order == 'inf' else order
+            full = RefShrinkageMKN(docs, 7, n, m_prior=23.)
+            expected = np.zeros(len(splits))
+            for i, doc in enumerate(docs):
+                ref = RefShrinkageMKN(docs[:i] + docs[i + 1:], 7, n)
+                ref.D_glob, ref.D_cont, ref.D_top = full.D_glob, full.D_cont, full.D_top
+                for c, (w, parts) in enumerate(splits):
+                    for e, x in enumerate(doc):
+                        if x != w:
+                            continue
+                        for t, z in enumerate(doc[e + 1:e + 1 + min(8, n - 1 if n else 8)]):
+                            if z == w:
+                                break
+                            prefix = doc[:e + 1 + t]
+                            p, _ = local_right_step(ref, full, prefix, t, parts, z)
+                            expected[c] += math.log2(p / ref.prob(prefix, z))
+            for compact in (False, True):
+                with AnyGram(n_threads=1, m_prior=23.).fit(docs, 7, compact=compact) as lm:
+                    right = lm.score_delete_words(docs, splits, order=order, loo=1.)[1]
+                    np.testing.assert_allclose(right, expected, rtol=0., atol=1e-11)
+
+    def test_cache_bridge_interaction(self):
+        # The last 2 follows 0. The cache rows 0 -> 2 and 1 -> 3 each have one observation.
+        ref = RefShrinkageMKN([[0, 2], [1, 3]], 5, 3)
+        ref.D_cont = {}
+        ref.D_top = ref.D_glob = [0.5] * 3
+        terms = cache_right_terms(ref, ref, [0, 2, 1, 3, 0, 2], (0, (4, 1)))
+        p0 = 0.5 + 0.5 * ref.p1[2]
+        p1 = 0.5 + 0.5 * (0.25 + 0.5 * ref.p1[2])
+        b0, b1 = 0.5, 0.25
+        r0 = (4 * p0 + b0 / 2) / (4 + 3 * b0)
+        r1 = (4 * p1 + b1 / 2) / (4 + 3 * b1)
+
+        def old_path(r, f):
+            return (r + f / 2) / (1 + f / 2)
+
+        def new_path(r, f):
+            return ((2 * r + f / 2) / (2 + f) + 0.5) / 1.5
+
+        p00, frozen = old_path(r0, b0**0.25), old_path(r1, b0**0.25)
+        p10, p01, p11 = old_path(r1, b1**0.25), new_path(r0, b0**0.25), new_path(r1, b1**0.25)
+        self.assertAlmostEqual(terms.sam_frozen[-1], math.log2(frozen / p00), places=12)
+        self.assertAlmostEqual(terms.gate[-1], math.log2(p10 / frozen), places=12)
+        self.assertAlmostEqual(terms.document[-1], math.log2(p01 / p00), places=12)
+        self.assertAlmostEqual(terms.interaction[-1], math.log2(p11 * p00 / (p10 * p01)), places=12)
+        self.assertAlmostEqual(terms.both[-1], math.log2(p11 / p00), places=12)
+        self.assertGreater(abs(terms.interaction[-1]), 1e-4)
+
+    def test_cache_right_terms(self):
+        docs = [[0, 2, 0, 3, 1, 2, 1, 4, 0, 3, 1, 2, 0, 4],
+                [0, 2, 0, 3, 0, 4, 0, 3], [1, 2, 1, 4, 0, 3], [0, 1, 1, 2, 0], []]
+        splits = [(0, (4, 1)), (0, (2, 4, 1)), (1, (3, 0)), (2, (1, 1))]
+        with AnyGram(n_threads=2, m_prior=23.).fit(docs, 5) as model:
+            for order in (2, 3, 4, 6, 10, 'inf'):
+                n = None if order == 'inf' else order
+                full = RefShrinkageMKN(docs, 5, n, m_prior=23.)
+                for loo in (False, True):
+                    expected = np.zeros(len(splits))
+                    for i, doc in enumerate(docs):
+                        fold = full
+                        if loo:
+                            fold = RefShrinkageMKN(docs[:i] + docs[i + 1:], 5, n)
+                            fold.D_glob, fold.D_top, fold.D_cont = full.D_glob, full.D_top, full.D_cont
+                        for j, split in enumerate(splits):
+                            terms = cache_right_terms(fold, full, doc, split)
+                            np.testing.assert_allclose(terms.joint - terms.separate,
+                                                       terms.gate + terms.interaction, rtol=0., atol=1e-12)
+                            if order == 2:
+                                np.testing.assert_array_equal(terms.gate, 0.)
+                            expected[j] += terms.joint.sum()
+                    right = model.score_delete_words(docs, splits, order=order, cache=True,
+                                                     loo=1. if loo else -1.)[1]
+                    np.testing.assert_allclose(right, expected, rtol=0., atol=1e-10)
+
+    def test_cache_bridge_backoff_mass(self):
+        # Stopping at b <= 1e-4 * p changes the suffix gate by enough to move the gain by 0.038 bits.
+        docs = [[0, 2, 0, 3, 1, 2, 1, 4, 0, 1, 0, 3, 4], [2, 3, 3, 3, 4, 2, 5],
+                [2, 1, 1, 4, 5, 5, 1, 1], [3, 4, 0, 5, 2, 1, 2, 0, 4], []]
+        split = (3, (2, 4, 6, 2))
+        ref = RefShrinkageMKN(docs, 7, None, m_prior=23.)
+        expected = sum(cache_right_terms(ref, ref, doc, split).joint.sum() for doc in docs)
+        with AnyGram(n_threads=1, m_prior=23.).fit(docs, 7) as model:
+            right = model.score_delete_words(docs, [split], order='inf', cache=True, loo=-1.)[1]
+            self.assertAlmostEqual(right[0], expected, places=11)
+
+    def test_right_window_ownership(self):
+        docs = [[0, 1, 0, 2, 1, 2], [1, 2, 1, 2, 2, 0], [3, 0, 1, 2, 1, 2]]
+        split = (0, (1, 2))
+        with AnyGram(n_threads=1).fit(docs, 4) as model:
+            for order in (2, 3, 9, 10, 'inf'):
+                for cache in (False, True):
+                    _, right, counts = model.score_delete_words([[0, 0, 0, 0]], [split], order=order,
+                                                               cache=cache, loo=-1.)
+                    self.assertEqual(counts[0], 4)
+                    self.assertAlmostEqual(right[0], 0., places=12)
+
+        # A candidate at distance eight reuses the source's slot after scoring that position.
+        docs = [[0] + [1] * 7 + [2, 3, 0], [3] + [1] * 7 + [4, 2, 0], [0], []]
+        splits = [(0, (3, 4)), (0, (1, 3) * 9), (2, (1, 1)), (0, (4, 3))]
+        with AnyGram(n_threads=1).fit(docs, 5) as model:
+            for order in (9, 10, 'inf'):
+                ref = RefShrinkageMKN(docs, 5, None if order == 'inf' else order)
+                expected = [sum(cache_right_terms(ref, ref, d, s).joint.sum() for d in docs) for s in splits]
+                right = model.score_delete_words(docs, splits, order=order, cache=True, loo=-1.)[1]
+                np.testing.assert_allclose(right, expected, rtol=0., atol=1e-10)
+
+        # The ninth following token can still change under an unbounded model.
+        docs = [[0] + [1] * 9 + [2], [3] + [1] * 9 + [3]]
+        ref = RefShrinkageMKN(docs, 5, None)
+        doc, parts = docs[0], (3, 4)
+        gains = []
+        for t, z in enumerate(doc[1:]):
+            prefix = doc[:t + 1]
+            p, _ = local_right_step(ref, ref, prefix, t, parts, z)
+            gains.append(math.log2(p / ref.prob(prefix, z)))
+        with AnyGram(n_threads=1).fit(docs, 5) as model:
+            right = model.score_delete_words([doc], [(0, parts)], order='inf', loo=-1.)[1][0]
+        self.assertAlmostEqual(right, sum(gains[:8]), places=11)
+        self.assertGreater(abs(sum(gains[8:])), 1e-4)
+
     def test_delete_loo_active_vocabulary(self):
         # Excluding token 4 changes the estimated overlap from 2/5 (round down) to 2/4 (round up).
         train, held_out = [[0, 0, 1, 2, 3]], [[4, 0]]
@@ -593,40 +1183,6 @@ class TestAnyGram(unittest.TestCase):
         ]
         byte_lens = [max(1, len(d) * 3) for d in probe]
 
-        def ref_cache_bits(ref, doc, order):
-            max_d = None if order == 'inf' else (order - 1)
-            out = []
-            uni = Counter()
-            trie = {}  # reversed suffix tuple -> Counter of followers
-
-            def mix(p, counts, gate, target):
-                total = sum(c - 0.5 for c in counts.values())
-                local = max(counts[target] - 0.5, 0.)
-                return (len(counts) * p + gate * local) / (len(counts) + gate * total)
-
-            for t, w in enumerate(doc):
-                p, prod = ref.prob_and_backoff(doc[:t], w)
-                if t:
-                    p = mix(p, uni, prod, w)
-                lim = t if max_d is None else min(t, max_d)
-                matched = []
-                miss_key = None
-                for d in range(1, lim + 1):
-                    key = tuple(doc[t - 1 - i] for i in range(d))
-                    if key not in trie:
-                        miss_key = key
-                        break
-                    fc = trie[key]
-                    p = mix(p, fc, 1.0 if d == max_d else prod**0.25, w)
-                    matched.append(key)
-                out.append(max(0.0, -math.log2(max(p, 1e-300))))
-                for key in matched:
-                    trie[key][w] += 1
-                if miss_key is not None:
-                    trie[miss_key] = Counter({w: 1})
-                uni[w] += 1
-            return np.array(out, dtype=np.float64)
-
         with tempfile.TemporaryDirectory() as td:
             p = Path(td) / 'cache.agm'
             lm = AnyGram(order='inf', m_prior=50.0, n_threads=4).fit(docs, vocab_size=V)
@@ -644,7 +1200,7 @@ class TestAnyGram(unittest.TestCase):
                 # 1. Exact agreement with pure-Python reference across orders and backends.
                 for order in (1, 2, 3, 4, 6, 'inf'):
                     ref = RefShrinkageMKN(docs, V, None if order == 'inf' else order, m_prior=50.0)
-                    want_docs = [ref_cache_bits(ref, d, order) for d in probe]
+                    want_docs = [ref.bits(d, cache=True) for d in probe]
                     want_tot = sum(float(a.sum()) for a in want_docs)
                     for m in models:
                         got_docs = m.scores(probe, order=order, cache=True)
@@ -731,7 +1287,7 @@ class TestAnyGram(unittest.TestCase):
                         ref_ord = None if order == 'inf' else order
                         for i, d in enumerate(docs):
                             refs[i].order = ref_ord
-                            want = ref_cache_bits(refs[i], d, order)
+                            want = refs[i].bits(d, cache=True)
                             self.assertLess(float(np.abs(got[i] - want).max()), 1e-11)
                     # Partial-overlap LOO + cache parity across compact / mmap / unpack.
                     p_loo = Path(td) / 'loo_cache.agm'
