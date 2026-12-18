@@ -395,7 +395,7 @@ python3 tests/eval_deletion.py snapshot.json --order inf --sample 32 --seed 42 -
 
 **第三层：一轮剪枝实际改变了什么？** BytePiece 的 `anygram_prune` 最多做两轮。每轮对当前文档编码，用本轮词频在源词自己的字节串上禁用自身，做 `alt_viterbi_split`。冻结本轮 token 流、拆分和内部 $`V`$，以 `loo=1` 查询指定阶数。默认走普通模型；做 Cache 实验时，剪枝回调与启用时的 LOO 停止探针要采用相同配置。
 
-`solve_prune` 接收 `dnll` $`=-\widehat G_w`$、`dtok` $`=s\cdot\mathrm{counts}`$。初选条件为 $`\operatorname{round}(10^6(\mathrm{dnll}+\lambda\thinspace\mathrm{dtok}))\lt0`$，半整数向远离零的方向舍入。$`\lambda=0`$ 时就是工具检查的收益方向。词表上限可能要求补足删除数；压缩率约束还会调整 $`\lambda`$，并在同时禁用所选词后重算嵌套拆分长度。
+`solve_prune` 接收 `dnll` $`=-\widehat G_w`$、`dtok` $`=s\cdot\mathrm{counts}`$。初选条件为 $`\mathrm{round}(10^6(\mathrm{dnll}+\lambda\thinspace\mathrm{dtok}))\lt0`$，半整数向远离零的方向舍入。$`\lambda=0`$ 时就是工具检查的收益方向。词表上限可能要求补足删除数；压缩率约束还会调整 $`\lambda`$，并在同时禁用所选词后重算嵌套拆分长度。
 
 对本轮选中的不同源词集合 $`D`$，记 $`G_B`$ 为固定 $`V`$ 同时展开一次并重训的收益，$`G_R`$ 为实际删除、全语料重新分词并按新词表重训的收益。以同一原始 LOO 损失为起点，有
 

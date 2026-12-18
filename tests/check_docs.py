@@ -5,8 +5,8 @@ Enforces GitHub Flavored Markdown + MathJax safety rules:
      followed by a newline (GitHub's CommonMark parser unescapes ``\\,`` -> ``,``, ``\\;`` -> ``;``,
      ``\\{`` -> ``{``, ``\\}`` -> ``}``, ``\\!`` -> ``!``, and mid-line ``\\\\`` -> ``\\``; use
      ``\\thinspace``, ``\\quad``, ``\\lbrace``, ``\\rbrace``, and put a newline after ``\\\\``).
-  2. Inside both ``$$ ... $$`` and ``$`...`$`` math: no ``\\thickspace`` (unsupported by
-     MathJax) or raw ``<`` or ``>`` (GitHub's
+  2. Inside both ``$$ ... $$`` and ``$`...`$`` math: no ``\\thickspace`` or ``\\operatorname``
+     (unsupported on GitHub) or raw ``<`` or ``>`` (GitHub's
      ``<math-renderer>`` double-escapes inline ``<``/``>`` to ``&amp;lt;``/``&amp;gt;``, causing
      MathJax ``Extra open brace or missing close brace``; always use ``\\lt`` / ``\\gt``).
   3. Inside ``$`...`$`` inline math: no ``\\!``, no ``\\\\``, and no unescaped ``|`` in tables.
@@ -59,9 +59,10 @@ def check_file(path: Path, anchor_cache: dict[Path, set[str]]) -> list[str]:
     no_code = re.sub(r'```.*?```', lambda m: '\n' * m.group(0).count('\n'), txt, flags=re.S)
 
     for m in re.finditer(r'\$\$(.*?)\$\$|\$`(.*?)`\$', no_code, flags=re.S):
-        if r'\thickspace' in m[0]:
-            ln = no_code[:m.start()].count('\n') + 1
-            errs.append(f'{rel}:{ln}: unsupported \\thickspace (use \\thinspace or \\quad)')
+        for macro, hint in ((r'\thickspace', r'\thinspace or \quad'), (r'\operatorname', r'\mathrm')):
+            if macro in m[0]:
+                ln = no_code[:m.start()].count('\n') + 1
+                errs.append(f'{rel}:{ln}: unsupported {macro} (use {hint})')
 
     # 1. Balanced $$ display blocks.
     fence_lines = [i + 1 for i, l in enumerate(no_code.splitlines()) if l.strip() == '$$']
