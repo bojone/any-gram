@@ -73,6 +73,10 @@ $$
 
 where $`u s`$ prepends token $`u`$ to the left of $`s`$ and $`\langle \mathrm{s}\rangle`$ marks document starts. In words, $`c^\ast(s)`$ counts how many *distinct* tokens immediately precede $`s`$ anywhere in the training corpus (appearing at a document start counts as one left neighbor $`\langle \mathrm{s}\rangle`$).
 
+> **Why count each left neighbor only once?** Teh (2006) gives an interpretation using a hierarchical Pitman–Yor language model. Suppose each distinct word observed after a given context occupies exactly one “table.” Each table contributes one count to the next shorter context. Thus a left neighbor $`u`$ contributes 1 to $`c^\ast(s)`$ regardless of how often $`us`$ occurs. Setting the strength parameters to zero then recovers classical interpolated Kneser–Ney. MKN keeps this counting rule and varies the discount by frequency bin.
+>
+> Reference: Yee Whye Teh. [*A Hierarchical Bayesian Language Model Based On Pitman-Yor Processes*](https://aclanthology.org/P06-1124/). COLING–ACL 2006, pp. 985–992. See [§5, Eqs. (12) and (15)–(16)](https://aclanthology.org/P06-1124.pdf#page=5).
+
 #### Recursion
 
 With single-`<s>` boundary truncation (contexts never cross document starts and no extra padding symbols are prepended), standard interpolated MKN-$`n`$ predicts $`w = w_i`$ (preceded by $`i - 1`$ tokens) as follows:
@@ -471,7 +475,7 @@ Suppose an article repeatedly mentions a “suffix automaton”. The second time
 
 Let $`h = w_{\lt t}`$ be the current prefix, $`c_t(w)`$ the number of occurrences of $`w`$ in it, and $`U_t`$ the number of distinct tokens. Along with $`P_{\mathrm{AG}}(w \mid h)`$, the global model computes $`b(h)`$, the product of the backoff weights down to order 1.
 
-At $`t = 0`$, use the global prediction directly. Otherwise each token contributes half a count on its first occurrence and one per repeat: $`a(c)=\max(c-1/2,0)`$. Set the prior strength to the number of distinct tokens:
+At $`t = 0`$, use the global prediction directly. Otherwise each token contributes half a count on its first occurrence and one per repeat: $`a(c)=\max(c-1/2,0)`$. Weight the global prediction by the number of distinct tokens $`U_t`$ and scale the discounted document counts by $`b(h)`$:
 
 $$
 P^{(1)}(w \mid h) = \frac{U_t P_{\mathrm{AG}}(w \mid h) + b(h)a(c_t(w))}{U_t + b(h)(t-U_t/2)}.
@@ -494,6 +498,19 @@ $$
 **Normalization.** Each distinct follower loses half a count exactly once, so the discounted counts sum to $`t-U_t/2`$ and $`Z_u-U_u/2`$, respectively. If the previous prediction sums to one, so does the next. This gives the distribution used by `next_probs()` and `generate()`.
 
 **Leave-one-out.** The deduction in Section 5 affects the global prediction and backoff mass, not the document prefix. In fixed-discount tests, per-token differences from removing the training document, refitting, and enabling the cache were below $`10^{-11}`$.
+
+#### Connection to the Pitman–Yor process
+
+Both cache layers mix local counts with the previous prediction $`q(w)`$. The frequency layer uses $`q=P_{\mathrm{AG}}`$ and $`f=b(h)`$; a suffix layer uses $`q=P^{(k-1)}`$ and $`f=f_j`$. Write $`c_w,Z,U`$ for the local count of token $`w`$, the total count and the number of distinct tokens.
+
+Under the one-table-per-type approximation from Section 1.2, token $`w`$ occupies $`t_w=\mathbf{1}[c_w\gt 0]`$ tables, giving $`U`$ tables in total. Set the discount to $`d=1/2`$ in [Teh (2006), Eq. (12)](https://aclanthology.org/P06-1124.pdf#page=5). For a nonempty layer with $`f\gt 0`$, set the strength to $`\theta=U(1/f-1/2)`$. Multiplying the numerator and denominator by $`f`$ gives the cache formula exactly:
+
+$$
+P(w)=\frac{c_w-\tfrac12 t_w+(\theta+U/2)q(w)}{Z+\theta}
+=\frac{f\thinspace a(c_w)+Uq(w)}{U+f(Z-U/2)}.
+$$
+
+This identity explains the gate: each distinct token loses half a count exactly once, while a smaller $`f`$ raises the effective strength $`\theta`$ and gives the previous prediction more weight. If $`f=0`$ or the layer is empty, return $`q(w)`$ directly. The correspondence is at the level of a single predictive update; `any-gram` computes the weights directly from the current prefix and global backoff mass.
 
 ### 7.3 How does splitting a token affect the cache?
 
