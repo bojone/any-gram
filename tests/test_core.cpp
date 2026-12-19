@@ -6,7 +6,7 @@ void check_owned_unpack(uint32_t V) {
     uint32_t tokens[] = {0, 1, V - 1, 0, 1, V - 1, 1, V - 1, 2, 1, V - 1, 2};
     uint32_t lens[] = {6, 6};
     auto* m = static_cast<AnyGramModel<IdxT>*>(
-        fit_impl<IdxT>(tokens, lens, 2, V, 0, 1e5, 1e-4, 4, 0));
+        fit_impl<IdxT>({tokens, lens, 2}, V, 0, 1e5, 1e-4, 4, 0));
     assert(m);
     uint32_t bad_prefix[] = {V, 0, 1, 2};
     std::vector<double> probs(V);
@@ -99,7 +99,7 @@ void check_statistics() {
     using Model = AnyGramModel<uint32_t>;
     uint32_t tokens[] = {0,1,2, 3,1,2, 3,1,2, 4,1,5};
     uint32_t lens[] = {3,3,3,3};
-    auto* m = static_cast<Model*>(fit_impl<uint32_t>(tokens, lens, 4, 6, 0, 1e5, 1e-4, 1, 0));
+    auto* m = static_cast<Model*>(fit_impl<uint32_t>({tokens, lens, 4}, 6, 0, 1e5, 1e-4, 1, 0));
     assert(m);
     m->prepare_top(2, 1);
     Model::View<true> vw(*m);
@@ -118,6 +118,15 @@ void check_statistics() {
     const uint32_t v = vw.root(1), dst = vw.trans(v, 2);
     assert(full.occ(dst) == 3 && fold.occ(dst) == 2);
     assert(full.cstar(1, dst) == 2 && fold.cstar(1, dst) == 1);
+    assert(full.edge(v, 1, 2).count == 2 && fold.edge(v, 1, 2).count == 1);
+    // An exact walk must stop at the first miss, even when the suffix 1,2 survives.
+    assert(fold.walk(0, tokens + 1, 2) == dst && !fold.walk(0, tokens, 3));
+    auto bridge = Model::Cursor::exact(full.next(0, 0), 1, vw.S_rep);
+    assert(bridge.in_leaf);
+    bridge.extend_exact(full, 1);
+    assert(bridge.in_leaf && bridge.l == 2 && bridge.leaf_next(vw) == 2);
+    bridge.extend_exact(full, 3);
+    assert(bridge.l == 0);
     std::unordered_map<uint32_t, double> sums;
     const auto raw = fold.node_raw(v, 1, 2, sums);
     const auto cont = fold.node_cont(v, 1, m->discounts_at(2));
@@ -129,10 +138,30 @@ void check_statistics() {
     std::puts("Full and excluded rows: raw counts, continuation counts and support: passed");
 }
 
+void check_fold_selection() {
+    using Model = AnyGramModel<uint32_t>;
+    const uint32_t train[] = {0,1,2, 3,4,5}, lens[] = {3,0,3};
+    auto* m = static_cast<Model*>(fit_impl<uint32_t>({train, lens, 3}, 6, 0, 1e5, 1e-4, 1, 0));
+    assert(m);
+    Model::View<true> vw(*m);
+    m->ensure_loo_meta(vw);
+    const uint32_t query[] = {3,4,5, 0,1,2}, length[] = {6};
+    const Documents docs(query, length, 1);
+    Model::MatchState match;
+    auto collect = [&] { match.collect(vw, docs[0], length[0]); };
+    // Overlapping hits cover exactly half per candidate. Break ties in training order.
+    assert(m->select_fold(vw, docs, 0, match, 0.5, 1, collect));
+    assert(match.coverage.count == 6 && match.excluded.e_beg == 1 && match.excluded.excl_len == 3);
+    assert(!m->select_fold(vw, docs, 0, match, 0.51, 1, collect));
+    assert(match.excluded.excl_len == 0 && !match.excluded.uni_cnt.get(0));
+    delete m;
+    std::puts("Unique-span coverage, fold ties and reset: passed");
+}
+
 void check_candidate_index() {
     using Model = AnyGramModel<uint32_t>;
     uint32_t train[] = {1, 2, 2, 3}, lens[] = {4};
-    auto* m = static_cast<Model*>(fit_impl<uint32_t>(train, lens, 1, 128, 0, 1e5, 1e-4, 1, 0));
+    auto* m = static_cast<Model*>(fit_impl<uint32_t>({train, lens, 1}, 128, 0, 1e5, 1e-4, 1, 0));
     assert(m);
     Model::View<true> vw(*m);
     uint32_t words[] = {2, 0, 2, 3};
@@ -171,7 +200,7 @@ void check_step_trace() {
                          0,1,2,3,4,5,6,7,8,9,2,3,4,6,
                          2,3,4,6,7,8,7,8,7,8,7,8,1,0};
     uint32_t lens[] = {14,14,14};
-    auto* m = static_cast<Model*>(fit_impl<uint32_t>(tokens, lens, 3, 11, 0, 1e5, 1e-4, 1, 0));
+    auto* m = static_cast<Model*>(fit_impl<uint32_t>({tokens, lens, 3}, 11, 0, 1e5, 1e-4, 1, 0));
     assert(m);
     for (int order : {1, 2, 3, 5, 9, 10, 0}) {
         if (order) m->prepare_top(order, 1);
@@ -181,7 +210,8 @@ void check_step_trace() {
         std::vector<uint32_t> matched;
         if constexpr (LOO) m->build_matched_excl(vw, 1, 15, fold, matched);
         auto* ex = LOO ? &fold : nullptr;
-        const auto totals = Model::Statistics<true, LOO>{vw, ex}.totals();
+        const Model::Statistics<true, LOO> stats{vw, ex};
+        const auto totals = stats.totals();
         Model::BridgeMemo memo;
         Model::StepOut out(order, memo.raw_sd);
         const uint32_t limit = order ? std::min(Model::kDeleteHorizon, uint32_t(order - 1))
@@ -193,18 +223,18 @@ void check_step_trace() {
             const auto* doc = tokens + 14 * d;
             for (uint32_t i = 0; i < 14; ++i) {
                 const auto before = st;
-                const auto predicted = m->score_step<true, LOO>(
-                    vw, ex, st, doc[i], i == 0, order, totals, Model::StepTrace(out));
+                const auto predicted = m->score_step(
+                    stats, st, doc[i], i == 0, order, totals, Model::StepTrace(out));
                 auto plain = before;
-                const auto direct = m->score_step<true, LOO>(vw, ex, plain, doc[i], i == 0, order, totals);
+                const auto direct = m->score_step(stats, plain, doc[i], i == 0, order, totals);
                 assert(predicted.p == direct.p && predicted.backoff == direct.backoff);
                 if (!i) assert(out.up_lim == 0);
                 // Re-score each suffix independently. Below the finite top all layers are continuation rows.
                 for (uint32_t t = 0; t < std::min(i, limit); ++t) {
                     Model::Cursor suffix;
                     for (uint32_t j = i - t; j < i; ++j)
-                        suffix.advance<true, LOO>(vw, doc[j], 0, m->corpus_len, m->V, ex);
-                    const auto tail = m->score_step<true, LOO>(vw, ex, suffix, doc[i], false, 0, totals);
+                        suffix.advance(stats, doc[j], 0);
+                    const auto tail = m->score_step(stats, suffix, doc[i], false, 0, totals);
                     assert(std::abs(out.tail[t].p - tail.p) < 1e-14);
                     assert(std::abs(out.tail[t].backoff - tail.backoff) < 1e-14);
                     const auto restored = out.restore({.125, .625}, t);
@@ -216,12 +246,12 @@ void check_step_trace() {
                 for (uint32_t t = 0; t < std::min(before.l, limit); ++t) {
                     const Model::Cursor missing{};
                     const auto source = vw.root(doc[i - t - 1]);
-                    const auto full = m->del_score_restored<true, LOO>(
-                        vw, ex, before, &missing, 1, doc[i], t, source, true, order, memo);
+                    const auto full = m->del_score_restored(
+                        stats, before, &missing, 1, doc[i], t, source, true, order, memo);
                     const auto up = out.upper_at(t);
                     auto fast = up.upper;
-                    fast.append(m->del_bridge_layer<true, LOO>(vw, ex, missing, before, t + 1, t,
-                                                               doc[i], up.wdeg, up.wz, order, memo));
+                    fast.append(m->del_bridge_layer(
+                        stats, missing, before, t + 1, t, doc[i], up.wdeg, up.wz, order, memo));
                     assert(std::abs(fast.direct - full.direct) < 1e-14);
                     assert(std::abs(fast.keep - full.keep) < 1e-14);
                 }
@@ -235,21 +265,21 @@ void check_bridge_row() {
     using Model = AnyGramModel<uint32_t>;
     uint32_t tokens[] = {0, 2, 1, 2, 0, 3, 1, 3};
     uint32_t lens[] = {2, 2, 2, 2};
-    auto* m = static_cast<Model*>(fit_impl<uint32_t>(tokens, lens, 4, 5, 0, 1e5, 1e-4, 1, 0));
+    auto* m = static_cast<Model*>(fit_impl<uint32_t>({tokens, lens, 4}, 5, 0, 1e5, 1e-4, 1, 0));
     assert(m);
     for (int order : {2, 3, 0}) {
         if (order) m->prepare_top(order, 1);
         Model::View<true> vw(*m);
         Model::Cursor bridge{vw.root(1), 1, 1}, source{vw.root(0), 1, 1};
         const double* D = order == 2 ? m->D_top : m->discounts_at(2);
-        auto correction = m->bridge_intersection<true, false>(vw, nullptr, bridge.v_rep,
-                                                              source.v_rep, 1, order == 2, D);
+        const Model::Statistics<true, false> stats{vw, nullptr};
+        auto correction = m->bridge_intersection(stats, bridge.v_rep, source.v_rep, 1, order == 2, D);
         Model::BridgeMemo memo;
         memo.first = &correction;
         double sum = 0.;
         for (uint32_t z = 0; z < 5; ++z) {
-            const auto row = m->del_bridge_layer<true, false>(vw, nullptr, bridge, source, 1, 0, z, 2,
-                                                              z == 2 || z == 3, order, memo);
+            const auto row = m->del_bridge_layer(
+                stats, bridge, source, 1, 0, z, 2, z == 2 || z == 3, order, memo);
             assert(std::abs(row.keep - D[1] / 2.) < 1e-12);
             sum += row.direct + row.keep * m->p1[z];
         }
@@ -302,7 +332,7 @@ void check_bridge_memo() {
     using Model = AnyGramModel<uint32_t>;
     uint32_t tokens[] = {0,1,2, 0,1,3, 4,1,2, 4,1,3, 5,1,2, 5,1,2, 6,1,3, 6,1,3};
     uint32_t lens[] = {3, 3, 3, 3, 3, 3, 3, 3};
-    auto* m = static_cast<Model*>(fit_impl<uint32_t>(tokens, lens, 8, 7, 0, 1e5, 1e-4, 1, 0));
+    auto* m = static_cast<Model*>(fit_impl<uint32_t>({tokens, lens, 8}, 7, 0, 1e5, 1e-4, 1, 0));
     assert(m);
     Model::View<true> vw(*m);
     m->ensure_loo_meta(vw);
@@ -310,9 +340,10 @@ void check_bridge_memo() {
     Model::BridgeMemo memo;
     memo.rows.resize(1);
     const double D[] = {0.5, 0.5, 0.5};
+    const Model::Statistics<true, true> stats{vw, &ex};
     auto delta = [&](uint32_t x, uint32_t y) {
         uint32_t a = vw.trans(vw.root(x), 1), b = vw.trans(vw.root(y), 1);
-        return m->bridge_delta<true, true>(vw, &ex, a, b, 2, 1, true, D, memo);
+        return m->bridge_delta(stats, a, b, 2, 1, true, D, memo);
     };
     ex.reset(0, 0, 0);
     assert(delta(0, 4) == -1.0);
@@ -342,7 +373,7 @@ void check_bridge_changes() {
         }
         lens.push_back(tokens.size() - beg);
     }
-    auto* m = static_cast<Model*>(fit_impl<uint32_t>(tokens.data(), lens.data(), 4, 12, 0, 1e5, 1e-4, 1, 0));
+    auto* m = static_cast<Model*>(fit_impl<uint32_t>({tokens.data(), lens.data(), 4}, 12, 0, 1e5, 1e-4, 1, 0));
     assert(m);
     Model::View<true> vw(*m);
     m->ensure_loo_meta(vw);
@@ -352,9 +383,9 @@ void check_bridge_changes() {
     std::vector<uint32_t> matched;
     m->build_matched_excl(vw, 1, 1 + lens[0], ex, matched);
     const double D[] = {0.4, 0.85, 1.3};
+    const Model::Statistics<true, true> stats{vw, &ex};
     for (bool tracked : {false, true}) {
         if (tracked) {
-            const Model::Statistics<true, true> stats{vw, &ex};
             for (auto v : {a, b}) stats.context<true>(v, stats.correction(v));
             unsigned mask = 0;
             ex.for_changes(*ex.find_node(a), [&](const auto& e) {
@@ -370,7 +401,7 @@ void check_bridge_changes() {
                 // After exclusion only 5 and 7 survive on both sides. At depth 1 the rows are implicit.
                 double want = merge_discount(1, raw ? 3 : 1, D)
                             + merge_discount(raw || depth == 2 ? 3 : 1, raw ? 3 : 1, D);
-                double got = m->bridge_delta<true, true>(vw, &ex, a, b, depth, 1, raw, D, memo);
+                double got = m->bridge_delta(stats, a, b, depth, 1, raw, D, memo);
                 assert(std::abs(got - want) < 1e-12);
             }
         }
@@ -558,7 +589,7 @@ void check_deep_hld_fallback() {
     toks.insert(toks.end(), L, 0);
     uint32_t lens[] = {uint32_t(L + 1), uint32_t(L + 1)};
     auto* m = static_cast<AnyGramModel<uint32_t>*>(
-        fit_impl<uint32_t>(toks.data(), lens, 2, 4, 0, 1e5, 1e-4, 4, 0));
+        fit_impl<uint32_t>({toks.data(), lens, 2}, 4, 0, 1e5, 1e-4, 4, 0));
     assert(m);
     // Walk 0^1 .. 0^L from root: 0^1..0^(L-1) have left neighbors {0,1,2} (c* = 3);
     // 0^L has left neighbors {1,2} (c* = 2).
@@ -607,6 +638,7 @@ int main() {
     check_mkn_rows();
     check_interval_products();
     check_statistics();
+    check_fold_selection();
     check_candidate_index();
     check_step_trace<false>();
     check_step_trace<true>();
