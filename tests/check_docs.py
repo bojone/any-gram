@@ -13,6 +13,7 @@ Enforces GitHub Flavored Markdown + MathJax safety rules:
   4. No bare inline ``$...$`` math, and balanced ``$$`` and ``$`...`$`` delimiters.
   5. All relative Markdown links and ``#anchor`` targets exist.
   6. Bilingual symmetry: every doc file has a matching ``*_en.md`` pair.
+  7. Single underscores in display math must not pair as CommonMark emphasis.
 """
 
 from __future__ import annotations
@@ -24,6 +25,23 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 _CM_PUNCT_RE = re.compile(r'\\([!"#$%&\'()*+,\-./:;<=>?@\[\\\]^_`{|}~])')
+
+
+def _emphasis_start(block: str) -> int | None:
+    """First pair of isolated underscores that can delimit emphasis in display math."""
+    def boundary(ch: str) -> bool:
+        return ch.isspace() or unicodedata.category(ch)[0] in 'PS'
+
+    start = None
+    for match in re.finditer(r'(?<![\\_])_(?!_)', block):
+        i = match.start()
+        left = block[i - 1] if i else ' '
+        right = block[i + 1] if i + 1 < len(block) else ' '
+        if start is not None and not left.isspace() and boundary(right):
+            return start
+        if boundary(left) and not right.isspace():
+            start = i
+    return None
 
 
 def _github_slug(heading: str) -> str:
@@ -69,10 +87,15 @@ def check_file(path: Path, anchor_cache: dict[Path, set[str]]) -> list[str]:
     if len(fence_lines) % 2 != 0:
         errs.append(f'{rel}: unbalanced $$ fence (count={len(fence_lines)})')
 
-    # 2. Display math: no CommonMark-eaten \<punct> (except \\\n), and no raw < / >.
+    # 2. Display math: check CommonMark escaping, emphasis and raw angle brackets.
     for m in re.finditer(r'\$\$(.*?)\$\$', no_code, flags=re.S):
         blk = m.group(1)
         line0 = no_code[:m.start()].count('\n') + 1
+        start = _emphasis_start(blk)
+        if start is not None:
+            ln = line0 + blk[:start].count('\n')
+            errs.append(f'{rel}:{ln}: paired underscores inside $$ can become CommonMark emphasis '
+                        "(use x_i' instead of x'_i or put spaces around the subscript marker)")
         for pm in _CM_PUNCT_RE.finditer(blk):
             ch = pm.group(1)
             if ch == '\\' and re.match(r'\s*(?:\n|$)', blk[pm.end():]):

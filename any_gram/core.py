@@ -293,9 +293,10 @@ class AnyGram:
         Returns (left_gain, right_gain, counts); total deletion loss is -(left_gain + right_gain).
         On the training corpus, order=1 without cache is exact for a single simultaneous
         replacement at fixed vocabulary size. Its right gain covers all unchanged positions,
-        including those in documents without w. With cache at order=1 the left gain is exact;
-        the right gain estimates hits and length dilution (docs/perturbation_en.md, Section 6).
-        Higher-order context updates cover at most the next eight positions and stop before
+        including those in documents without w. With cache at order=1 the left gain is exact.
+        At all cached orders, the right gain includes an isolated hit term and first-order
+        estimates for prefix length and distinct token count (docs/perturbation_en.md, Section 6).
+        Higher-order context bridges cover at most the next eight positions and stop before
         the next occurrence of the same source. Each candidate is evaluated independently.
         """
         flat, lens = _pack_docs(docs)

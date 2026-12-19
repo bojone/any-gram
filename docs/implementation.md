@@ -98,10 +98,10 @@
 
 ### 4.2 文档级留一法
 
-普通打分和留一打分共用 `score_step`。不同之处在于，留一打分会为每篇文档建立临时排除表，不修改共享索引。
+普通打分和留一打分共用 `score_step`。它和拆词预测的 `del_score_step` 都返回 `ProbMass{p, prod}`，分别为全局概率和回退质量。调用方按需混合文档缓存，最后用 `token_bits` 取对数。留一打分为每篇文档建立临时排除表，共享索引只读。
 
 1. **定位文档**。`find_exact_doc` 先匹配完整文档，未命中时由 `find_matched_doc` 按唯一片段的覆盖率选择候选。待测集合与训练流完全一致时可跳过逐篇查找。
-2. **汇总计数**。`build_excl_table` 记录各位置的代表状态，再沿后缀链接自底向上汇总排除量。每个线程复用一份 `ExclTable`。
+2. **汇总计数**。外部查询按覆盖率命中时，打分和删词微扰共用 `build_matched_excl`。它读取命中的完整训练文档，找出从哪个位置起，以 `SEP` 开头的前缀只出现一次（`leaf_from`）。扣掉这篇文档后，相应前缀会失去 `SEP` 这个左邻。`build_excl_table` 记录各位置的代表状态，再沿后缀链接自底向上汇总排除量。每个线程复用一份 `ExclTable`。
 3. **计算概率**。`alive_dst` 与 `cstar_at` 过滤失效状态，`ensure_cont_cache` 与 `top_gamma_loo` 按需修正回退权重。
 
 ### 4.3 下一词分布与采样
@@ -163,8 +163,8 @@ C 接口分别为 `ag_score_cache`、`ag_next_probs_cache`、`ag_generate_cache`
 - **写盘（`write_blobs_parallel`）**：POSIX 下先 `ftruncate` 预置文件大小，将全部块切为 32 MiB 分片，最多 16 线程并行 `pwrite`；Linux 下每 128 MiB 双窗口流水线调用 `sync_file_range` + `posix_fadvise(POSIX_FADV_DONTNEED)` 及时异步刷盘并回收脏页，防止百 GB 写盘触发内核脏页比例卡顿。
 - **加载校验（`load()`）**：严格检查魔数 `ANYGRAM1`、参数范围、每块长度一致性、文件末尾无多余字节、每一行 `D_cont` 处于合法区间且末行精确等于 `D_glob`，任何损坏或非本格式文件立即拒绝返回。
 - **`unpack=True`、`fit(..., compact=False)` 与再保存**：`unpack()` 并行把紧凑结构展开为缓存行对齐的 `FlatNode` 数组 + 8 字节边表 + 拥有内存的 `corpus / p_emp / p1 / D_cont`，随即释放全部紧凑数组并关闭 `mmap`；`fit(..., compact=False)`（C API `ag_fit_trainer`）则在回退权重计算同一趟内直接融合写入 `FlatNode` 并立即释放构建期宽数组，省去 `tot_cs / gamma_cont` 中间数组与紧凑/解包往返。若对平铺句柄调用 `save()`，`save()` 自动从 `FlatNode` 原地重新 `compact()` 后写出标准 `ANYGRAM1`，零多余整表拷贝。
-- **删词微扰（`score_delete_words_impl`）**：复用 `detect_own_corpus` 和文档级 LOO。普通一阶的 `UnigramDeletion` 按扣除次数汇总各折，再对出现源词的折做稀疏修正。其余路径按目标位置扫描，先结算早先替换对当前位置的影响，再用 `del_score_step` 预测当前位置的各拆分子步，最后更新文档缓存。
-- **右端工作区**：`score_step<Compact, LOO, RecordTail>` 仅为当前目标保留下段概率和回退质量。二段拆分在 2 至 9 阶和无穷阶复用 `Up1Slot` 的上段及 `del_bridge_layer` 的查边结果。其余情况用 `del_score_restored` 计算上段和中段。`windows` 按源位置循环存放最近 8 步的候选游标；`pending` 记录槽内偏移，允许同源候选的游标数组扩容。开启缓存时在 `update_only` 前以新回退质量重放 `PrefixCache::bridge`，另存每位置一个 `double`（`gZ_at`）供逆向累加长度项。
+- **删词微扰（`score_delete_words_impl`）**：复用 `detect_own_corpus` 和文档级 LOO。普通一阶的 `UnigramDeletion` 按扣除次数汇总各折。平滑量极小、概率可能触及下限时，折内未见词另按扣除长度分组。只对查询文档或排除文档中出现源词的折做稀疏修正。其余路径按目标位置扫描，先结算早先替换对当前位置的影响，再用 `del_score_step` 预测当前位置的各拆分子步，最后更新文档缓存。
+- **右端工作区**：`score_step<Compact, LOO, RecordTail>` 仅为当前目标保留下段概率和回退质量。二段拆分在 2 至 9 阶和无穷阶复用 `Up1Slot` 的上段及 `del_bridge_layer` 的查边结果。其余情况用 `del_score_restored` 计算上段和中段。`windows` 按源位置循环存放最近 8 步的候选游标；`pending` 记录槽内偏移，允许同源候选的游标数组扩容。开启缓存时在 `update_only` 前以新回退质量重放 `PrefixCache::bridge`。每个线程为每个候选保留一个 `PrefixCut`，记录上次源词处的两个梯度前缀和与当前种类差。遇到下一次源词或文末时，用 `close_interval` 结算开区间；两次源词之间的首次子词命中在预测后才使种类差减一。
 
 ## 6. Python 前端与输入校验（`core.py`）
 

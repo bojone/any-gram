@@ -83,6 +83,45 @@ void check_bridge_row() {
     std::puts("Shared-follower bridge normalization: passed");
 }
 
+template <typename IdxT>
+void check_bridge_bank() {
+    using Model = AnyGramModel<IdxT>;
+    typename Model::BridgeBank bank(1);
+    const IdxT base = sizeof(IdxT) == 8 ? IdxT((1ULL << 32) + 7) : IdxT(7);
+    auto probe = [&](IdxT a, IdxT b, uint32_t m, double value, bool shared) {
+        bool miss = false;
+        auto result = bank.get(0, a, b, m, [&] {
+            miss = true;
+            return typename Model::BridgeDelta{value, shared};
+        });
+        assert(result.value == value && result.shared == shared);
+        return miss;
+    };
+    assert(probe(base, 9, 2, 0., true));
+    assert(probe(9, base, 2, 0., false));
+    assert(probe(base, 9, 3, -1., true));
+    assert(probe(base, 8, 2, -2., true));
+    assert(probe(7, 8, 4, -3., true));
+    assert(probe(7, 8, 4, -3., true));
+    assert(!probe(base, 9, 2, 0., true));
+    assert(!probe(9, base, 2, 0., false));
+    assert(!probe(base, 9, 3, -1., true));
+    assert(!probe(base, 8, 2, -2., true));
+
+    typename Model::BridgeBank concurrent(256);
+    parallel_for(8, 8, [&](size_t, size_t, int t) {
+        for (size_t i = 0; i < 8192; ++i) {
+            size_t h = i % 256;
+            uint32_t k = (t + i / 256) % 6;
+            double want = double(h * 6 + k);
+            auto result = concurrent.get(h, base + h, 9 + k / 2, 2 + k % 2, [&] {
+                return typename Model::BridgeDelta{want, bool(k % 2)};
+            });
+            assert(result.value == want && result.shared == bool(k % 2));
+        }
+    });
+}
+
 void check_bridge_memo() {
     using Model = AnyGramModel<uint32_t>;
     uint32_t tokens[] = {0,1,2, 0,1,3, 4,1,2, 4,1,3, 5,1,2, 5,1,2, 6,1,3, 6,1,3};
@@ -105,7 +144,8 @@ void check_bridge_memo() {
     assert(delta(5, 6) == 0.0);
     assert(memo.rows[0].heavy.cost == 2 && memo.rows[0].heavy.source == vw.trans(vw.root(4), 1));
     ++memo.doc;
-    m->build_excl_table(vw, tokens, 3, ex, 1, 4);
+    std::vector<uint32_t> matched;
+    m->build_matched_excl(vw, 1, 4, ex, matched);
     assert(delta(0, 4) == -0.5);
     assert(delta(0, 5) == 0.0);
     ++memo.doc;
@@ -113,6 +153,53 @@ void check_bridge_memo() {
     assert(delta(0, 4) == -1.0);
     delete m;
     std::puts("Bridge cache collision and fold isolation: passed");
+}
+
+void check_bridge_changes() {
+    using Model = AnyGramModel<uint32_t>;
+    std::vector<uint32_t> tokens, lens;
+    for (uint32_t d = 0; d < 4; ++d) {
+        size_t beg = tokens.size();
+        for (uint32_t y = 4; y <= 7; ++y) {
+            if (y >= 4 + d) tokens.insert(tokens.end(), {8 + d, 0, 1, y});
+            if (!d || y % 2) tokens.insert(tokens.end(), {8 + d, 2, 3, y});
+        }
+        lens.push_back(tokens.size() - beg);
+    }
+    auto* m = static_cast<Model*>(fit_impl<uint32_t>(tokens.data(), lens.data(), 4, 12, 0, 1e5, 1e-4, 1, 0));
+    assert(m);
+    Model::View<true> vw(*m);
+    m->ensure_loo_meta(vw);
+    uint32_t a = vw.root(1), b = vw.root(3);
+    assert(vw.len(a) == 2 && vw.len(b) == 2);
+    Model::ExclTable ex;
+    std::vector<uint32_t> matched;
+    m->build_matched_excl(vw, 1, 1 + lens[0], ex, matched);
+    const double D[] = {0.4, 0.85, 1.3};
+    for (bool tracked : {false, true}) {
+        if (tracked) {
+            for (auto v : {a, b}) m->ensure_cont_cache<true>(vw, ex, v, *ex.find_node(v));
+            unsigned mask = 0;
+            ex.for_changes(*ex.find_node(a), [&](const auto& e) {
+                assert(e.tok >= 4 && e.tok <= 6);
+                assert(e.before == e.tok - 3 && e.after == e.tok - 4 && e.lost == (e.tok == 4));
+                mask |= 1u << (e.tok - 4);
+            });
+            assert(mask == 7);  // 4 -> 3 stays in the same discount bucket.
+        }
+        for (bool raw : {false, true}) {
+            Model::BridgeMemo memo;
+            for (uint32_t depth : {1u, 2u}) {
+                // After exclusion only 5 and 7 survive on both sides. At depth 1 the rows are implicit.
+                double want = Model::merge_discount(1, raw ? 3 : 1, D)
+                            + Model::merge_discount(raw || depth == 2 ? 3 : 1, raw ? 3 : 1, D);
+                double got = m->bridge_delta<true, true>(vw, &ex, a, b, depth, 1, raw, D, memo);
+                assert(std::abs(got - want) < 1e-12);
+            }
+        }
+    }
+    delete m;
+    std::puts("LOO bridge bucket changes and implicit rows: passed");
 }
 
 void check_cache_bridge_row() {
@@ -147,6 +234,29 @@ void check_cache_bridge_row() {
         assert(std::abs(sum - 1.) < 1e-12);
     }
     std::puts("Cache bridge union and finite top: passed");
+}
+
+void check_cache_match_depth() {
+    using Model = AnyGramModel<uint32_t>;
+    Model::PrefixCache pc;
+    std::vector<Model::PrefixCache::Layer> path;
+    uint32_t doc[12];
+    for (uint32_t limit : {2u, UINT32_MAX}) {
+        for (unsigned mask = 0; mask < (1u << 12); ++mask) {
+            pc.reset();
+            size_t prev = 0;
+            for (uint32_t i = 0; i < 12; ++i) {
+                doc[i] = (mask >> i) & 1u;
+                double keep;
+                pc.query_only(.5, .5, doc, i, doc[i], limit, path, keep);
+                size_t depth = path.size() - 1;
+                assert(depth <= prev + 1 && depth <= limit);
+                prev = depth;
+                pc.update_only(doc, i, doc[i], limit);
+            }
+        }
+    }
+    std::puts("Lazy suffix match depth bound: passed");
 }
 
 void check_interval_products() {
@@ -225,8 +335,13 @@ int main() {
     std::puts("Large task-count scheduling: passed");
     check_interval_products();
     check_bridge_row();
+    check_bridge_bank<uint32_t>();
+    check_bridge_bank<uint64_t>();
+    std::puts("Shared bridge table keys, collisions and publication: passed");
     check_bridge_memo();
+    check_bridge_changes();
     check_cache_bridge_row();
+    check_cache_match_depth();
     for (uint32_t V : {16U, 70000U}) {
         check_owned_unpack<uint32_t>(V);
         check_owned_unpack<uint64_t>(V);

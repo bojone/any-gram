@@ -195,7 +195,7 @@ $$
 为此，令所有 $`j \gt J`$ 处 $`D_{j,r}^{\mathrm{shr}} = \bar{D}_r`$，对收缩曲线取**后缀最小值**作为最终使用的回退折扣：
 
 $$
-\hat{D}_{k,r} = \min_{j \ge k} D_{j,r}^{\mathrm{shr}} \qquad (k \ge 2,\thinspace r \in \lbrace1, 2, 3\rbrace)
+\hat D_{k,r} = \min_{j \ge k} D_{j,r}^{\mathrm{shr}} \qquad (k \ge 2,\thinspace r \in \lbrace1, 2, 3\rbrace)
 $$
 
 这一行简洁操作同时达成三个效果，且**不引入任何额外超参数**：
@@ -205,7 +205,7 @@ $$
 3. 查询有限阶 $`n \ge 2`$ 的顶层时，对第 $`n`$ 阶原始频次 $`c`$ 的直方图套用完全相同的收缩公式得到 $`D_{n,r}^{\mathrm{raw,shr}}`$，并同样以全局先验为上界，得到顶层折扣：
 
 $$
-\hat{D}_{n,r}^{\mathrm{raw}} = \min\left(\bar{D}_r,\thinspace D_{n,r}^{\mathrm{raw,shr}}\right) \qquad (r \in \lbrace1, 2, 3\rbrace)
+\hat D_{n,r}^{\mathrm{raw}} = \min\left(\bar D_r,\thinspace D_{n,r}^{\mathrm{raw,shr}}\right) \qquad (r \in \lbrace1, 2, 3\rbrace)
 $$
 
 **核心理论性质总结**：
@@ -317,7 +317,7 @@ $$
 
 $$
 \begin{aligned}
-c^\ast(s_k w) &= \mathbb{1}\big[\mathrm{trans}_F(v, w) \ne 0\big] \\
+c^\ast(s_k w) &= \mathbb{1}\big[\mathrm{trans} _ F(v, w) \ne 0\big] \\
 \sum_{w' \in \mathcal{V}} c^\ast(s_k w') &= \deg_F(v) \\
 \gamma_{k+1}(s_k) &= \begin{cases}
 \hat{D}_{k+1,1}, & \deg_F(v) \gt 0 \\
@@ -400,7 +400,7 @@ $$
 设重复状态 $`v \in S_{\mathrm{rep}}`$ 对应全局拼接流中的右端点集合 $`\mathrm{endpos}_{\mathcal{D}}(v)`$，文档 $`e`$ 在拼接流中占据的下标集合为 $`P_e \subseteq \{0, \dots, M - 1\}`$。由于属于同一重复状态 $`v`$ 的任意两个子串 $`s_1, s_2`$ 在全语料中拥有完全相同的右端点集合，两端同时与 $`P_e`$ 取交集立得：
 
 $$
-\mathrm{endpos}_e(s_1) = \mathrm{endpos}_{\mathcal{D}}(s_1) \cap P_e = \mathrm{endpos}_{\mathcal{D}}(s_2) \cap P_e = \mathrm{endpos}_e(s_2)
+\mathrm{endpos} _ e(s_1) = \mathrm{endpos} _ {\mathcal{D}}(s_1) \cap P_e = \mathrm{endpos} _ {\mathcal{D}}(s_2) \cap P_e = \mathrm{endpos} _ e(s_2)
 $$
 
 因此，**同一个重复状态 $`v`$ 内的所有子串不仅全局频次相同，在单篇排除文档 $`e`$ 中的出现次数 $`c_e(v)`$ 也严格相等**。更进一步，由于位置 $`i`$ 的最长重复代表状态 $`r_i`$ 在后缀链接树上的全部祖先恰好是该位置出现的所有重复状态，打分前只需扫一遍长度仅为 $`L_e`$ 的文档 $`e`$ 仅记录每个位置的代表状态 $`r_i`$，再在诱导后缀链接树上自底向上做一次 $`O(|T_e|)`$ 拓扑聚合，即可按重复状态 ID $`v`$ 精确统计出：
@@ -426,7 +426,7 @@ $$
 - **顶层（有限阶 $`n \ge 2`$）**：新分母 $`C'(v) = C(v) - \mathrm{eff}_e[v]`$，新回退权重
 
 $$
-\gamma'_n(v) = \frac{\gamma_n(v)\thinspace C(v) - \sum_{w' \in \mathrm{next}_e[v]} \Big[D_n\big(c(v, w')\big) - D_n\big(c(v, w') - c_e(v, w')\big)\Big]}{C'(v)}
+\gamma_n'(v) = \frac{\gamma_n(v)\thinspace C(v) - \sum_{w' \in \mathrm{next} _ e[v]} \Big[D_n\big(c(v, w')\big) - D_n\big(c(v, w') - c_e(v, w')\big)\Big]}{C'(v)}
 $$
 
 - **回退层最长串（$`k = \mathrm{len}[v]`$）**：新分母
@@ -438,7 +438,7 @@ $$
 新回退权重为
 
 $$
-\gamma'_{k+1}(v) = \frac{\gamma_{k+1}(v)\thinspace T(v) - \sum_{w' \in \mathrm{next}_e[v]} \Big[D_{k+1}\big(c^\ast(v, w')\big) - D_{k+1}\big(c^{\ast\prime}(v, w')\big)\Big]}{T'(v)}
+\gamma_{k+1}'(v) = \frac{\gamma_{k+1}(v)\thinspace T(v) - \sum_{w' \in \mathrm{next} _ e[v]} \Big[D_{k+1}\big(c^\ast(v, w')\big) - D_{k+1}\big(c^{\ast\prime}(v, w')\big)\Big]}{T'(v)}
 $$
 
 - **非最长望远镜区间（$`L_{\min}(v) \lt k \lt L_{\max}(v)`$）**：从出度 $`\deg_F(v)`$ 减去 `next_e[v]` 中失效出边的条数得 $`\deg'_F(v)`$；剩余存活出边的 $`c^\ast`$ 仍恒等于 $`1`$，因此区间连乘积 $`P = \prod_{j=a}^{b} \hat{D}_{j+1,1}`$ 完全不变，仍可 $`O(1)`$ 一步跳过；
@@ -510,7 +510,7 @@ $$
 
 ### 7.3 删词后，缓存如何变化？
 
-拆词既会改变全局概率，也会改变门控所需的回退质量。用新的二元组重放替换后的后缀路径，再估计文档命中和前缀长度的变化。逐项有限差、长度代价的逆向累加和双桥交互检验见[微扰专篇 §6](perturbation.md#6-在线文档缓存)。
+拆词既会改变全局概率，也会改变门控所需的回退质量。用新的二元组重放替换后的后缀路径，再估计文档命中、前缀长度和不同词种数的影响。逐项有限差、前缀梯度的区间结算和双桥交互检验见[微扰专篇 §6](perturbation.md#6-在线文档缓存)。
 
 引入半计数折扣前，在 1,500 篇混合文档上，用 30 个候选词逐词替换并重训，得到以下 Pearson 相关系数。它衡量微扰估计与重训结果的一致程度，不表示两者相等。
 

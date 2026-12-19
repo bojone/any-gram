@@ -201,8 +201,13 @@ class DeletionTrace:
     after: np.ndarray
     left: np.ndarray
     history: np.ndarray
-    counts: np.ndarray
+    base_counts: np.ndarray
+    row_counts: np.ndarray
     discount: np.ndarray
+
+    @property
+    def counts(self):
+        return self.base_counts + self.row_counts
 
     @property
     def fixed_gain(self):
@@ -210,7 +215,7 @@ class DeletionTrace:
 
 
 def reference_deletion(docs, vocab_size, order, split, *, cache=False, loo=True, m_prior=1e5, eps=1e-4):
-    """Refitting oracle (perturbation_en.md, Section 2). Exclude by document identity."""
+    """Five-path refitting oracle (perturbation_en.md, Section 2). Exclude by document identity."""
     w, parts = split
     docs = [list(d) for d in docs]
     edited = [[u for x in d for u in (parts if x == w else (x,))] for d in docs]
@@ -239,10 +244,13 @@ def reference_deletion(docs, vocab_size, order, split, *, cache=False, loo=True,
 
         a = score(old, d, original)
         h = align(score(old, dst, original))
+        mixed = copy(old)
+        mixed.p_emp, mixed.p1 = new.p_emp, new.p1
+        i = align(score(mixed, dst, original))
         c = align(score(new, dst, original))
         after = score(new, dst, refitted)
         traces.append(DeletionTrace(a, after, np.where(mask, a - c, 0.), np.where(mask, 0., a - h),
-                                    np.where(mask, 0., h - c), c - align(after)))
+                                    np.where(mask, 0., h - i), np.where(mask, 0., i - c), c - align(after)))
     return traces
 
 
@@ -254,6 +262,7 @@ class UnigramCacheTerms:
     support: np.ndarray
     counts: np.ndarray
     linear_length: np.ndarray
+    linear_support: np.ndarray
 
     @property
     def history(self):
@@ -270,7 +279,7 @@ def unigram_cache_terms(docs, vocab_size, split, *, loo=True, eps=1e-4):
         train = total - Counter(doc) if loo else total
         z = sum(train.values()) + eps * vocab_size
         f = train[w]
-        row = UnigramCacheTerms(*np.zeros((5, len(doc))))
+        row = UnigramCacheTerms(*np.zeros((6, len(doc))))
         prefix = Counter()
         for i, x in enumerate(doc):
             if x != w:
@@ -287,6 +296,8 @@ def unigram_cache_terms(docs, vocab_size, split, *, loo=True, eps=1e-4):
                     row.hit[i] = math.log2((u * p + new_a) / (u * p + a))
                     row.length[i] = -math.log1p(s * h / b) / math.log(2.)
                     row.linear_length[i] = -s * h / (b * math.log(2.))
+                    r = (u * p + a) / b
+                    row.linear_support[i] = du * (p - 0.5 * r) / (b * r * math.log(2.))
                     row.support[i] = (math.log2(((u + du) * p + new_a) / (u * p + new_a))
                                       - math.log2((b + s * h + du / 2) / (b + s * h)))
                     row.counts[i] = math.log2(((u + du) * new_p + new_a) / ((u + du) * p + new_a))
@@ -392,15 +403,16 @@ class CacheRightTerms:
     interaction: np.ndarray
     hit: np.ndarray
     length: np.ndarray
+    support: np.ndarray
     both: np.ndarray
 
     @property
     def separate(self):
-        return self.sam_frozen + self.document + self.hit + self.length
+        return self.sam_frozen + self.document + self.hit + self.length + self.support
 
     @property
     def joint(self):
-        return self.both + self.hit + self.length
+        return self.both + self.hit + self.length + self.support
 
 
 def cache_right_terms(ref, full, doc, split):
@@ -408,7 +420,7 @@ def cache_right_terms(ref, full, doc, split):
     w, parts = split
     limit = ref.order - 1 if ref.order else math.inf
     freq, tree = Counter(), {}
-    gains = CacheRightTerms(*np.zeros((7, len(doc))))
+    gains = CacheRightTerms(*np.zeros((8, len(doc))))
     source = None
 
     def mix(p, f, row):
@@ -463,6 +475,11 @@ def cache_right_terms(ref, full, doc, split):
             scale = keep * b / (len(freq) + b * (i - 0.5 * len(freq))) / score
             gains.hit[i] = math.log1p(scale * hit) / math.log(2.)
             gains.length[i] = -scale * root * (len(parts) - 1) * freq[w] / math.log(2.)
+            edited = {piece for token in prefix for piece in (parts if token == w else (token,))}
+            u = len(freq)
+            du = len(edited) - u
+            slope = (p - (1. - b / 2) * root) / (u + b * (i - u / 2))
+            gains.support[i] = du * keep * slope / (score * math.log(2.))
         for row in rows:
             row[z] += 1
         freq[z] += 1
@@ -793,12 +810,55 @@ class TestAnyGram(unittest.TestCase):
                                                            rtol=0., atol=1e-11)
                                 if w not in d:
                                     self.assertFalse(r.left.any() or r.history.any())
+                                if d:
+                                    self.assertEqual(r.row_counts[0], 0.)
                                 if order == 1:
-                                    self.assertFalse(r.discount.any())
+                                    self.assertFalse(r.row_counts.any() or r.discount.any())
                                     if not cache:
                                         self.assertFalse(r.history.any())
                             if order == 1 and w == 4:
                                 self.assertTrue(refs[2].counts.any())
+
+    def test_base_and_gate_response(self):
+        train = [[0, 2, 3], [1, 2, 3], [0, 2, 1], [3, 1, 2]]
+        query = [2, 2, 1, 4, 2, 3, 1]
+        split = (0, (4, 1))
+        for order in (2, 3, 'inf'):
+            n = None if order == 'inf' else order
+            full = RefShrinkageMKN(train + [query], 6, n)
+            old = RefShrinkageMKN(train, 6, n)
+            old.D_glob, old.D_cont, old.D_top = full.D_glob, full.D_cont, full.D_top
+            p, b = old.prob_and_backoff([2, 2], 1)
+            # At position 2 the old and edited predecessor graphs have eight edges.
+            q, new_q = [(1. - old.eps) * c / 8 + old.eps / 6 for c in (3, 4)]
+            self.assertAlmostEqual(old.p1[1], q)
+            for cache in (False, True):
+                trace = reference_deletion(train + [query], 6, order, split, cache=cache)[-1]
+                alpha = 0. if order == 2 else .25
+
+                def replay(gate):
+                    y, dy, keep = p, 0., 1.
+                    if cache:
+                        for exponent, mass in [(1., 1.5), (alpha, .5)]:
+                            k = 1. / (1. + gate**exponent * mass)
+                            x, y = y, k * y
+                            dy = k * (dy + exponent * (y - x))
+                            keep *= k
+                    return y, dy, keep
+
+                score, dy, keep = replay(b)
+                self.assertAlmostEqual(-math.log2(score), trace.before[2], places=12)
+                rho, z = keep * b * q / score, new_q / q
+                gain = trace.base_counts[2]
+                self.assertAlmostEqual(gain, math.log1p(rho * (z - 1)) / math.log(2.), places=12)
+                self.assertLessEqual(rho * math.log2(z), gain + 1e-12)
+                self.assertLessEqual(gain, rho * (z - 1) / math.log(2.) + 1e-12)
+                self.assertAlmostEqual(trace.base_counts[3], math.log2(7500.25), places=11)
+                if order != 2:
+                    self.assertGreater(abs(trace.row_counts[2]), 1e-5)
+                h = 1e-5
+                plus, minus = (math.log(replay(b * math.exp(t))[0]) for t in (h, -h))
+                self.assertAlmostEqual(dy / score, (plus - minus) / (2 * h), places=9)
 
     def test_refit_evaluation(self):
         if __package__:
@@ -845,6 +905,22 @@ class TestAnyGram(unittest.TestCase):
                             got = model.score_delete_words(query, splits, order=1, loo=1. if loo else -1.)
                             np.testing.assert_allclose(np.array(got).T, expected, rtol=0., atol=1e-10)
 
+    def test_unigram_floor(self):
+        splits = [(0, (2, 1)), (1, (2, 0)), (2, (2, 0)), (1, (1, 1, 0, 0)), (3, (1, 2))]
+        for docs in ([[0, 1], [1, 2, 2], []], [[0, 1, 1, 2]], [[0, 0], [1], [2], [2, 0]]):
+            for eps in (5e-300, 1e-300, 1e-310, 5e-324):
+                with AnyGram(n_threads=2, eps=eps).fit(docs, 4) as model:
+                    for loo in (False, True):
+                        expected = []
+                        for split in splits:
+                            rows = reference_deletion(docs, 4, 1, split, loo=loo, eps=eps)
+                            expected.append([sum(row.left.sum() for row in rows),
+                                             sum(row.counts.sum() for row in rows),
+                                             sum(doc.count(split[0]) for doc in docs)])
+                        for query in (docs, docs[::-1]):
+                            got = model.score_delete_words(query, splits, order=1, loo=1. if loo else -1.)
+                            np.testing.assert_allclose(np.array(got).T, expected, rtol=0., atol=1e-10)
+
     def test_unigram_cache_terms(self):
         docs = [[2, 2, 2, 1, 3], [0, 2, 1, 2, 3], [0, 1, 2, 2, 3], [0, 1, 3], [4, 4], []]
         splits = [(2, (0, 1)), (2, (1, 1)), (2, (2, 0, 2)), (4, (0, 3)), (5, (0, 1))]
@@ -858,7 +934,7 @@ class TestAnyGram(unittest.TestCase):
                     np.testing.assert_allclose(row.counts, trace.counts, rtol=0., atol=1e-11)
                     self.assertTrue(np.all(row.linear_length <= row.length + 1e-14))
                 expected.append([sum(t.left.sum() for t in oracle),
-                                 sum((t.hit + t.linear_length).sum() for t in terms),
+                                 sum((t.hit + t.linear_length + t.linear_support).sum() for t in terms),
                                  sum(d.count(split[0]) for d in docs)])
             for compact in (False, True):
                 with AnyGram(n_threads=2).fit(docs, 6, compact=compact) as lm:
@@ -957,6 +1033,30 @@ class TestAnyGram(unittest.TestCase):
                     right = lm.score_delete_words(docs, splits, order=order, loo=1.)[1]
                     np.testing.assert_allclose(right, expected, rtol=0., atol=1e-11)
 
+    def test_parallel_bridge_folds(self):
+        # Distinct predecessor pairs put the model above the 8,192-state shared-table threshold.
+        padding = [[x for i in range(32, 128) for j in range(128, 224) for x in (p, i, j)]
+                   for p in (10, 11)]
+        # (0, 2) and (1, 2) share 32 followers plus one unique to each document.
+        rows = [[x for y in [*range(64, 96), 224 + d] for x in (3 + d, 0, 2, y, 3 + d, 1, 2, y)]
+                for d in range(32)]
+        docs = padding + rows
+        splits = [(0, (4, 1)), (1, (5, 0)), (0, (7, 4, 1)), (0, (4, 1))]
+        for compact in (False, True):
+            with AnyGram(n_threads=1, m_prior=23.).fit(docs, 256, compact=compact) as model:
+                for order in (3, 4, 'inf'):
+                    for cache in (False, True):
+                        kw = dict(order=order, loo=1., cache=cache)
+                        model.n_threads = 1
+                        ref = model.score_delete_words(docs, splits, **kw)
+                        np.testing.assert_array_equal(ref[2], np.full(len(splits), 32 * 33))
+                        model.n_threads = 4
+                        for query in (docs, rows[::-1]):
+                            got = model.score_delete_words(query, splits[::-1], **kw)
+                            for actual, expected in zip(got[:2], ref[:2]):
+                                np.testing.assert_allclose(actual[::-1], expected, rtol=0., atol=1e-9)
+                            np.testing.assert_array_equal(got[2][::-1], ref[2])
+
     def test_cache_bridge_interaction(self):
         # The last 2 follows 0. The cache rows 0 -> 2 and 1 -> 3 each have one observation.
         ref = RefShrinkageMKN([[0, 2], [1, 3]], 5, 3)
@@ -1021,6 +1121,132 @@ class TestAnyGram(unittest.TestCase):
             right = model.score_delete_words(docs, [split], order='inf', cache=True, loo=-1.)[1]
             self.assertAlmostEqual(right[0], expected, places=11)
 
+    def test_cache_prefix_gradients(self):
+        train = [[0, 1, 2, 4], [1, 1, 3, 5, 0], [4, 5, 2, 5]]
+        doc = [0] + [4, 5] * 6 + [1, 0, 0, 2, 1, 3, 0, 4, 5]
+        splits = [(0, (1, 1, 2, 3)), (0, (0, 1, 0)), (0, (4, 5)), (0, (6, 6))]
+        with AnyGram(n_threads=1).fit(train, 7) as model:
+            for order in (1, 2, 4, 'inf'):
+                ref = RefShrinkageMKN(train, 7, None if order == 'inf' else order)
+                terms = [cache_right_terms(ref, ref, doc, split) for split in splits]
+                got = model.score_delete_words([[], doc, []], splits, order=order, cache=True, loo=-1.)[1]
+                np.testing.assert_allclose(got, [t.joint.sum() for t in terms], rtol=0., atol=1e-11)
+                self.assertGreater(abs(terms[0].support[13]), 1e-4)
+                self.assertEqual(terms[1].support[16], 0.)
+
+        # Differentiate the unigram log score along the actual (length, distinct count) edit.
+        ref = RefShrinkageMKN(train, 7, 1)
+        for split in splits:
+            terms = cache_right_terms(ref, ref, doc, split)
+            for i, x in enumerate(doc):
+                if x == 0:
+                    continue
+                prefix = doc[:i]
+                edited = [p for token in prefix for p in (split[1] if token == 0 else (token,))]
+                a = max(0., prefix.count(x) - .5)
+                u = len(set(prefix))
+
+                def log_score(t):
+                    z = i + t * (len(edited) - i)
+                    v = u + t * (len(set(edited)) - u)
+                    return math.log2((v * ref.p_emp[x] + a) / (z + v / 2))
+
+                h = 1e-5
+                slope = (log_score(h) - log_score(-h)) / (2 * h)
+                self.assertAlmostEqual(terms.length[i] + terms.support[i], slope, places=8)
+
+    def test_cache_prefix_remainder(self):
+        kw = dict(order=1, cache=True, loo=-1.)
+        with AnyGram(n_threads=1).fit([[0, 1, 2, 3]], 4) as model:
+            before, after = model.scores([[0, 1], [1, 2, 1]], **kw)
+            right = model.score_delete_words([[0, 1]], [(0, (1, 2))], **kw)[1]
+            self.assertAlmostEqual(before[-1] - after[-1], 1., places=12)
+            self.assertAlmostEqual(right[0], math.log2(3.), places=12)
+
+        def phi(t):
+            return t - math.log1p(t)
+
+        def bound(t):
+            return t * t / (2 * min(1., 1. + t))
+
+        for p, b, R, K in ((.25, 1., 0., 1.), (.07, .4, .2, .6), (.5, .01, 0., .8)):
+            for z, u, a in ((1, 1, 0.), (6, 3, 2.5), (16, 12, .5)):
+                B = u + b * (z - u / 2)
+                r = (u * p + b * a) / B
+                P = R + K * r
+                for d in (-1, 0, 1, 3):
+                    if u + d <= 0:
+                        continue
+                    for dz, da in ((0, 0.), (2, 0.), (3, .5), (5, 2.)):
+                        B1 = u + d + b * (z + dz - (u + d) / 2)
+                        P1 = R + K * ((u + d) * p + b * (a + da)) / B1
+                        xi = K * b * da / (B * P)
+                        linear = K * ((p - (1 - b / 2) * r) * d - b * r * dz) / (B * P)
+                        error = math.log(P1 / P) - math.log1p(xi) - linear
+                        omega = (R * (B1 - B) + K * p * d) / (B * P + K * b * da)
+                        zeta = B1 / B - 1
+                        self.assertAlmostEqual(error, phi(zeta) - phi(omega) - xi * omega, places=12)
+                        self.assertGreaterEqual(error + xi * omega, -bound(omega) - 1e-12)
+                        self.assertLessEqual(error + xi * omega, bound(zeta) + 1e-12)
+                        if dz == 0 and da == 0:
+                            self.assertLessEqual(abs(error), phi(d / u) + 1e-12)
+                            self.assertLessEqual(phi(d / u), bound(d / u) + 1e-12)
+
+    def test_cache_prefix_floor(self):
+        # The original prediction is below the floor. An isolated hit crosses it; the slopes are zero.
+        with AnyGram(n_threads=1, eps=1e-310).fit([[0, 0]], 4) as model:
+            splits = [(0, (1, 2)), (0, (2, 3))]
+            right = model.score_delete_words([[0, 1]], splits, order=1, cache=True, loo=-1.)[1]
+            np.testing.assert_allclose(right, [-math.log2(1e-300) + math.log2(.5 / 1.5), 0.],
+                                       rtol=0., atol=1e-12)
+
+    def test_cache_subnormal_backoff(self):
+        # The next longer run can round the reordered backoff product to 0 instead of 2**-1074.
+        train = [[0] * 1536, [0] * 7 + [3], [1]]
+        split = (1, (1, 1))
+        kw = dict(order='inf', cache=True, loo=-1.)
+        with AnyGram(n_threads=1).fit(train, 11) as model:
+            for k in (892, 894):
+                first = [0] * (k - 1) + [1]
+                both = first + [0] * k + [1]
+                ref = model.score_delete_words([first], [split], **kw)[0][0]
+                left = model.score_delete_words([both], [split], **kw)[0][0]
+                # On the second occurrence the first piece cancels; the second is predicted with p ≈ 1.
+                self.assertAlmostEqual(left, ref, places=10)
+                batch = model.score_delete_words([both], [split] * 10, **kw)[0]
+                np.testing.assert_allclose(batch, left, rtol=0., atol=1e-10)
+
+    def test_cache_window_last_match(self):
+        # At t=1 only [2] matches the original history; [1, 2] -> 3 exists in the document trie.
+        train = [[0], [1], [2], [3], [4]]
+        doc, split = [2, 3, 1, 2, 3, 0, 2, 3], (0, (4, 1))
+        with AnyGram(n_threads=1).fit(train, 5) as model:
+            for order in (3, 4, 'inf'):
+                ref = RefShrinkageMKN(train, 5, None if order == 'inf' else order)
+                terms = cache_right_terms(ref, ref, doc, split)
+                self.assertAlmostEqual(terms.sam_frozen[-1], 0., places=12)
+                self.assertGreater(terms.document[-1], 1e-4)
+                right = model.score_delete_words([doc], [split], order=order, cache=True, loo=-1.)[1]
+                self.assertAlmostEqual(right[0], terms.joint.sum(), places=11)
+
+    def test_sparse_delete_scan(self):
+        # Extra candidates force a prediction at every position, including the long gaps.
+        docs = [[1, 2] * 10 + [4] + [3, 1, 2] * 6 + [4, 1],
+                [1, 2] * 10 + [5, 1, 2], [3, 1, 2] * 8, [], [0, 3, 4, 4, 2, 0]]
+        sparse = [(4, (1, 2)), (4, (2, 4, 2)), (5, (1, 1))]
+        dense = sparse + [(w, (4, 5)) for w in range(4)]
+        for compact in (False, True):
+            with AnyGram(n_threads=2, m_prior=23.).fit(docs, 6, compact=compact) as model:
+                for query, loo in [(docs, 1.), (docs[::-1], -1.), ([docs[0][2:], docs[2]], .5)]:
+                    for order in (1, 2, 4, 9, 10, 'inf'):
+                        for cache in (False, True):
+                            kw = dict(order=order, cache=cache, loo=loo)
+                            expected = model.score_delete_words(query, dense, **kw)
+                            actual = model.score_delete_words(query, sparse, **kw)
+                            for gains, ref in zip(actual[:2], expected[:2]):
+                                np.testing.assert_allclose(gains, ref[:len(sparse)], rtol=0., atol=1e-11)
+                            np.testing.assert_array_equal(actual[2], expected[2][:len(sparse)])
+
     def test_right_window_ownership(self):
         docs = [[0, 1, 0, 2, 1, 2], [1, 2, 1, 2, 2, 0], [3, 0, 1, 2, 1, 2]]
         split = (0, (1, 2))
@@ -1055,6 +1281,25 @@ class TestAnyGram(unittest.TestCase):
             right = model.score_delete_words([doc], [(0, parts)], order='inf', loo=-1.)[1][0]
         self.assertAlmostEqual(right, sum(gains[:8]), places=11)
         self.assertGreater(abs(sum(gains[8:])), 1e-4)
+
+    def test_delete_loo_matched_prefix(self):
+        # Only the first document starts with 0. Its removal loses SEP -> 0, but 1 -> 0 survives.
+        docs = [[0, 1, 2], [1, 0]]
+        splits = [(1, (0, 2)), (1, (2, 0))]
+        for compact in (False, True):
+            with AnyGram(n_threads=2, m_prior=23.).fit(docs, 4, compact=compact) as model:
+                for order in (2, 3, 'inf'):
+                    for cache in (False, True):
+                        kw = dict(order=order, cache=cache)
+                        before = model.scores(docs, loo=1., **kw)[0][:2]
+                        left = model.score_delete_words(docs[:1], splits, loo=1., **kw)[0]
+                        for query, threshold in [([0, 1], 1.), ([0, 1, 3], 0.6)]:
+                            actual = model.scores([query], loo=threshold, **kw)[0]
+                            np.testing.assert_allclose(actual[:2], before, rtol=0., atol=1e-12)
+                            gains, _, counts = model.score_delete_words([query], splits,
+                                                                         loo=threshold, **kw)
+                            np.testing.assert_array_equal(counts, [1, 1])
+                            np.testing.assert_allclose(gains, left, rtol=0., atol=1e-12)
 
     def test_delete_loo_active_vocabulary(self):
         # Excluding token 4 changes the estimated overlap from 2/5 (round down) to 2/4 (round up).

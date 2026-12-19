@@ -193,7 +193,7 @@ where $`\Pi_{[0,r]}(x) = \min(r, \max(0, x))`$ clips to $`[0, r]`$ and $`m \gt 0
 Setting $`D_{j,r}^{\mathrm{shr}} = \bar{D}_r`$ for all $`j \gt J`$, the final continuation discounts take the **suffix minimum**:
 
 $$
-\hat{D}_{k,r} = \min_{j \ge k} D_{j,r}^{\mathrm{shr}} \qquad (k \ge 2,\thinspace r \in \lbrace1, 2, 3\rbrace)
+\hat D_{k,r} = \min_{j \ge k} D_{j,r}^{\mathrm{shr}} \qquad (k \ge 2,\thinspace r \in \lbrace1, 2, 3\rbrace)
 $$
 
 With zero extra hyperparameters, this simultaneously guarantees:
@@ -203,7 +203,7 @@ With zero extra hyperparameters, this simultaneously guarantees:
 3. When querying a finite order $`n \ge 2`$, the top-level raw-count ($`c`$) histogram undergoes the exact same shrinkage formula to produce $`D_{n,r}^{\mathrm{raw,shr}}`$ and is likewise capped at the global prior:
 
 $$
-\hat{D}_{n,r}^{\mathrm{raw}} = \min\left(\bar{D}_r,\thinspace D_{n,r}^{\mathrm{raw,shr}}\right) \qquad (r \in \lbrace1, 2, 3\rbrace)
+\hat D_{n,r}^{\mathrm{raw}} = \min\left(\bar D_r,\thinspace D_{n,r}^{\mathrm{raw,shr}}\right) \qquad (r \in \lbrace1, 2, 3\rbrace)
 $$
 
 **Key properties**:
@@ -308,7 +308,7 @@ We only store `cstar[v]` for each repeated state's *longest* string $`s_{L_{\max
 
 $$
 \begin{aligned}
-c^\ast(s_k w) &= \mathbb{1}\big[\mathrm{trans}_F(v, w) \ne 0\big] \\
+c^\ast(s_k w) &= \mathbb{1}\big[\mathrm{trans} _ F(v, w) \ne 0\big] \\
 \sum_{w' \in \mathcal{V}} c^\ast(s_k w') &= \deg_F(v) \\
 \gamma_{k+1}(s_k) &= \begin{cases}
 \hat{D}_{k+1,1}, & \deg_F(v) \gt 0 \\
@@ -387,7 +387,7 @@ Exploiting `any-gram`'s repeat-only suffix automaton, **a single full-corpus mod
 Any two substrings $`s_1, s_2`$ belonging to a repeated state $`v \in S_{\mathrm{rep}}`$ share the exact same corpus end-position set $`\mathrm{endpos}_{\mathcal{D}}(v)`$. Intersecting with the stream indices $`P_e \subseteq \{0, \dots, M - 1\}`$ occupied by document $`e`$ preserves equality:
 
 $$
-\mathrm{endpos}_e(s_1) = \mathrm{endpos}_{\mathcal{D}}(s_1) \cap P_e = \mathrm{endpos}_{\mathcal{D}}(s_2) \cap P_e = \mathrm{endpos}_e(s_2)
+\mathrm{endpos} _ e(s_1) = \mathrm{endpos} _ {\mathcal{D}}(s_1) \cap P_e = \mathrm{endpos} _ {\mathcal{D}}(s_2) \cap P_e = \mathrm{endpos} _ e(s_2)
 $$
 
 Hence every substring inside state $`v`$ also shares a single document-local occurrence count `occ_e[v]`. Moreover, because the repeated states occurring at position $`i`$ are exactly the suffix-link ancestors of its representative state $`r_i`$, a single $`O(L_e)`$ scan recording only each position's representative $`r_i`$ followed by one $`O(|T_e|)`$ bottom-up topological merge on the induced suffix-link tree suffices to compute per visited repeated state $`v`$:
@@ -413,7 +413,7 @@ Only continuations $`w' \in \mathrm{next}_e[v]`$ change count when removing $`e`
 - **Top level (finite $`n \ge 2`$)** with $`C'(v) = C(v) - \mathrm{eff}_e[v]`$:
 
 $$
-\gamma'_n(v) = \frac{\gamma_n(v)\thinspace C(v) - \sum_{w' \in \mathrm{next}_e[v]} \Big[D_n\big(c(v, w')\big) - D_n\big(c(v, w') - c_e(v, w')\big)\Big]}{C'(v)}
+\gamma_n'(v) = \frac{\gamma_n(v)\thinspace C(v) - \sum_{w' \in \mathrm{next} _ e[v]} \Big[D_n\big(c(v, w')\big) - D_n\big(c(v, w') - c_e(v, w')\big)\Big]}{C'(v)}
 $$
 
 - **Maximal continuation level ($`k = \mathrm{len}[v]`$)** with
@@ -425,7 +425,7 @@ $$
 The updated backoff weight is
 
 $$
-\gamma'_{k+1}(v) = \frac{\gamma_{k+1}(v)\thinspace T(v) - \sum_{w' \in \mathrm{next}_e[v]} \Big[D_{k+1}\big(c^\ast(v, w')\big) - D_{k+1}\big(c^{\ast\prime}(v, w')\big)\Big]}{T'(v)}
+\gamma_{k+1}'(v) = \frac{\gamma_{k+1}(v)\thinspace T(v) - \sum_{w' \in \mathrm{next} _ e[v]} \Big[D_{k+1}\big(c^\ast(v, w')\big) - D_{k+1}\big(c^{\ast\prime}(v, w')\big)\Big]}{T'(v)}
 $$
 
 - **Non-maximal telescoping intervals**: Subtract vanished edges in `next_e[v]` from $`\deg_F(v)`$ to get $`\deg'_F(v)`$; surviving edges still satisfy $`c^\ast = 1`$, so the interval product $`P = \prod_{j=a}^{b} \hat{D}_{j+1,1}`$ remains exact in $`O(1)`$;
@@ -497,7 +497,7 @@ $$
 
 ### 7.3 How does splitting a token affect the cache?
 
-A split changes both global probability and the backoff mass used for gating. Replay the edited suffix path with the new pair, then account for changes in document hits and prefix length. For the finite differences, backward length sum and interaction checks, see [Deletion perturbations §6](perturbation_en.md#6-online-document-cache).
+A split changes both global probability and the backoff mass used for gating. Replay the edited suffix path with the new pair, then account for changes in document hits, prefix length and distinct token count. For finite differences, interval sums of prefix gradients and interaction checks, see [Deletion perturbations §6](perturbation_en.md#6-online-document-cache).
 
 Before half-count discounting, replacing and refitting separately for 30 candidates on 1,500 mixed-domain documents gave the following Pearson correlations. They measure agreement with refitting, not exact equality.
 

@@ -83,9 +83,11 @@
   <rect x="798" y="221" width="114" height="40" rx="8" class="tb"/>
   <text x="855" y="248.1" font-size="21" font-weight="700" text-anchor="middle" class="te">g₄</text>
   <text x="855" y="298.1" font-size="18" font-weight="700" text-anchor="middle" class="te">2</text>
-  <path d="M 920 154 H 191" fill="none" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" class="tl"/>
-  <path d="M 191 154 l 7 -5 m -7 5 l 7 5" fill="none" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round" class="tl"/>
-  <text x="28" y="159.4" font-size="16" font-weight="700" text-anchor="start" class="te">Backward</text>
+  <path d="M 251 154 H 539 M 553 154 H 920" fill="none" stroke-width="1.8" stroke-linecap="round" class="tl"/>
+  <path d="M 532 149 l 7 5 l -7 5 M 913 149 l 7 5 l -7 5" fill="none" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round" class="tl"/>
+  <circle cx="251" cy="154" r="3.5" class="te"/>
+  <circle cx="553" cy="154" r="3.5" class="te"/>
+  <text x="28" y="159.4" font-size="16" font-weight="700" text-anchor="start" class="te">Forward intervals</text>
   <rect x="28" y="316" width="904" height="39" rx="8" class="base"/>
   <text x="480" y="341.5" font-size="19" font-weight="700" text-anchor="middle" class="ink">Length gain   =   −s · (g₁ + 2g₃ + 2g₄)</text>
 </svg>
