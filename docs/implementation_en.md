@@ -10,7 +10,23 @@ A call to `fit()` or `score()` passes through the Python API, the C bindings, an
 | :--- | :--- | :--- |
 | [`core.py`](../any_gram/core.py) | `AnyGram` | Validate arguments, prepare inputs, and manage resources. |
 | [`_binding.py`](../any_gram/_binding.py) | `ctypes` | Load the matching shared library or compile it from source. |
-| [`_core.cpp`](../any_gram/_core.cpp) | `AG_API` | Expose construction, scoring, sampling, and storage via a C interface. |
+| [`_core.cpp`](../any_gram/_core.cpp) | `AG_API`, `fit_dispatch` | Implement the C++17 engine and expose its C interface. |
+
+### Reading the single source file
+
+Search `_core.cpp` for `// [N]` or `// [N.M]` to jump to a chapter or section. For the probability model, follow `CountRow → Affine → Prediction` in `[3.2]` and then `score_step` in `[7.2]`. For deletion perturbations, start with `DeletionScan::run` in `[8.7]`.
+
+| Source chapter | Question | Entry points |
+| :--- | :--- | :--- |
+| `[1]` Foundations | How are arrays allocated, mapped and processed in parallel? | `Vec`, `FlatMap`, `parallel_for` |
+| `[2]` Suffix index | How does the reversed corpus yield the forward automaton? | `parallel_sa_lcp`, `build_suffix_tree`, `build_weiner_links` |
+| `[3]` Probability | How are discounts estimated and backoff layers composed? | `Counts1to4`, `DiscountBuckets`, `Affine` |
+| `[4]` Document cache | How does the prefix of the current document affect prediction? | `CacheMix`, `PrefixCache` |
+| `[5]` Model and training | How is the model fitted, stored and unpacked? | `fit_impl`, `AnyGramModel`, `View` |
+| `[6]` Statistics and exclusion | Which counts apply to this context and fold? | `Statistics`, `Cursor`, `ExclTable` |
+| `[7]` Prediction | How are tokens scored, cuts recorded and samples drawn? | `StepTrace`, `score_step`, `sample_impl` |
+| `[8]` Deletion perturbation | How does a split affect loss at the source and later positions? | `del_score_step`, `del_score_restored`, `DeletionScan` |
+| `[9]` Public API | How are index widths selected and engine functions called? | `fit_dispatch`, `ag_fit`, `ag_score` |
 
 ### Shared components
 
@@ -98,11 +114,13 @@ Scoring threads share the trained index. With the [online document cache](#44-on
 
 ### 4.2 Document-level leave-one-out
 
-Ordinary and leave-one-out scoring share `score_step`. Both this function and the split predictor `del_score_step` return `ProbMass{p, prod}`: global probability and backoff mass. The caller optionally applies the document cache and then takes the logarithm with `token_bits`. Leave-one-out scoring builds a temporary exclusion table per document while keeping the shared index read-only.
+Ordinary and leave-one-out scoring share `score_step`. Both this function and the split predictor `del_score_step` return `Prediction{p, backoff}`: global probability and backoff mass. The caller optionally applies the document cache and then takes the logarithm with `token_bits`. Leave-one-out scoring builds a temporary exclusion table per document while keeping the shared index read-only.
 
 1. **Locate the document.** `find_exact_doc` tries a full match. Otherwise, `find_matched_doc` selects a candidate by unique-span coverage. An exact match to the training stream skips individual lookups.
 2. **Aggregate counts.** When coverage identifies a matching document, scoring and deletion share `build_matched_excl`. It reads the full training document and finds the first position where the prefix starting with `SEP` occurs only once (`leaf_from`). Excluding that document removes `SEP` from the predecessor set of each such prefix. `build_excl_table` records each position’s representative state and propagates deductions up suffix links. Each thread reuses one `ExclTable`.
-3. **Score.** `alive_dst` and `cstar_at` filter invalid states. `ensure_cont_cache` and `top_gamma_loo` adjust backoff weights on demand.
+3. **Query statistics.** `Statistics<Compact, LOO>` binds the index view and the exclusion table. `Compact` selects the physical layout; `LOO` selects the full corpus or a fold. `occ` counts occurrences, `cstar` counts distinct predecessors, and `node_raw` and `node_cont` return row statistics. `FoldTotals` holds the token and continuation totals separately. During scoring, exclusion counts are read-only. `context` prepares derived statistics on demand, and each worker caches discount-bucket changes in its exclusion table.
+
+For example, suppose `[0,1,2]` occurs once and `[3,1,2]` twice. Excluding the first document drops the raw count of `1,2` from 3 to 2 and its distinct predecessor count from 2 to 1. `check_statistics` checks both paths.
 
 ### 4.3 Next-token probabilities and sampling
 
@@ -116,7 +134,7 @@ At each document boundary, `PrefixCache::reset()` clears counts and reuses the a
 
 | Operation | Entry point | Key step |
 | :--- | :--- | :--- |
-| Scoring | `mix_and_update` | Mix probabilities using backoff mass `prod` from `score_step` and the pre-update counts. Read and increment the count in one pass over each matched node’s follower list. |
+| Scoring | `mix_and_update` | Mix probabilities using `Prediction::backoff` from `score_step` and the pre-update counts. Read and increment the count in one pass over each matched node’s follower list. |
 | Distribution and generation | `mix_probs` | Combine scale factors in reverse and add local counts to the vocabulary distribution. |
 | Deletion perturbation | `query_only` / `update_only` | Separate queries from updates so candidates share the same prefix. |
 
@@ -163,8 +181,9 @@ An `.agm` file consists of a **64-byte fixed header** followed by **27 length-pr
 - **Parallel I/O (`write_blobs_parallel`)**: On POSIX, pre-sizes via `ftruncate` and writes 32 MiB chunks across up to 16 `pwrite` threads; on Linux, pipelines 128 MiB writeback windows via `sync_file_range` + `posix_fadvise(POSIX_FADV_DONTNEED)` to bound dirty pages on 100 GB+ files.
 - **Load validation (`load()`)**: Strictly verifies magic `ANYGRAM1`, header parameter bounds, exact blob lengths, exact EOF, valid per-row discount bounds in `D_cont`, and exact match between the tail row of `D_cont` and `D_glob`.
 - **`unpack=True`, `fit(..., compact=False)` & re-save**: `unpack()` expands `S_rep` in parallel into cache-line-aligned `FlatNode` structs + 8-byte edges + owned `corpus / p_emp / p1 / D_cont`, releasing all compact containers and closing `mmap`; `fit(..., compact=False)` (C API `ag_fit_trainer`) fuses `FlatNode` population directly into the backoff pass and immediately frees build-time arrays, skipping `tot_cs / gamma_cont` and compact/unpack roundtrips. A subsequent `save()` compacts directly from `FlatNode` in place into the standard `ANYGRAM1` layout with zero full-table copy.
-- **Deletion perturbation (`score_delete_words_impl`)**: Reuse `detect_own_corpus` and document-level LOO. For uncached unigrams, `UnigramDeletion` pools folds by excluded count. If tiny smoothing allows probabilities to reach the floor, it groups unseen types separately by excluded length. Sparse corrections apply only when the source occurs in the query or the excluded document. Other paths scan by target position: score effects of earlier replacements on this target, predict each sub-step of the current splits with `del_score_step`, then update the document cache.
-- **Right-side workspace**: `score_step<Compact, LOO, RecordTail>` keeps lower-segment probabilities and backoff masses only for the current target. Two-piece splits at orders 2 through 9 and infinity reuse the upper segment from `Up1Slot` and the transition lookup from `del_bridge_layer`. Other cases use `del_score_restored` for the upper and middle segments. `windows` stores candidate cursors in an eight-slot ring by source position. `pending` records offsets within slots so that several splits of the same source can grow the cursor array safely. With caching enabled, replay `PrefixCache::bridge` with the new backoff mass before `update_only`. Each worker keeps one `PrefixCut` per candidate, storing two gradient prefix sums at the last source and the current difference in distinct counts. At the next source or document end, `close_interval` scores the open interval. A piece first observed inside it reduces the distinct-count difference only after that prediction.
+- **Candidate index (`CandidateIndex`)**: Group splits by source. Within each split, `count_pieces` records total and previous occurrences of each piece. Both uncached unigrams and the document cache use `for_distinct` to visit pieces in first-occurrence order. At higher orders `prepare_contexts` precomputes adjacent pairs, proper suffixes and first-step bridge intersections in parallel across candidates. These lookups use the full corpus; each fold applies its own corrections at query time.
+- **Deletion perturbation (`score_delete_words_impl`)**: Reuse `detect_own_corpus` and document-level LOO. For uncached unigrams, `UnigramDeletion` pools folds by excluded count. If tiny smoothing allows probabilities to reach the floor, it groups unseen types separately by excluded length. Sparse corrections apply only when the source occurs in the query or the excluded document. `DeletionScan::run` scans the other paths by target position. `PrefixReplay::score_prefix` reads the pre-update prefix, `score_right` consumes old windows, and `score_left` opens new windows and predicts each piece with `del_score_step`. Finally `commit` updates the document cache once with the original token.
+- **Right-side workspace**: Passing `StepTrace` to `score_step` records the lower-segment probability and backoff mass at each cut in `StepOut` for the current target. Ordinary scoring omits the argument and the compiler removes the recording path. `StepOut::horizon` bounds the cuts and `restore` joins the segments. Two-piece splits at orders 2 through 9 and infinity reuse the upper segment from `Up1Slot` and the transition lookup from `del_bridge_layer`. Other cases use `del_score_restored` for the upper and middle segments. `windows` stores candidate cursors in an eight-slot ring by source position. `pending` records offsets within slots so that several splits of the same source can grow the cursor array safely. With caching enabled, replay `PrefixCache::bridge` with the new backoff mass before `update_only`. Each worker keeps one `PrefixCut` per candidate, storing two gradient prefix sums at the last source and the current difference in distinct counts. At the next source or document end, `close_interval` scores the open interval. A piece first observed inside it reduces the distinct-count difference only after that prediction.
 
 ## 6. Python Front End & Input Validation (`core.py`)
 
@@ -228,4 +247,4 @@ On 900M (100k, 2.8 GB model ≫ LLC), single-thread `unpack=True` reaches **16.9
 | 10 GB / 50k (Tier 0 fit, 64T) | `47.0 min` → **1.4 min** (33.7×) | `389.9 GB` → **76.2 GB** (-80%) | `0.000e+00` |
 | 30 GB / 20k (Tier 2 fit, 64T) | `251.7 min` → **5.3 min** (47.2×) | `1,255.5 GB` → **267.3 GB** (-79%) | `0.000e+00` |
 
-The single-file C++17 core totals about **5,100 lines**, including about 1,200 lines for deletion perturbations.
+The C++17 engine builds from `any_gram/_core.cpp` alone. Source distributions and wheels both ship this file. In a Git checkout `_binding.py` compares the source and library modification times to decide when to rebuild.

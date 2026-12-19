@@ -116,6 +116,7 @@ python3 compare.py cache train_mix.jsonl eval_zh.jsonl eval_en.jsonl eval_code.j
 
 - **单模型零重训 LOO 与防污染打分**：在固定折扣下逐词对拍 `order = 1, 2, 3, 4, 6, inf` 的 `loo=1` 与独立删文档重训参考实现（compact、`mmap` 与 `unpack=True` 误差均 `< 1e-11`）；验证负数关闭等价默认打分、`loo=1` 在干净集上自动退化为不扣减、100% 原文摘录命中、`loo=0` 总是扣减最相近文档，以及非法参数（含 `bool`、越界数）与 `order=1` 拒绝逻辑；另覆盖 $`V = 1`$ 单词表下 `p ≈ 1` 浮点舍入不产生负比特或误报越界、与训练集同文档数同总长的伪训练流冲突集不误入快速路径，以及超长重复文档与空文档混合下的 Kahn 树形聚合一致性。
 - **内存平铺训练视图与任意 $`k \ge 2`$ 删除微扰**：覆盖 `fit(..., compact=False)` 直建 `FlatNode`、`save()/load()` 往返一致，以及 `score_delete_words(docs, splits, order=..., loo=..., cache=...)` 在 `order = 1, 2, 3, 6, 'inf'`、二段与多段（$`k = 3, 4`$）替换、紧凑/平铺视图、数值阈值 `loo = 1.0 / 0.5 / -1.0` 及非法 `loo`（含 `bool`）/ 非法 `splits` / 空文档等全量回归校验。
+- **前向记录**：`check_step_trace` 比较记录与普通打分的预测结果，并独立重放各截点的后缀，核对概率和回退质量。对可复用的二段拆分，再把移位上段和桥层的组合与完整回退链对拍。
 - **桥接求交与稀疏扫描**：原生测试检查 32/64 位共享槽的并发发布、有序键、满桶、折内文档隔离，以及续接计数换桶、隐式短串和原始频次顶层。`test_parallel_bridge_folds` 在大出度共享行上核对单线程、四线程、候选逆序和逐篇留一。`test_sparse_delete_scan` 比较同一候选稀疏与密集查询的左右收益和次数，`test_delete_loo_matched_prefix` 核对摘录与整篇的起始左邻扣减。
 - **前缀梯度与数值边界**：`test_cache_prefix_gradients` 以显式编辑前缀和中心差分核对种类差、长度和首次命中时序；`test_cache_prefix_remainder` 验证固定上层时的联合余项与种类数误差界。`test_cache_prefix_floor` 覆盖命中越过概率下限，`test_cache_subnormal_backoff` 检查次正规回退质量经四次方根门控放大时的单独与批量打分。`test_cache_window_last_match` 和 `check_cache_match_depth` 核对后缀树的窗口终止条件。
 - **在线文档缓存（`cache`）**：在 `order = 1, 2, 3, 4, 6, 'inf'`（含重复长短语、空语料、`compact=True/False` / `mmap` / `unpack=True`）上与纯 Python 独立参考逐词对拍（误差 `< 1e-11`）；验证 `cache=False` 逐位等价、`next_probs()` 严格归一及与 `scores()` 逐词一致、`generate()` 贪心与同种子复现、固定折扣下 `loo=1.0 + cache=True` 与逐篇删文重训精确对拍（`< 1e-11`）、缓存下 `score_delete_words(..., cache=True)` 跨后端一致与暴力重训相关性验证，以及全入口非 `bool` 参数校验。
@@ -127,6 +128,7 @@ python3 compare.py cache train_mix.jsonl eval_zh.jsonl eval_en.jsonl eval_code.j
 
 - **存读一致性与指标**：`.agm` 存读逐位一致、`ppl` / `bpb` 公式核对、元信息完整恢复。
 - **宽数组解包**：覆盖 `link / root` 的全部 4 种窄/宽组合、6/8 字节边与 2/4 字节语料流、`mmap` 解包与重存回读；原生测试另覆盖内存构建后保留的宽数组，检查原缓冲区复用、重复解包及重新紧凑化后的逐位一致性。
+- **索引与布局的独立检查**：`check_suffix_order` 直接按字典序排列所有后缀，逐项核对后缀数组与相邻最长公共前缀。`check_compact_layout` 以普通数组为参考，覆盖单字节溢出、位图秩前缀和 CSR 块跨度 65,535/65,536 的切换。
 - **大规模索引、四档 `U40` 与紧凑存储**：四档分字段位宽（Tier 0～3，覆盖 32 位与 5 字节 `U40` 全部组合）× `{compact=True, compact=False}` 逐位对拍、长度 $`\ge 2^{18}`$ 的超长文档与超 262k 单桶偏斜语料的并行后缀数组二次分桶及前缀倍增多线程一致性，以及无损重复状态紧凑格式 `ANYGRAM1` 的独立 Python 解码校验、`mmap` 直接加载、`unpack=True` 平铺展开与重存的逐位一致性（含大词表 8 字节边、4 字节语料流与超高出度重块路径）。
 - **超大任务量调度与超深树兜底**：原生测试直接检查超过 $`2^{31}`$、$`2^{32}`$、$`2^{40}`$ 的任务区间划分、线程数和覆盖总量，验证幂等重复 `compact()`，并构造深度超过 $`512`$ 的重复长串专门覆盖 `build_hld` 重链剖分兜底路径。
 

@@ -54,6 +54,183 @@ void check_owned_unpack(uint32_t V) {
     delete m;
 }
 
+void check_mkn_rows() {
+    const double D[] = {.25, .75, 1.25};
+    Counts1to4 exact;
+    DiscountBuckets buckets;
+    const uint64_t counts[] = {0, 1, 1, 2, 3, 4, 4, 5, uint64_t(1) << 33};
+    for (uint64_t count : counts) {
+        exact.add(count);
+        buckets.add(count);
+    }
+    assert(exact.n[0] == 2 && exact.n[1] == 1 && exact.n[2] == 1 && exact.n[3] == 2);
+    assert(buckets.sum(D) == 2 * .25 + .75 + 5 * 1.25);
+    assert(merge_discount(1, 1, D) == .75 - 2 * .25);
+    assert(merge_discount(0, 3, D) == 0.);
+
+    const auto empty = CountRow{}.layer(D);
+    assert(empty.direct == 0. && empty.keep == 1.);
+
+    // Enumerate the row {a:1, b:2, c:4}; compare a redirect b -> a with two new a's.
+    const CountRow a{7, 1, 2.25};
+    const auto redirect = a.edited(7, 3, 2, D);
+    const auto inject = a.edited(9, 3, 0, D);
+    assert(redirect.discount_sum == 2.5 && inject.discount_sum == 3.25);
+    assert(redirect.layer(D).direct == 1.75 / 7 && inject.layer(D).keep == 3.25 / 9);
+    double mass = 0.;
+    for (uint64_t c : {0u, 1u, 2u, 4u}) mass += CountRow{7, c, 2.25}.layer(D).direct;
+    assert(std::abs(mass + a.layer(D).keep - 1.) < 1e-15);
+
+    // Upper and lower layers do not commute. Use explicit interpolation as the oracle.
+    Affine chain = a.layer(D);
+    chain.append(empty);
+    chain.append(redirect.layer(D));
+    chain.append_interval(.375, 2, true);
+    chain.append_interval(.25, 3, false);
+    const auto pred = chain.apply(.2);
+    const double tail = .625 / 2 + .375 * (.25 * .2);
+    const double want = (.75 + 2.25 * ((1.75 + 2.5 * tail) / 7)) / 7;
+    assert(std::abs(pred.p - want) < 1e-15);
+    assert(std::abs(pred.backoff - 2.25 / 7 * (2.5 / 7) * .375 * .25) < 1e-15);
+    std::puts("MKN row edits, normalization and affine composition: passed");
+}
+
+void check_statistics() {
+    using Model = AnyGramModel<uint32_t>;
+    uint32_t tokens[] = {0,1,2, 3,1,2, 3,1,2, 4,1,5};
+    uint32_t lens[] = {3,3,3,3};
+    auto* m = static_cast<Model*>(fit_impl<uint32_t>(tokens, lens, 4, 6, 0, 1e5, 1e-4, 1, 0));
+    assert(m);
+    m->prepare_top(2, 1);
+    Model::View<true> vw(*m);
+    m->ensure_loo_meta(vw);
+    Model::ExclTable ex;
+    std::vector<uint32_t> buf;
+    m->build_matched_excl(vw, 1, 4, ex, buf);
+    const Model::Statistics<true, false> full{vw, nullptr};
+    const Model::Statistics<true, true> fold{vw, &ex};
+    assert(full.totals().tokens == 12 && fold.totals().tokens == 9);
+    assert(full.active_vocab() == 6 && fold.active_vocab() == 5);
+    assert(full.alive(vw.root(0)) && !fold.alive(vw.root(0)));
+    assert(full.root_continuations(1) == 3 && fold.root_continuations(1) == 2);
+
+    // Removing 0,1,2 leaves two copies of 3,1,2 but only one distinct left neighbor of 1,2.
+    const uint32_t v = vw.root(1), dst = vw.trans(v, 2);
+    assert(full.occ(dst) == 3 && fold.occ(dst) == 2);
+    assert(full.cstar(1, dst) == 2 && fold.cstar(1, dst) == 1);
+    std::unordered_map<uint32_t, double> sums;
+    const auto raw = fold.node_raw(v, 1, 2, sums);
+    const auto cont = fold.node_cont(v, 1, m->discounts_at(2));
+    assert(raw.total == 3 && raw.count == 2 && cont.total == 2 && cont.degree == 2);
+    assert(std::abs(raw.discount_sum - (m->D_top[0] + m->D_top[1])) < 1e-14);
+    assert(std::abs(cont.discount_sum - 2 * m->discounts_at(2)[0]) < 1e-14);
+    assert(full.node_raw(v, 1, 2, sums).total == 4);
+    delete m;
+    std::puts("Full and excluded rows: raw counts, continuation counts and support: passed");
+}
+
+void check_candidate_index() {
+    using Model = AnyGramModel<uint32_t>;
+    uint32_t train[] = {1, 2, 2, 3}, lens[] = {4};
+    auto* m = static_cast<Model*>(fit_impl<uint32_t>(train, lens, 1, 128, 0, 1e5, 1e-4, 1, 0));
+    assert(m);
+    Model::View<true> vw(*m);
+    uint32_t words[] = {2, 0, 2, 3};
+    std::vector<uint32_t> pieces = {3, 2, 3, 3, 2, 1, 1, 2, 2};
+    for (uint32_t i = 0; i < 230; ++i) pieces.push_back(i % 101);
+    uint32_t offsets[] = {0, 5, 7, 9, 239};
+    Model::CandidateIndex splits(words, pieces.data(), offsets, 4);
+    const bool found = splits.index_sources(vw);
+    assert(found && splits.valid(128));
+    assert(!splits.head[0] && splits.head[2] == 3 && splits.next[3] == 1 && !splits.next[1]);
+    splits.count_pieces();
+    for (size_t c : {0u, 2u, 3u}) {
+        const auto* seq = splits.sequence(c);
+        const auto* end = seq + splits.length(c);
+        std::vector<uint32_t> expected, actual;
+        for (auto p = seq; p < end; ++p) {
+            const auto& entry = splits.mult[p - pieces.data()];
+            assert(entry.previous == std::count(seq, p, *p));
+            assert(entry.total == std::count(seq, end, *p));
+            if (!entry.previous) expected.push_back(*p);
+        }
+        splits.for_distinct(c, [&](uint32_t x, uint32_t count) {
+            actual.push_back(x);
+            assert(count == std::count(seq, end, x));
+        });
+        assert(expected == actual);
+    }
+    delete m;
+    std::puts("Candidate grouping, first occurrences and multiplicities: passed");
+}
+
+template <bool LOO>
+void check_step_trace() {
+    using Model = AnyGramModel<uint32_t>;
+    uint32_t tokens[] = {0,1,2,3,4,5,6,7,8,9,2,3,4,5,
+                         0,1,2,3,4,5,6,7,8,9,2,3,4,6,
+                         2,3,4,6,7,8,7,8,7,8,7,8,1,0};
+    uint32_t lens[] = {14,14,14};
+    auto* m = static_cast<Model*>(fit_impl<uint32_t>(tokens, lens, 3, 11, 0, 1e5, 1e-4, 1, 0));
+    assert(m);
+    for (int order : {1, 2, 3, 5, 9, 10, 0}) {
+        if (order) m->prepare_top(order, 1);
+        Model::View<true> vw(*m);
+        m->ensure_loo_meta(vw);
+        Model::ExclTable fold;
+        std::vector<uint32_t> matched;
+        if constexpr (LOO) m->build_matched_excl(vw, 1, 15, fold, matched);
+        auto* ex = LOO ? &fold : nullptr;
+        const auto totals = Model::Statistics<true, LOO>{vw, ex}.totals();
+        Model::BridgeMemo memo;
+        Model::StepOut out(order, memo.raw_sd);
+        const uint32_t limit = order ? std::min(Model::kDeleteHorizon, uint32_t(order - 1))
+                                     : Model::kDeleteHorizon;
+        assert(out.max_tail == limit);
+        assert(out.use_up1 == (!order || (order >= 2 && order <= 9)));
+        for (unsigned d = 0; d < 3; ++d) {
+            Model::Cursor st;
+            const auto* doc = tokens + 14 * d;
+            for (uint32_t i = 0; i < 14; ++i) {
+                const auto before = st;
+                const auto predicted = m->score_step<true, LOO>(
+                    vw, ex, st, doc[i], i == 0, order, totals, Model::StepTrace(out));
+                auto plain = before;
+                const auto direct = m->score_step<true, LOO>(vw, ex, plain, doc[i], i == 0, order, totals);
+                assert(predicted.p == direct.p && predicted.backoff == direct.backoff);
+                if (!i) assert(out.up_lim == 0);
+                // Re-score each suffix independently. Below the finite top all layers are continuation rows.
+                for (uint32_t t = 0; t < std::min(i, limit); ++t) {
+                    Model::Cursor suffix;
+                    for (uint32_t j = i - t; j < i; ++j)
+                        suffix.advance<true, LOO>(vw, doc[j], 0, m->corpus_len, m->V, ex);
+                    const auto tail = m->score_step<true, LOO>(vw, ex, suffix, doc[i], false, 0, totals);
+                    assert(std::abs(out.tail[t].p - tail.p) < 1e-14);
+                    assert(std::abs(out.tail[t].backoff - tail.backoff) < 1e-14);
+                    const auto restored = out.restore({.125, .625}, t);
+                    assert(std::abs(restored.p - (.125 + .625 * tail.p)) < 1e-14);
+                    assert(std::abs(restored.backoff - .625 * tail.backoff) < 1e-14);
+                }
+                if (!out.use_up1) continue;
+                // The new suffix is absent: only the source row enters the inserted layer.
+                for (uint32_t t = 0; t < std::min(before.l, limit); ++t) {
+                    const Model::Cursor missing{};
+                    const auto source = vw.root(doc[i - t - 1]);
+                    const auto full = m->del_score_restored<true, LOO>(
+                        vw, ex, before, &missing, 1, doc[i], t, source, true, order, memo);
+                    const auto up = out.upper_at(t);
+                    auto fast = up.upper;
+                    fast.append(m->del_bridge_layer<true, LOO>(vw, ex, missing, before, t + 1, t,
+                                                               doc[i], up.wdeg, up.wz, order, memo));
+                    assert(std::abs(fast.direct - full.direct) < 1e-14);
+                    assert(std::abs(fast.keep - full.keep) < 1e-14);
+                }
+            }
+        }
+    }
+    delete m;
+}
+
 void check_bridge_row() {
     using Model = AnyGramModel<uint32_t>;
     uint32_t tokens[] = {0, 2, 1, 2, 0, 3, 1, 3};
@@ -71,11 +248,10 @@ void check_bridge_row() {
         memo.first = &correction;
         double sum = 0.;
         for (uint32_t z = 0; z < 5; ++z) {
-            double p = 0., b = 1.;
-            m->del_bridge_layer<true, false>(vw, nullptr, bridge, source, 1, 0, z, 2,
-                                             z == 2 || z == 3, order, memo, p, b);
-            assert(std::abs(b - D[1] / 2.) < 1e-12);
-            sum += p + b * m->p1[z];
+            const auto row = m->del_bridge_layer<true, false>(vw, nullptr, bridge, source, 1, 0, z, 2,
+                                                              z == 2 || z == 3, order, memo);
+            assert(std::abs(row.keep - D[1] / 2.) < 1e-12);
+            sum += row.direct + row.keep * m->p1[z];
         }
         assert(std::abs(sum - 1.) < 1e-12);
     }
@@ -178,7 +354,8 @@ void check_bridge_changes() {
     const double D[] = {0.4, 0.85, 1.3};
     for (bool tracked : {false, true}) {
         if (tracked) {
-            for (auto v : {a, b}) m->ensure_cont_cache<true>(vw, ex, v, *ex.find_node(v));
+            const Model::Statistics<true, true> stats{vw, &ex};
+            for (auto v : {a, b}) stats.context<true>(v, stats.correction(v));
             unsigned mask = 0;
             ex.for_changes(*ex.find_node(a), [&](const auto& e) {
                 assert(e.tok >= 4 && e.tok <= 6);
@@ -191,8 +368,8 @@ void check_bridge_changes() {
             Model::BridgeMemo memo;
             for (uint32_t depth : {1u, 2u}) {
                 // After exclusion only 5 and 7 survive on both sides. At depth 1 the rows are implicit.
-                double want = Model::merge_discount(1, raw ? 3 : 1, D)
-                            + Model::merge_discount(raw || depth == 2 ? 3 : 1, raw ? 3 : 1, D);
+                double want = merge_discount(1, raw ? 3 : 1, D)
+                            + merge_discount(raw || depth == 2 ? 3 : 1, raw ? 3 : 1, D);
                 double got = m->bridge_delta<true, true>(vw, &ex, a, b, depth, 1, raw, D, memo);
                 assert(std::abs(got - want) < 1e-12);
             }
@@ -202,11 +379,48 @@ void check_bridge_changes() {
     std::puts("LOO bridge bucket changes and implicit rows: passed");
 }
 
+void check_cache_mix() {
+    const auto empty = CacheMix::unigram(1., 0, 0);
+    assert(empty.apply(.25, 0) == .25);
+    const auto start = empty.prefix_gradient({.25, 1.}, 0, .25, {.25, 1.});
+    assert(start.length_cost == 0. && start.support_gain == 0.);
+
+    // Differentiate the full log score with a fixed suffix path, varying Z and U separately.
+    constexpr double p = .17, Z = 9., R = .12, K = .6, h = 1e-4;
+    constexpr uint32_t U = 4;
+    for (double b : {0., .375, 1.}) {
+        const auto root = CacheMix::unigram(b, Z, U);
+        for (uint32_t c : {0u, 1u, 4u}) {
+            auto log_score = [&](double z, double u, double count) {
+                double num = u * p + b * std::max(0., count - .5);
+                return std::log2(R + K * num / (u + b * (z - u / 2)));
+            };
+            const double r = root.apply(p, c);
+            const CacheScore out(R + K * r, K);
+            assert(std::abs(out.bits + log_score(Z, U, c)) < 1e-14);
+            const auto grad = root.prefix_gradient({p, b}, U, r, out);
+            double dz = (log_score(Z + h, U, c) - log_score(Z - h, U, c)) / (2 * h);
+            double du = (log_score(Z, U + h, c) - log_score(Z, U - h, c)) / (2 * h);
+            assert(std::abs(grad.length_cost + dz) < 1e-10);
+            assert(std::abs(grad.support_gain - du) < 1e-10);
+            for (double add : {0., 1., 20.}) {
+                double gain = log_score(Z, U, c + add) - log_score(Z, U, c);
+                assert(std::abs(root.hit_gain(c, add, out) - gain) < 1e-14);
+            }
+        }
+    }
+    const auto root = CacheMix::unigram(1., 1, 1);
+    for (double clipped : {0., 1e-300, 1.}) {
+        auto grad = root.prefix_gradient({clipped, 1.}, 1, clipped, {clipped, 1.});
+        assert(grad.length_cost == 0. && grad.support_gain == 0.);
+    }
+    std::puts("Cache forward score, hit difference and prefix derivatives: passed");
+}
+
 void check_cache_bridge_row() {
-    using Model = AnyGramModel<uint32_t>;
-    Model::PrefixCache pc;
-    Model::FlatMap<uint32_t, 64> scratch;
-    std::vector<Model::PrefixCache::Layer> path;
+    PrefixCache pc;
+    FlatMap<uint32_t, 64> scratch;
+    std::vector<PrefixCache::Layer> path;
     for (uint32_t x = 0; x < 2; ++x) {
         pc.trie_edge.upsert(pc.make_key(0, x)) = x + 1;
         pc.nodes.push_back({0, 0, -1});
@@ -218,8 +432,7 @@ void check_cache_bridge_row() {
     for (uint32_t limit : {1u, 2u, UINT32_MAX}) {
         double sum = 0.;
         for (uint32_t y = 0; y < 12; ++y) {
-            double keep;
-            pc.query_only(prior, gate, doc, 1, y, limit, path, keep);
+            pc.query_only(prior, gate, doc, 1, y, limit, path);
             double p = pc.bridge(path, 0, split, 2, y, limit, prior, gate, scratch);
             double a = y >= 2 && y < 8, b = y >= 5 && y < 11;
             double f = limit == 1 ? 1. : gate;
@@ -237,9 +450,8 @@ void check_cache_bridge_row() {
 }
 
 void check_cache_match_depth() {
-    using Model = AnyGramModel<uint32_t>;
-    Model::PrefixCache pc;
-    std::vector<Model::PrefixCache::Layer> path;
+    PrefixCache pc;
+    std::vector<PrefixCache::Layer> path;
     uint32_t doc[12];
     for (uint32_t limit : {2u, UINT32_MAX}) {
         for (unsigned mask = 0; mask < (1u << 12); ++mask) {
@@ -247,8 +459,7 @@ void check_cache_match_depth() {
             size_t prev = 0;
             for (uint32_t i = 0; i < 12; ++i) {
                 doc[i] = (mask >> i) & 1u;
-                double keep;
-                pc.query_only(.5, .5, doc, i, doc[i], limit, path, keep);
+                pc.query_only(.5, .5, doc, i, doc[i], limit, path);
                 size_t depth = path.size() - 1;
                 assert(depth <= prev + 1 && depth <= limit);
                 prev = depth;
@@ -277,6 +488,62 @@ void check_interval_products() {
         }
     }
     std::puts("Full-order interval products: passed");
+}
+
+void check_compact_layout() {
+    constexpr size_t n = 65 * 256 + 3;
+    auto value = [](size_t i) { return uint32_t(i % 257); };
+    auto keep = [](size_t i) { return i % 64 == 63 || i % 512 == 0; };
+    std::vector<uint64_t> offsets(n + 1);
+    for (size_t i = 0; i < n; ++i) {
+        const uint64_t span = i / 256 % 2 == 0 ? 65536 : 65535;
+        offsets[i + 1] = offsets[i] + (i % 256 == 0 ? span : 0);
+    }
+    for (int threads : {1, 4}) {
+        SparseU8<uint32_t> counts;
+        RankBits bits;
+        CompactCSR csr;
+        counts.build(n, value, threads);
+        bits.build(n, keep, threads);
+        csr.build(n, [&](size_t i) { return offsets[i]; }, threads);
+        size_t rank = 0;
+        for (size_t i = 0; i < n; ++i) {
+            assert(counts[i] == value(i));
+            assert(bits.contains(i) == keep(i) && bits.rank(i) == rank);
+            rank += keep(i);
+            assert(csr.offset(i) == offsets[i]);
+        }
+        assert(bits.count() == rank && csr.offset(n) == offsets[n]);
+    }
+    std::puts("Sparse counts, rank prefixes and CSR block boundaries: passed");
+}
+
+template <typename PosT, typename TokT>
+void check_suffix_order() {
+    BigVec<TokT> text = {3, 1, 2, 1, 2, 1, 3};
+    text.insert(text.end(), 129, 1);
+    text.insert(text.end(), {2, 1, 2, 1});
+    const size_t n = text.size();
+    text.resize(n + 8, 0);
+    std::vector<size_t> sorted(n);
+    for (size_t i = 0; i < n; ++i) sorted[i] = i;
+    const auto end = text.begin() + n;
+    std::sort(sorted.begin(), sorted.end(), [&](size_t a, size_t b) {
+        return std::lexicographical_compare(text.begin() + a, end, text.begin() + b, end);
+    });
+    BigVec<PosT> sa, offsets, lcp;
+    size_t last;
+    parallel_sa_lcp(text, n, 3, 4, sa, offsets, last, lcp);
+    assert(sa.size() == n && lcp.size() == n && last < n && sorted[last] == n - 1);
+    for (size_t r = 0; r < n; ++r) {
+        assert(size_t(sa[r]) == sorted[r]);
+        size_t k = 0;
+        if (r) {
+            const size_t a = sorted[r - 1], b = sorted[r];
+            while (a + k < n && b + k < n && text[a + k] == text[b + k]) ++k;
+        }
+        assert(size_t(lcp[r]) == k);
+    }
 }
 
 void check_deep_hld_fallback() {
@@ -333,13 +600,24 @@ int main() {
         assert(total == n);
     }
     std::puts("Large task-count scheduling: passed");
+    check_compact_layout();
+    check_suffix_order<uint32_t, uint16_t>();
+    check_suffix_order<U40, uint32_t>();
+    std::puts("Suffix array and LCP versus lexicographic ordering: passed");
+    check_mkn_rows();
     check_interval_products();
+    check_statistics();
+    check_candidate_index();
+    check_step_trace<false>();
+    check_step_trace<true>();
+    std::puts("Forward cuts and shifted upper segments versus replay, with and without LOO: passed");
     check_bridge_row();
     check_bridge_bank<uint32_t>();
     check_bridge_bank<uint64_t>();
     std::puts("Shared bridge table keys, collisions and publication: passed");
     check_bridge_memo();
     check_bridge_changes();
+    check_cache_mix();
     check_cache_bridge_row();
     check_cache_match_depth();
     for (uint32_t V : {16U, 70000U}) {

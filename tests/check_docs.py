@@ -14,6 +14,7 @@ Enforces GitHub Flavored Markdown + MathJax safety rules:
   5. All relative Markdown links and ``#anchor`` targets exist.
   6. Bilingual symmetry: every doc file has a matching ``*_en.md`` pair.
   7. Single underscores in display math must not pair as CommonMark emphasis.
+  8. The C++ contents list matches the chapter headings and both reading guides reference valid sections.
 """
 
 from __future__ import annotations
@@ -160,10 +161,31 @@ def check_file(path: Path, anchor_cache: dict[Path, set[str]]) -> list[str]:
     return errs
 
 
+def check_core_navigation() -> list[str]:
+    src = (ROOT / 'any_gram' / '_core.cpp').read_text(encoding='utf-8')
+    toc = re.findall(r'^// +(\d+)\. (.+?) {2,}', src.partition('#include')[0], re.M)
+    headings = re.findall(r'^ *// \[(\d+(?:\.\d+)?)\] (.+)$', src, re.M)
+    chapters = [(n, title) for n, title in headings if '.' not in n]
+    errors = []
+    if not toc or toc != chapters:
+        errors.append('_core.cpp: contents and chapter headings disagree')
+    labels = {n for n, _ in headings}
+    if len(labels) != len(headings):
+        errors.append('_core.cpp: duplicate chapter or section number')
+    for topic in ('implementation', 'perturbation'):
+        for suffix in ('', '_en'):
+            path = ROOT / 'docs' / f'{topic}{suffix}.md'
+            text = path.read_text(encoding='utf-8')
+            for n in re.findall(r'`(?:// )?\[(\d+(?:\.\d+)?)\]`', text):
+                if n not in labels:
+                    errors.append(f'{path.name}: missing _core.cpp section [{n}]')
+    return errors
+
+
 def main() -> int:
     md_files = sorted(p for p in ROOT.rglob('*.md') if '.git' not in p.parts)
     anchor_cache: dict[Path, set[str]] = {}
-    errs: list[str] = []
+    errs = check_core_navigation()
 
     rel_set = {p.relative_to(ROOT) for p in md_files}
     for rel in sorted(rel_set):

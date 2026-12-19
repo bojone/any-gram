@@ -126,13 +126,17 @@ $$
 
 基底取 $`b=1`$。一阶查询或文档首词直接用经验一阶概率。其余位置从续接基底出发，仅计算实际存在的历史长度 $`1\le m\le\min(i,n-1)`$。只有有限阶的 $`m=n-1`$ 层用原始频次，其他层用续接计数 $`c^\ast`$。可用历史不足时，最长命中层仍是续接层。文档开头可贡献一种左邻，分隔符不参与后继求和。详见[原理 §1–2](algorithm.md#1-从语言模型到-mkn)。
 
+`CountRow{total, count, discount_sum}` 保存 $`(T,r_y,S_D)`$，可在归一化前修改计数。`layer` 把它变为 `Affine{direct, keep}`，即 $`(R_y,\gamma)`$；已有归一化回退权重时直接用 `Affine::mkn`。从长历史到短历史依次调用 `append`，上段 $`(u,v)`$ 接入下层后变为 $`(u+vR_y,v\gamma)`$。最后 `apply` 接入基底，得到 `Prediction`。浮点实现须保留连乘的结合顺序，见 §6.1。
+
 把一段回退链写成 $`P=u+vp`$，其中 $`v`$ 是这段的回退权重之积。替换时，上段和下段对预测的影响可用一条恒等式分开：
 
 $$
 P'-P=(u'-u)+(v'-v)p+v'(p'-p).
 $$
 
-当上段固定时，$`v`$ 是下段变化传到输出的系数。当门控也变化时，末项用 $`v^{\prime}`$，自然包含交互。`score_step` 与 `del_score_step` 统一返回 `ProbMass{p, prod}`，即全局概率与回退质量。调用方完成文档缓存混合后，再用 `token_bits` 计算损失。微扰另用 `StepOut` 记录右端各截点的 `tail`，开启 Cache 时另存 `tail_prod`。仅从最终 bit 数无法恢复这两条依赖路径。
+当上段固定时，$`v`$ 是下段变化传到输出的系数。当门控也变化时，末项用 $`v^{\prime}`$，自然包含交互。`score_step` 与 `del_score_step` 统一返回 `Prediction{p, backoff}`，即全局概率与回退质量。调用方完成文档缓存混合后，再用 `token_bits` 计算损失。仅从最终 bit 数无法恢复这两条依赖路径。
+
+**前向记录的约定。** `StepTrace` 只在预测当前词时存在。`finish` 从短到长折叠原层，把深度 $`0\ldots t`$ 的概率和回退质量一并写成 `StepOut::tail[t]`。二段拆分的快速路径还从长到短合成移位后的 `Up1Slot::upper`。所有候选共享当前词的 `StepOut`，须在下一次预测前用完。把恢复后的上段和桥层合成 $`(u,v)`$，`restore` 返回 $`(u+vp_t,vb_t)`$。`check_step_trace` 逐截点核对这两个量。
 
 ### 3.1 只改变基底时，有限差有多大？
 
@@ -447,7 +451,7 @@ $$
 | 问题 | 推导与需要联动的代码 |
 |---|---|
 | 读取哪些状态，何时更新？ | 读取预测前的 $`p,b,c,Z,U`$ 和后缀深度。候选共享只读前缀，最后用原 token 更新一次。 |
-| 改变了哪一行，如何守恒？ | $`a_\delta(c)=\max(c-\delta,0)`$，总质量是 $`Z-\delta U`$。`CacheMix::mass` 和 `make` 必须一起改，`keep`、`scale` 都要重算。 |
+| 改变了哪一行，如何守恒？ | $`a_\delta(c)=\max(c-\delta,0)`$，总质量是 $`Z-\delta U`$。`CacheMix::mass` 和 `make` 共用 `discount`，据此计算 `keep`、`scale`。 |
 | 哪些变化是离散的？ | $`\Delta\gt0`$ 时，若 $`c=0`$，新增质量是 $`\Delta-\delta`$；否则是 $`\Delta`$。新种类要先合并再折扣。 |
 | 哪些量可以线性化？ | 固定门控时，长度梯度仍用 §6.4，种类数梯度中的 $`1-b/2`$ 改为 $`1-b\delta`$，两式都用新的 $`B,r,K,P`$。若门控也依赖前缀统计，还要传播它的导数或完整重放。 |
 | 缓存键和短路条件还成立吗？ | 参数若依赖文档、深度、候选或后继，须逐项检查复用条件。若 $`\delta`$ 依赖频次，$`Z,U`$ 通常不足以恢复总质量。 |
@@ -457,18 +461,20 @@ $$
 
 ### 7.2 把状态清单映射到代码
 
-入口见 [Python 接口](../any_gram/core.py) 和 [C++ 核心](../any_gram/_core.cpp)。建议按下表的顺序检查同一特性。
+从 [Python 接口](../any_gram/core.py) 进入 [C++ 核心](../any_gram/_core.cpp)，搜索 `// [8.7]` 即可读到 `DeletionScan::run` 的单遍扫描。计数问题从 `[6.2]` 的 `Statistics` 查起；核对某一截点时，把 `[7.1]` 的前向记录与 `[8.5]` 的右端恢复对照。MKN 和 Cache 的公式分别在 `[3]`、`[4]`。
 
 | 阶段 | 入口或数据结构 | 应验证的对应关系 |
 |---|---|---|
 | 前向预测 | `score_step`、`next_probs`、`CacheMix` | 关闭留一时，同一前缀的目标概率与完整分布相符；开启留一时，参考分布也要扣除同一文档 |
-| 文档留一 | `build_excl_table`、`alive_dst`、`cstar_ext` | 先扣本折，再估交集；区分原始次数、不同左邻数和活跃词数 |
+| 文档留一 | `build_excl_table`、`Statistics::alive`、`occ`、`cstar` | 先扣本折，再估交集；区分原始次数、不同左邻数和活跃词数 |
+| 候选准备 | `CandidateIndex`、`count_pieces`、`for_distinct` | 同源候选各自计数；子词总重数与此前重数分别对应 $`m_x`$、$`m_x^{(j)}`$，按首次出现顺序枚举不同子词 |
 | 源词子步 | `UnigramDeletion`、`del_score_step`、`PrefixCache::split_suffix` | 经验基底、续接基底、有限顶层、内部真后缀分别对拍 |
 | 其他位置 | `StepOut`、`del_score_restored`、`del_bridge_layer` | 二段拆分的 `Up1Slot` 快速路径和通用路径遵守同一行公式 |
-| 文档状态 | `PrefixCache::query_only`、`bridge`、`PrefixCut`、`update_only` | 重放路径、命中项、长度与种类数的梯度、原词更新的顺序 |
+| 词频层微扰 | `CacheScore`、`CacheMix::hit_gain`、`prefix_gradient` | 在同一条原路径上，对命中做有限差，对长度和种类数分别用中心差分检查导数 |
+| 文档状态 | `PrefixCache::query_only`、`bridge`、`PrefixCut`、`update_only` | 查询原路径、重放候选、结算区间和更新原词的顺序 |
 | 对外返回 | `score_delete_words_impl`、`ag_score_delete_words`、`ag_score_delete_words_cache` | 每个候选独立返回两项总收益和出现次数，保证调用方的符号与单位 |
 
-高阶扫描的时序如下。`ct` 保存读入当前词之前的游标，`score_step` 会推进原游标。
+`DeletionScan::run` 按下列顺序扫描。`Target::ct` 保存读入当前词之前的游标，`score_step` 推进原游标。`PrefixReplay::before` 是 $`S_v(i)`$，`score_prefix` 算出的 `Target::through` 是 $`S_v(i+1)`$。`score_right` 和 `score_left` 可以读取两者；两端结算后才由 `commit` 更新前缀。
 
 ```text
 for each document d:
@@ -494,7 +500,7 @@ for each document d:
 | 普通打分精确，缓存偏差大 | $`b\le\eta p`$ 时跳回基底的普通误差界 $`\log_2(1+\eta)`$ 约束不了 $`b^{1/4}`$ 门控；左右端都要走完局部递推 | `test_cache_bridge_backoff_mass` |
 | 同一候选单独算与整批算有偏差 | 跳过预测仍要推进游标和原前缀；Cache 的前缀影响可越过八步，普通一阶须计入无源文档 | `test_sparse_delete_scan` |
 | 窗口提前结束导致漏算文档桥 | 树的最大命中深度每步最多增加一。全局失配后仍要保留 $`d_i=t`$ 的边界 | `check_cache_match_depth`、`test_cache_window_last_match` |
-| 仅长拆分或相邻同词有偏差 | `pending` 按候选保留槽内偏移；第八步先结算再复用 `windows`；每篇重置 | `test_right_window_ownership` |
+| 仅长拆分或相邻同词有偏差 | `pending` 按候选保留槽内偏移；第八步先结算再复用 `windows`；每篇重置 | `test_right_window_ownership`、`test_interleaved_deletion_scan` |
 | 仅部分阶数或长前缀出错 | 移位后重选顶层；`Up1Slot` 只用于二段拆分且阶数为 2–9 或无穷 | `test_cache_right_terms`、`test_right_bridge_normalization` |
 | 仅改变计算缓存容量，删留方向却变了 | 计算缓存按完整键、折内文档编号复用；再核对浮点归并误差与量化阈值 | `check_bridge_memo`、`check_bridge_bank`、`check_bridge_changes`、`test_parallel_bridge_folds` |
 

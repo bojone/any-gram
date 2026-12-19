@@ -126,13 +126,17 @@ An empty row uses $`R_y=0,\gamma=1`$. All targets in a fixed row share the denom
 
 Start with $`b=1`$. Use empirical unigram probabilities for order one or the first token in a document. Else start at the continuation base and consider available depths $`1\le m\le\min(i,n-1)`$. Only depth $`m=n-1`$ at finite order uses raw counts. Other layers use continuation counts $`c^\ast`$, including the longest match when history falls short of the top. The document boundary can contribute a predecessor type, but the separator is excluded from follower sums. See [Algorithm §§1–2](algorithm_en.md#1-from-language-models-to-mkn).
 
+`CountRow{total, count, discount_sum}` holds $`(T,r_y,S_D)`$ for edits before normalization. Its `layer` method returns `Affine{direct, keep}`, i.e. $`(R_y,\gamma)`$. Use `Affine::mkn` directly when the normalized backoff weight is available. Calling `append` from longest to shortest history combines the upper segment $`(u,v)`$ with the next layer to give $`(u+vR_y,v\gamma)`$. Finally `apply` supplies the base and returns a `Prediction`. Preserve the grouping of floating-point products (§6.1).
+
 Write a segment of the backoff chain as $`P=u+vp`$, where $`v`$ is the product of its backoff weights. The following identity separates changes above and below the cut:
 
 $$
 P'-P=(u'-u)+(v'-v)p+v'(p'-p).
 $$
 
-For a fixed upper segment, $`v`$ transmits a lower-level change to the output. When gates also change, $`v^{\prime}`$ in the last term includes the interaction. Both `score_step` and `del_score_step` return `ProbMass{p, prod}`: the global probability and backoff mass. The caller applies the document cache, if enabled, before computing loss with `token_bits`. During perturbation `StepOut` also records `tail` at each right-side cut and `tail_prod` when caching is enabled. The final bit cost alone cannot recover both dependencies.
+For a fixed upper segment, $`v`$ transmits a lower-level change to the output. When gates also change, $`v^{\prime}`$ in the last term includes the interaction. Both `score_step` and `del_score_step` return `Prediction{p, backoff}`: the global probability and backoff mass. The caller applies the document cache, if enabled, before computing loss with `token_bits`. The final bit cost alone cannot recover both dependencies.
+
+**Forward trace contract.** `StepTrace` lasts for one prediction. `finish` folds the original layers from shortest to longest, storing both probability and backoff mass for depths $`0\ldots t`$ in `StepOut::tail[t]`. The two-piece shortcut also composes the shifted `Up1Slot::upper` from longest to shortest. All candidates share the current `StepOut` and must consume it before the next prediction. Given the combined upper segment and bridge $`(u,v)`$, `restore` returns $`(u+vp_t,vb_t)`$. `check_step_trace` verifies both values at each cut.
 
 ### 3.1 How large is a change to the base alone?
 
@@ -447,7 +451,7 @@ Answer these questions before writing C++. As an example, generalize the half-co
 | Question | Derivation and code dependencies |
 |---|---|
 | Which state is read and when is it updated? | Read pre-prediction $`p,b,c,Z,U`$ and suffix depth. Candidates share a read-only prefix. Update once with the original token. |
-| Which row changes and how is mass conserved? | $`a_\delta(c)=\max(c-\delta,0)`$ gives total mass $`Z-\delta U`$. Change `CacheMix::mass` and `make` together, recomputing `keep` and `scale`. |
+| Which row changes and how is mass conserved? | $`a_\delta(c)=\max(c-\delta,0)`$ gives total mass $`Z-\delta U`$. `CacheMix::mass` and `make` share `discount` to keep the numerator consistent with `keep` and `scale`. |
 | Which changes are discrete? | For $`\Delta\gt0`$, added mass is $`\Delta-\delta`$ at $`c=0`$ and $`\Delta`$ otherwise. Merge new types before discounting. |
 | Which terms allow linearization? | With gates fixed, keep the length formula in §6.4 and replace $`1-b/2`$ by $`1-b\delta`$ in the distinct-count derivative. Use the new $`B,r,K,P`$ in both. A gate depending on prefix statistics needs its own derivative or full replay. |
 | Are memoization and shortcuts valid? | Check reuse if a parameter depends on document, depth, candidate or follower. Frequency-dependent $`\delta`$ generally requires more statistics than $`Z,U`$ to recover total mass. |
@@ -457,18 +461,20 @@ For a new layer $`P=R(\theta)+K(\theta)p`$, start with the finite difference $`\
 
 ### 7.2 Map state to code
 
-Start with the [Python API](../any_gram/core.py) and [C++ core](../any_gram/_core.cpp). Trace one feature through these stages:
+Follow the [Python API](../any_gram/core.py) into the [C++ core](../any_gram/_core.cpp). Search for `// [8.7]` to read the single pass in `DeletionScan::run`. For counts, start with `Statistics` in `[6.2]`. To check a cut, compare the forward trace in `[7.1]` with the restored right side in `[8.5]`. The MKN and cache formulas are in `[3]` and `[4]` respectively.
 
 | Stage | Entry points or state | What to verify |
 |---|---|---|
 | Forward prediction | `score_step`, `next_probs`, `CacheMix` | With LOO off, compare target and distribution at the same prefix. With LOO on, exclude the same document in the reference distribution. |
-| Document exclusion | `build_excl_table`, `alive_dst`, `cstar_ext` | Deduct before estimating overlap. Distinguish raw counts, distinct predecessors and active vocabulary. |
+| Document exclusion | `build_excl_table`, `Statistics::alive`, `occ`, `cstar` | Deduct before estimating overlap. Distinguish raw counts, distinct predecessors and active vocabulary. |
+| Candidate preparation | `CandidateIndex`, `count_pieces`, `for_distinct` | Count separately for splits of the same source. Total and previous multiplicities correspond to $`m_x`$ and $`m_x^{(j)}`$. Visit distinct pieces in first-occurrence order. |
 | Source sub-steps | `UnigramDeletion`, `del_score_step`, `PrefixCache::split_suffix` | Check empirical and continuation bases, finite top and internal proper suffixes separately. |
 | Remaining positions | `StepOut`, `del_score_restored`, `del_bridge_layer` | The two-piece `Up1Slot` fast path and the general path implement the same row formulas. |
-| Document state | `PrefixCache::query_only`, `bridge`, `PrefixCut`, `update_only` | Order of replay, hit contributions, length and distinct-count gradients, and original-token updates. |
+| Frequency-layer perturbation | `CacheScore`, `CacheMix::hit_gain`, `prefix_gradient` | On the same original path, check the hit by finite difference and each length and support derivative by central differences. |
+| Document state | `PrefixCache::query_only`, `bridge`, `PrefixCut`, `update_only` | Order of original-path queries, candidate replay, interval settlement and original-token updates. |
 | Outputs | `score_delete_words_impl`, `ag_score_delete_words`, `ag_score_delete_words_cache` | Two total gains and an occurrence count per candidate, with the caller's sign and units. |
 
-The higher-order scan uses this sequence. `ct` holds the cursor before the target; `score_step` advances the original cursor.
+`DeletionScan::run` follows this sequence. `Target::ct` holds the cursor before the target; `score_step` advances the original cursor. `PrefixReplay::before` is $`S_v(i)`$ and `score_prefix` computes `Target::through` as $`S_v(i+1)`$. Both `score_right` and `score_left` can read these sums before `commit` updates the prefix.
 
 ```text
 for each document d:
@@ -494,7 +500,7 @@ for each document d:
 | Uncached score is accurate but cached gain drifts | Backing off directly to the base at $`b\le\eta p`$ has an uncached error bound $`\log_2(1+\eta)`$ that does not cover the $`b^{1/4}`$ gate. Complete the local recursion on both sides. | `test_cache_bridge_backoff_mass` |
 | A candidate scores differently on its own and in a batch | Advance the cursor and original prefix even when skipping predictions. Prefix effects can outlive eight steps with Cache; uncached unigrams include documents without a source. | `test_sparse_delete_scan` |
 | Retiring a window early misses the document bridge | The maximum trie match depth grows by at most one per step. Keep the boundary $`d_i=t`$ even after the global match fails. | `check_cache_match_depth`, `test_cache_window_last_match` |
-| Long splits or adjacent sources fail | `pending` stores offsets per candidate. Consume step eight before recycling a `windows` slot. Reset per document. | `test_right_window_ownership` |
+| Long splits or adjacent sources fail | `pending` stores offsets per candidate. Consume step eight before recycling a `windows` slot. Reset per document. | `test_right_window_ownership`, `test_interleaved_deletion_scan` |
 | Only certain orders or long prefixes fail | Re-select the top after shifting. `Up1Slot` applies only to two-piece splits at orders 2–9 or infinity. | `test_cache_right_terms`, `test_right_bridge_normalization` |
 | Changing memo capacity changes decisions | Reuse only on a full memo key and matching fold. Check reduction error near the quantization threshold. | `check_bridge_memo`, `check_bridge_bank`, `check_bridge_changes`, `test_parallel_bridge_folds` |
 

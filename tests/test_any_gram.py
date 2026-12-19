@@ -1247,6 +1247,26 @@ class TestAnyGram(unittest.TestCase):
                                 np.testing.assert_allclose(gains, ref[:len(sparse)], rtol=0., atol=1e-11)
                             np.testing.assert_array_equal(actual[2], expected[2][:len(sparse)])
 
+    def test_interleaved_deletion_scan(self):
+        # At distance eight, 2 is a first piece hit, an old bridge target and a new source.
+        docs = [[0] + [4, 5, 4, 5, 4, 5, 4] + [2, 1, 0, 0, 2, 3, 2, 1],
+                [2, 0, 3, 1, 0, 2, 1, 2], [3, 5, 4, 5, 4, 5, 4, 5, 2, 1], [0], []]
+        splits = [(0, (2, 2, 3)), (0, (0, 2)), (2, (1, 0)), (1, (0, 2, 0)), (3, (2, 1))]
+        with AnyGram(n_threads=1).fit(docs, 6) as model:
+            for order in (1, 3, 9, 10, 'inf'):
+                ref = RefShrinkageMKN(docs, 6, None if order == 'inf' else order)
+                expected = [sum(cache_right_terms(ref, ref, doc, s).joint.sum() for doc in docs)
+                            for s in splits]
+                kw = dict(order=order, cache=True, loo=-1.)
+                batch = model.score_delete_words(docs, splits, **kw)
+                np.testing.assert_allclose(batch[1], expected, rtol=0., atol=1e-10)
+                for c, split in enumerate(splits):
+                    single = model.score_delete_words(docs, [split], **kw)
+                    # Earlier sources in a batch can shift the origin of the gradient sums.
+                    self.assertAlmostEqual(batch[0][c], single[0][0], delta=1e-12)
+                    self.assertAlmostEqual(batch[1][c], single[1][0], delta=1e-12)
+                    self.assertEqual(batch[2][c], single[2][0])
+
     def test_right_window_ownership(self):
         docs = [[0, 1, 0, 2, 1, 2], [1, 2, 1, 2, 2, 0], [3, 0, 1, 2, 1, 2]]
         split = (0, (1, 2))
