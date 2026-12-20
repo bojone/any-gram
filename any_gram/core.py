@@ -138,13 +138,16 @@ class AnyGram:
         if max_id >= vocab_size:
             raise ValueError('token ID exceeds vocab_size - 1')
         self.free()
-        fn = self._lib.ag_fit if compact else self._lib.ag_fit_trainer
+        fn = self._fit_function(compact)
         self._handle = fn(flat, lens, len(lens), vocab_size, self._order_code, self.m_prior,
                           self.eps, self.n_threads, int(self.verbose))
         if not self._handle:
             raise RuntimeError('ag_fit failed (invalid arguments or token IDs out of range).')
         self.vocab_size = vocab_size
         return self
+
+    def _fit_function(self, compact):
+        return self._lib.ag_fit if compact else self._lib.ag_fit_trainer
 
     def _resolve_query_order(self, order) -> int:
         self._check_fitted()

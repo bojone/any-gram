@@ -126,7 +126,7 @@ An empty row uses $`R_y=0,\gamma=1`$. All targets in a fixed row share the denom
 
 Start with $`b=1`$. Use empirical unigram probabilities for order one or the first token in a document. Else start at the continuation base and consider available depths $`1\le m\le\min(i,n-1)`$. Only depth $`m=n-1`$ at finite order uses raw counts. Other layers use continuation counts $`c^\ast`$, including the longest match when history falls short of the top. The document boundary can contribute a predecessor type, but the separator is excluded from follower sums. See [Algorithm §§1–2](algorithm_en.md#1-from-language-models-to-mkn).
 
-`CountRow{total, count, discount_sum}` holds $`(T,r_y,S_D)`$ for edits before normalization. Its `layer` method returns `Affine{direct, keep}`, i.e. $`(R_y,\gamma)`$. Use `Affine::mkn` directly when the normalized backoff weight is available. Calling `append` from longest to shortest history combines the upper segment $`(u,v)`$ with the next layer to give $`(u+vR_y,v\gamma)`$. Finally `apply` supplies the base and returns a `Prediction`. Preserve the grouping of floating-point products (§6.1).
+`CountRow{total, count, discount_sum}` holds $`(T,r_y,S_D)`$ for edits before normalization. Its `layer` method returns `Affine{direct, keep}`, i.e. $`(R_y,\gamma)`$. When the normalized backoff weight is available, `MknRow{total, gamma, D}` evaluates the same transform directly with `layer(count)`. Calling `append` from longest to shortest history combines the upper segment $`(u,v)`$ with the next layer to give $`(u+vR_y,v\gamma)`$. Finally `apply` supplies the base and returns a `Prediction`. Preserve the grouping of floating-point products (§6.1).
 
 Write a segment of the backoff chain as $`P=u+vp`$, where $`v`$ is the product of its backoff weights. The following identity separates changes above and below the cut:
 
@@ -151,6 +151,8 @@ The middle term is the exact gain for this target. The lower bound follows from 
 For example, in `test_base_and_gate_response`, the held-out document is `[2,2,1,4,2,3,1]` and the split is `0 → 4 1`. When predicting `4`, the edited training fold supplies its first predecessor. Here $`\rho=1`$ and $`z=7500.25`$. The exact gain is 12.873 bits; the tangent on the right gives 10,819.13 bits.
 
 **How can we check the continuation base independently?** Build a directed graph of start edges $`(\mathrm{SEP},x_0)`$ and adjacent pairs within documents. Map $`w`$ to its pieces by $`\pi`$, and other tokens and the separator to themselves. Map each original edge $`(x,y)`$ to $`(\mathrm{last}(\pi(x)),\mathrm{first}(\pi(y)))`$ and add the internal edges of each expansion. Map a self-loop once. Union the supporting documents of colliding edges; remove the excluded document and retain edges with remaining support. Each target's in-degree counts its distinct predecessors. For LOO it suffices to track the sole owner of an edge or mark it as shared. Use §4.1 for the empirical base.
+
+`Prediction::shift_base` propagates a base difference through the current backoff mass. For a predecessor-dependent base, `BaseCut` identifies three evaluation sites: the original target, a replacement piece, and the immediate follower. Pieces use the edited continuation base. The immediate follower has a new predecessor (the last piece), so evaluate it even when both histories miss. Later followers keep their predecessor and propagate the original base difference through the restored backoff mass. The first piece at a document start uses the empirical distribution.
 
 ### 3.2 A second path through backoff mass
 
@@ -335,6 +337,10 @@ With $`z=sh/B`$ and $`\widehat G_{\rm len}=-z/\ln 2`$, the length term alone in 
 
 ### 6.3 Higher-order local replay
 
+`WordEdits` declares base and cache changes separately. A cache extension can supply replacement counts `PairRow{total, count, support}` at depth one through `pair`. Cuts $`1\le j\lt k`$ cover internal pairs and $`j=k`$ covers the immediate follower. An empty row passes the lower probability through; `std::nullopt` requests the default replay below.
+
+For effects across positions, `activate` registers a candidate on its source's first occurrence. `feedback` reads this state on later predictions before the original token updates the cache. Holding the upper layers and gate fixed, `PairResponse::gain` multiplies the change at depth one by the upper retention coefficient and takes the difference of endpoint losses.
+
 **Left.** Mix the new probability and backoff mass from §4 with the integer counts in §6.2. Follow the edited local suffixes on the old trie. The first sub-step redirects follower $`w`$ to $`a_0`$. If both are present and distinct, decrement $`U`$. Later sub-steps inject internal transitions into $`a_j`$: add $`h`$ at depths $`d\le j`$, and the original count of follower $`w`$ at depth $`d-j`$ otherwise. This approximates the effects of earlier splits on the trie.
 
 **Right.** Freeze the original trie before updating it with the target. Restore the global probability and backoff mass from §5 and recompute the frequency layer using original document counts. `PrefixCache::bridge` replays three segments with the new gates:
@@ -465,7 +471,8 @@ Follow the [Python API](../any_gram/core.py) into the [C++ core](../any_gram/_co
 
 | Stage | Entry points or state | What to verify |
 |---|---|---|
-| Forward prediction | `score_step`, `next_probs`, `CacheMix` | With LOO off, compare target and distribution at the same prefix. With LOO on, exclude the same document in the reference distribution. |
+| Forward prediction | `WordRows`, `walk_rows`, `score_step`, `fill_next_probs` | With LOO off, compare target and distribution at the same prefix. With LOO on, exclude the same document in the reference distribution. |
+| Extension rules | `WordEdits`, `BaseCut`, `PairRow`, `PairResponse` | Declare base and cache changes separately. Check the three base cuts, pair replay and pre-update feedback. |
 | Document exclusion | `build_excl_table`, `Statistics::alive`, `occ`, `cstar` | Deduct before estimating overlap. Distinguish raw counts, distinct predecessors and active vocabulary. |
 | Candidate preparation | `CandidateIndex`, `count_pieces`, `for_distinct` | Count separately for splits of the same source. Total and previous multiplicities correspond to $`m_x`$ and $`m_x^{(j)}`$. Visit distinct pieces in first-occurrence order. |
 | Source sub-steps | `UnigramDeletion`, `del_score_step`, `PrefixCache::split_suffix` | Check empirical and continuation bases, finite top and internal proper suffixes separately. |
@@ -473,6 +480,8 @@ Follow the [Python API](../any_gram/core.py) into the [C++ core](../any_gram/_co
 | Frequency-layer perturbation | `CacheScore`, `CacheMix::hit_gain`, `prefix_gradient` | On the same original path, check the hit by finite difference and each length and support derivative by central differences. |
 | Document state | `PrefixCache::query_only`, `bridge`, `PrefixCut`, `update_only` | Order of original-path queries, candidate replay, interval settlement and original-token updates. |
 | Outputs | `score_delete_words_impl`, `ag_score_delete_words`, `ag_score_delete_words_cache` | Two total gains and an occurrence count per candidate, with the caller's sign and units. |
+
+**Scope of extensions.** `WordRows` defines prediction for a given prefix. `WordEdits` specifies what to recompute after a split. `score_delete_words_impl` accepts custom edit rules for document leave-one-out on the original training corpus at orders two and above, including infinite order. These rules cover a predecessor-dependent base and pair statistics in the document cache. If a feature also changes higher-order rows, backoff weights or cross-document statistics, derive their propagation separately using §7.1 and revisit the skip conditions below.
 
 `DeletionScan::run` follows this sequence. `Target::ct` holds the cursor before the target; `score_step` advances the original cursor. `PrefixReplay::before` is $`S_v(i)`$ and `score_prefix` computes `Target::through` as $`S_v(i+1)`$. Both `score_right` and `score_left` can read these sums before `commit` updates the prefix.
 

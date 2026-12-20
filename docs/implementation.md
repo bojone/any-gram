@@ -14,18 +14,18 @@
 
 ### 单文件阅读路线
 
-在 `_core.cpp` 中搜索 `// [章号]` 或 `// [章号.节号]`。首次阅读概率模型，建议先看 `[3.2]` 的 `CountRow → Affine → Prediction`，再读 `[7.2]` 的 `score_step`。研究删词微扰，从 `[8.7]` 的 `DeletionScan::run` 开始。
+在 `_core.cpp` 中搜索 `// [章号]` 或 `// [章号.节号]`。首次阅读概率模型，建议先看 `[3.2]` 的 `CountRow → MknRow → Affine → Prediction`，再读 `[7.2]` 的 `score_step`。研究删词微扰，从 `[8.7]` 的 `DeletionScan::run` 开始。
 
 | 源码章节 | 主要问题 | 入口 |
 | :--- | :--- | :--- |
 | `[1]` 基础设施 | 如何分配、映射和并行处理数据？ | `Vec`、`FlatMap`、`parallel_for` |
 | `[2]` 后缀索引 | 如何从反向语料构建正向自动机？ | `parallel_sa_lcp`、`build_suffix_tree`、`build_weiner_links` |
-| `[3]` 概率 | 如何估计折扣并逐层回退？ | `Counts1to4`、`DiscountBuckets`、`Affine` |
-| `[4]` 文档缓存 | 怎样利用当前文档已读到的部分？ | `CacheMix`、`PrefixCache` |
-| `[5]` 模型与训练 | 如何拟合、存取和切换物理布局？ | `fit_impl`、`AnyGramModel`、`View` |
+| `[3]` 概率 | 如何估计折扣并逐层回退？ | `DiscountBuckets`、`CountRow`、`MknRow`、`Affine` |
+| `[4]` 文档缓存 | 怎样利用当前文档已读到的部分？ | `CacheMix`、`PairRow`、`PrefixCache` |
+| `[5]` 模型与训练 | 如何拟合、存取和切换物理布局？ | `fit_impl`、`SuffixTreeView`、`AnyGramModel`、`View` |
 | `[6]` 统计与留一 | 当前上下文和当前折的计数是多少？ | `Statistics`、`Cursor`、`ExclTable` |
-| `[7]` 预测 | 如何打分、记录截点和采样？ | `StepTrace`、`score_step`、`sample_impl` |
-| `[8]` 删词微扰 | 拆词如何改变源位置和后文的损失？ | `del_score_step`、`del_score_restored`、`DeletionScan` |
+| `[7]` 预测 | 打分和采样如何共用一条回退链？ | `WordRows`、`walk_rows`、`score_step`、`sample_impl` |
+| `[8]` 删词微扰 | 拆词如何改变源位置和后文的损失？ | `WordEdits`、`del_score_step`、`del_score_restored`、`DeletionScan` |
 | `[9]` 对外接口 | 如何选择位宽并调用引擎？ | `fit_dispatch`、`ag_fit`、`ag_score` |
 
 ### 通用组件
@@ -97,7 +97,8 @@
 
 ### 3.4 全阶折扣、原始流、回退权重与 1 阶分布（`estimate_discounts`）
 
-- `estimate_discounts` 在 `S_rep` 与 `(sa, leaf_parent)` 上并行累加全阶 $`c^\ast`$ 直方图：为避免高并发原子争用，前 `hot = 256` 阶使用线程私有累加数组，更高长尾阶使用共享原子数组；再做后缀差分恢复单例计数 `n[0]`，池化估计 `D_glob`，收缩并取后缀最小值裁剪冗余尾部得到 `D_cont`，重建区间乘积缓存后**立即释放 `sa` 与 `leaf_parent`**（在写 `corpus` 与 `FlatNode` 之前释放峰值内存）。
+- `estimate_discounts` 在 `S_rep` 与 `(sa, leaf_parent)` 上并行累加全阶 $`c^\ast`$ 直方图：为避免高并发原子争用，前 `hot = 256` 阶使用线程私有累加数组，更高长尾阶使用共享原子数组；再做后缀差分恢复单例计数 `n[0]`，池化估计 `D_glob`，收缩并取后缀最小值裁剪冗余尾部得到 `D_cont`，最后重建区间乘积缓存。
+- 此时 `fit_impl` 允许训练扩展通过 `SuffixTreeView` 只读访问后缀树。视图仅在回调期间有效；需要长期保留的统计须在此时汇总。默认路径在编译期消去回调。随后释放 `sa` 和 `leaf_parent`，再分配 `corpus` 与 `FlatNode`，避免两批大数组同时驻留。
 - 多线程并行写出紧凑原始流 `corpus16` / `corpus32`；由 `root_trans` 一次扫出经验 1 阶分布 `p_emp` 与 KN 续接 1 阶分布 `p1`；随后在 `S_rep` 上单趟并行计算 `tot_cs` 与 `gamma_cont`（`compact=False` 训练视图模式直接融合写入 `FlatNode` 并立即释放 `link/len/occ/edge_head/cstar`，省去 `tot_cs / gamma_cont` 分配与二次拷贝）。
 
 ### 3.5 原地紧凑化（`compact()`）
@@ -108,9 +109,11 @@
 
 ### 4.1 状态推进与批量打分
 
-- **回退顺序 `Cursor::pop`**：`trim` 先按查询阶数截断历史。对游标的副本反复调用 `pop`，先访问唯一后缀，再沿后缀链接访问重复状态。每个 `Span` 描述一段深度：最高一层可能用原始计数（`Raw`）或续接计数（`Continuation`），其余层合成一个均匀区间。`Uniform` 表示整段均匀。`score_step` 点查目标词，`fill_next_probs` 枚举所有出边，两者共用这个顺序。
+- **回退顺序 `Cursor::pop`**：`trim` 先按查询阶数截断历史。对游标的副本反复调用 `pop`，先访问唯一后缀，再沿后缀链接访问重复状态。每个 `Span` 描述一段深度：最高一层可能用原始计数（`Raw`）或续接计数（`Continuation`），其余层合成一个均匀区间。`Uniform` 表示整段均匀。`walk_rows` 统一选取每段的计数来源、折扣和回退权重。`score_step` 在这一行点查目标词，`fill_next_probs` 则把上层权重先除以行总量，再遍历非 `SEP` 出边分配概率。两者使用同一条回退链，浮点乘除顺序各自固定。
 - **批量打分（`ag_score` → `score_impl`）**：`Documents::schedule` 将非空文档按长度降序排列。每个线程通过 `consume` 每次领取 8 篇（LOO 为 4 篇），跨批次复用工作区，最终按输入顺序归约。`score_step` 每个祖先只查一次 `trans`，用 `Hit` 记下最长命中和最长重复命中。`apply_hits` 据此推进游标；只需推进而无需打分时用 `advance`。
 - **有限阶按需准备（`prepare_top_impl`）**：`resolve_query_order` 统一检查查询阶合法性并触发 `prepare_top(order)`。该函数仅扫 `S_rep` 统计覆盖长度 `order` 的频次直方图，用精确恒等式 $`n_1^{\mathrm{raw}}(n) = (M - n + 1) - \sum \mathrm{occ}[v]`$ 恢复单例数得到 `D_top`，再用 `RankBits top_idx` 稀疏构建覆盖长度 `order - 1` 的状态顶层回退权重 `top_vals`。
+
+**扩展一行的概率。** `[7.2]` 的 `WordRows` 给出默认规则。对一个固定前缀，`direct` 在显式续接行的有效出边间重新分配直接质量，各项之和须为 $`1-\gamma`$；`finish` 用归一化的基底算完回退链。两者共用词模型的回退系数，因此 Cache 门控只依赖历史。一阶和文首直接使用经验分布。可选的 `lookup` 和 `weights` 用于加速查边和读取预计算权重；文档留一始终从当前折的统计量取得权重。
 
 ### 4.2 文档级留一法
 
@@ -126,7 +129,7 @@
 
 **精确分布与自回归采样（`ag_next_probs` / `ag_generate` → `sample_impl`）**：合并为单一虚接口 `ModelBase::sample` 与单一 `sample_impl`：推进 `prefix` 后，若 `out_probs != nullptr` 则调用 `fill_next_probs`（沿后缀链稀疏累加全部非 `SEP` 出边并叠加 `prod * p1[w]`）输出归一化的 `float64[V]`（浮点求和与 1 的误差约 $`10^{-16}`$）；否则循环 `max_tokens` 步，支持贪心（`temperature=0`）、原分布（`temperature=1`）或按 `pow(p / pmax, 1/T)` 数值稳定温度缩放后以 `SplitMix64` PRNG 确定性采样，命中 `eos_token` 提前返回。
 
-查询 $`n`$ 阶模型时，`sample_impl` 校验完整前缀，只用末尾至多 $`n - 1`$ 个词推进全局游标。无穷阶使用完整前缀。开启缓存后，各阶都用完整前缀建立文档计数。
+查询 $`n`$ 阶模型时，`sample_impl` 校验完整前缀，只用末尾至多 $`n - 1`$ 个词推进全局游标。无穷阶使用完整前缀。开启缓存后，各阶都用完整前缀建立文档计数。使用自定义行规则时，每次预测都通过 `rows_at` 绑定当前完整前缀，包括刚生成的词。
 
 ### 4.4 在线文档缓存
 

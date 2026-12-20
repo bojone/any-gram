@@ -16,6 +16,15 @@ g++ -O2 -std=c++17 -pthread tests/test_core.cpp -o build/test_core
 ./build/test_core
 ```
 
+## 新特性的验收协议
+
+`feature_contract.py` 的 `check_feature(fit, load, reference)` 由 `test_any_gram.py` 中的 `test_feature_contract` 调用。接入新特性时复用同一组语料、前缀和拆分，提供三个入口：
+
+- `fit(docs, V, threads, compact)` 和 `load(path, threads, unpack)` 返回支持上下文管理的模型，使用 `AnyGram` 的打分、生成、微扰和保存接口。
+- `reference(docs, V, n, drop)` 返回独立的 `bits(doc, cache)` 参考函数。`n=None` 表示无穷阶，`drop=None` 使用全语料；否则按文档下标排除，固定全语料折扣和特性的训练期选择。
+
+协议逐项检查单点损失、完整分布、采样、留一和候选独算与批算，覆盖两种内存布局及映射、解压加载。词 6 只在最后一篇出现一次；固定该折，在二阶关闭 Cache 时，显式展开即可分别核对左右收益。其他近似按下节验证。原生测试中的 `ProbeRows`、`ProbeEdits`、`ProbeCacheEdits` 还分别检查概率行、三个基底截点和缓存重放顺序。
+
 ## 删词微扰的验收标准
 
 1. **局部递推**：逐行检查归一化，分别对照概率和回退质量。覆盖有限阶顶层、无穷阶、留一、重复与空文档、跨窗口重复词和多段拆分。`test_any_gram.py` 中的 `local_left_step`、`local_right_step` 和 `cache_right_terms` 提供显式后继表参考。新增近似须写明固定量和改变的量，给出能区分新旧公式的例子。

@@ -70,6 +70,8 @@ void check_mkn_rows() {
 
     const auto empty = CountRow{}.layer(D);
     assert(empty.direct == 0. && empty.keep == 1.);
+    const auto absent = MknRow{0, 1., D}.layer(0);
+    assert(absent.direct == empty.direct && absent.keep == empty.keep);
 
     // Enumerate the row {a:1, b:2, c:4}; compare a redirect b -> a with two new a's.
     const CountRow a{7, 1, 2.25};
@@ -78,7 +80,13 @@ void check_mkn_rows() {
     assert(redirect.discount_sum == 2.5 && inject.discount_sum == 3.25);
     assert(redirect.layer(D).direct == 1.75 / 7 && inject.layer(D).keep == 3.25 / 9);
     double mass = 0.;
-    for (uint64_t c : {0u, 1u, 2u, 4u}) mass += CountRow{7, c, 2.25}.layer(D).direct;
+    const MknRow row{7, 2.25 / 7, D};
+    for (uint64_t c : {0u, 1u, 2u, 4u}) {
+        const auto predicted = row.layer(c);
+        const auto edited = CountRow{7, c, row.discount_sum()}.layer(D);
+        assert(predicted.direct == edited.direct && predicted.keep == edited.keep);
+        mass += predicted.direct;
+    }
     assert(std::abs(mass + a.layer(D).keep - 1.) < 1e-15);
 
     // Upper and lower layers do not commute. Use explicit interpolation as the oracle.
@@ -134,6 +142,15 @@ void check_statistics() {
     assert(std::abs(raw.discount_sum - (m->D_top[0] + m->D_top[1])) < 1e-14);
     assert(std::abs(cont.discount_sum - 2 * m->discounts_at(2)[0]) < 1e-14);
     assert(full.node_raw(v, 1, 2, sums).total == 4);
+    const auto* excluded = fold.correction(v);
+    const auto top = fold.top_weights(v, excluded);
+    const auto lower = fold.context<true>(v, excluded).weights(m->discounts_at(2));
+    assert(top.total == raw.total && top.discount_sum() == raw.discount_sum);
+    assert(lower.total == cont.total && lower.discount_sum() == cont.discount_sum);
+    assert(fold.raw_at(dst, excluded, 2) == raw.count);
+    assert(fold.raw_at(0, excluded, 0) == 0);
+    assert(top.layer(raw.count).direct == raw.layer(m->D_top).direct);
+    assert(lower.layer(1).direct == cont.target(1).layer(m->discounts_at(2)).direct);
     delete m;
     std::puts("Full and excluded rows: raw counts, continuation counts and support: passed");
 }
@@ -191,6 +208,159 @@ void check_candidate_index() {
     }
     delete m;
     std::puts("Candidate grouping, first occurrences and multiplicities: passed");
+}
+
+// Move a row's direct mass to one edge and send its backoff to a prefix-dependent word.
+// Either missing operation changes the result, even when the distribution still sums to one.
+using ProbeModel = AnyGramModel<uint32_t>;
+struct ProbeRows : ProbeModel::WordRows {
+    uint32_t node, base_word;
+    uint64_t edge;
+
+    double direct(ProbeModel::Span span, uint64_t slot, uint32_t w, Affine layer) const {
+        if (span.node != node) return layer.direct;
+        assert(span.kind == ProbeModel::Span::Continuation && (slot == edge) == (w == 11));
+        return slot == edge ? 1.0 - layer.keep : 0.0;
+    }
+    double finish(Affine chain, uint32_t w, double) const { return chain.apply(w == base_word ? 1.0 : 0.0).p; }
+};
+
+void check_row_rule() {
+    constexpr uint32_t V = 16;
+    std::vector<uint32_t> tokens, lens;
+    for (uint32_t x : {3u, 4u, 5u}) for (uint32_t y = 2; y <= 12; ++y) {
+        tokens.insert(tokens.end(), {x, 1, y});
+        lens.push_back(3);
+    }
+    auto* m = static_cast<ProbeModel*>(fit_impl<uint32_t>({tokens.data(), lens.data(), lens.size()},
+                                                        V, 0, 50., 1e-4, 1, 0));
+    assert(m);
+    ProbeModel::View<true> vw(*m);
+    const ProbeModel::Statistics<true, false> stats{vw, nullptr};
+    const uint32_t node = vw.root(1);
+    uint64_t slot = 0;
+    assert(vw.trans(node, 11, &slot) && vw.etok(slot) == 11);
+    auto rule = [&](const uint32_t* h, size_t n) {
+        return ProbeRows{{}, node, n && h[n - 1] == 15 ? 14u : 15u, slot};
+    };
+    for (int order : {0, 1, 2, 3, 12}) {
+        if (order > 1) m->prepare_top(order, 1);
+        for (bool cached : {false, true}) {
+            std::vector<uint32_t> h{1};
+            uint32_t generated[8];
+            assert(m->sample_impl<true>(h.data(), h.size(), 8, order, 0., -1, 42, cached,
+                                        nullptr, generated, rule) == 8);
+            ProbeModel::Cursor st;
+            PrefixCache pc;
+            const uint32_t limit = PrefixCache::max_depth_for(order);
+            for (auto next : generated) {
+                const uint32_t pos = uint32_t(h.size() - 1);
+                st.advance(stats, h.back(), order);
+                if (cached) pc.update_only(h.data(), pos, h.back(), limit);
+                double p[V];
+                const auto rows = rule(h.data(), h.size());
+                const auto gate = m->fill_next_probs(vw, st, false, order, p, rows);
+                const bool explicit_row = !pos && order != 1 && order != 2;
+                if (explicit_row) {
+                    assert(gate > 0. && gate < 1.);
+                    assert(p[11] == 1. - gate && p[15] == gate);
+                }
+                double sum = 0.;
+                for (uint32_t w = 0; w < V; ++w) {
+                    auto cur = st;
+                    const auto pred = m->score_step(stats, cur, w, false, order, {}, nullptr, rows);
+                    if (explicit_row && w == 11) assert(pred.p == 1. - gate);
+                    if (explicit_row && w == 15) assert(pred.p == gate);
+                    assert(std::abs(p[w] - pred.p) < 1e-14 && gate == pred.backoff);
+                    sum += p[w];
+                }
+                assert(std::abs(sum - 1.) < 1e-14);
+                if (cached) pc.mix_probs(gate, h.data(), uint32_t(h.size()), limit, V, p);
+                assert(next == uint32_t(std::max_element(p, p + V) - p));
+                h.push_back(next);
+            }
+        }
+    }
+    delete m;
+    std::puts("Prefix-bound row rule: point, distribution, gate and sampling passed");
+}
+
+// A source confined to the held-out document changes only the history in a bigram model.
+// Replay the expanded document to check all three base cuts, including adjacent sources.
+struct ProbeEdits {
+    static constexpr bool changes_base = true, changes_cache = false;
+    using Stats = ProbeModel::Statistics<true, true>;
+    uint32_t* visits;
+    void reset(const Stats& stats) { assert(stats.ex); }
+    double base(const Stats&, const ProbeModel::CandidateIndex& splits, ProbeModel::BaseCut cut, double p) const {
+        using Cut = ProbeModel::BaseCut;
+        ++visits[cut.site];
+        if (cut.site == Cut::Original) assert(cut.cid == UINT32_MAX);
+        else {
+            assert(!cut.alive && cut.cid < splits.size);
+            if (cut.site == Cut::Piece) assert(cut.word == splits.sequence(cut.cid)[cut.piece]);
+            else assert(cut.previous == splits.sequence(cut.cid)[splits.shift(cut.cid)]);
+        }
+        return .25 * p + .75 * (cut.word == (cut.previous + 1) % 8);
+    }
+};
+
+void check_base_cuts() {
+    using M = ProbeModel;
+    // At 7 -> 0 both 7 and the second split's final 6 disappear in this fold.
+    // Only the predecessor-dependent base distinguishes them.
+    const uint32_t tokens[] = {7,7,3,0,7,0,6,7,7, 1,2,3,0,1, 3,1,0,2,3};
+    const uint32_t lens[] = {9,5,5}, words[] = {7,7}, pieces[] = {1,2,0,3,6}, offsets[] = {0,2,5};
+    auto* m = static_cast<M*>(fit_impl<uint32_t>({tokens, lens, 3}, 8, 0, 50., 1e-4, 1, 0));
+    assert(m);
+    m->prepare_top(2, 1);
+    double left[2], right[2];
+    uint64_t counts[2];
+    uint32_t visits[3]{};
+    const auto rc = m->score_delete_words_impl<true, true>(tokens, lens, 3, words, pieces, offsets, 2,
+        2, 1., false, 1, left, right, counts, ProbeEdits{visits});
+    assert(!rc);
+    assert(visits[M::BaseCut::Original]);
+    assert(visits[M::BaseCut::Piece]);
+    assert(visits[M::BaseCut::Follower]);
+
+    M::View<true> vw(*m);
+    M::ExclTable ex;
+    std::vector<uint32_t> matched;
+    m->build_matched_excl(vw, 1, 1 + lens[0], ex, matched);
+    const M::Statistics<true, true> fold{vw, &ex};
+    const auto totals = fold.totals();
+    auto cost = [&](uint32_t prev, uint32_t y) {
+        if (prev == 8) return token_bits(fold.empirical(y, totals));
+        const double base = .25 * fold.continuation(y, totals) + .75 * (y == (prev + 1) % 8);
+        const auto v = vw.root(prev);
+        if (!fold.alive(v)) return token_bits(base);
+        const auto* nd = fold.correction(v);
+        const auto count = fold.raw_at(vw.trans(v, y), nd, y);
+        return token_bits(fold.top_weights(v, nd).layer(count).apply(base).p);
+    };
+    for (unsigned c = 0; c < 2; ++c) {
+        double want_left = 0., want_right = 0.;
+        uint32_t prev = 8;
+        for (uint32_t i = 0; i < lens[0]; ++i) {
+            const auto y = tokens[i];
+            const auto before = cost(i ? tokens[i - 1] : 8, y);
+            if (y == 7) {
+                want_left += before;
+                for (auto j = offsets[c]; j < offsets[c + 1]; ++j) {
+                    want_left -= cost(prev, pieces[j]);
+                    prev = pieces[j];
+                }
+            } else {
+                want_right += before - cost(prev, y);
+                prev = y;
+            }
+        }
+        assert(counts[c] == 5 && std::abs(left[c] - want_left) < 1e-10);
+        assert(std::abs(right[c] - want_right) < 1e-10);
+    }
+    delete m;
+    std::puts("Base corrections vs explicit bigram split replay: passed");
 }
 
 template <bool LOO>
@@ -465,6 +635,10 @@ void check_cache_bridge_row() {
         for (uint32_t y = 0; y < 12; ++y) {
             pc.query_only(prior, gate, doc, 1, y, limit, path);
             double p = pc.bridge(path, 0, split, 2, y, limit, prior, gate, scratch);
+            if (limit == 1) {
+                const auto empty = pc.bridge(path, 0, split, 2, y, limit, prior, gate, scratch, PairRow{});
+                assert(empty == prior);
+            }
             double a = y >= 2 && y < 8, b = y >= 5 && y < 11;
             double f = limit == 1 ? 1. : gate;
             double want = (9 * prior + f * std::max(0., a + b - 0.5)) / (9 + f * (12 - 4.5));
@@ -478,6 +652,60 @@ void check_cache_bridge_row() {
         assert(std::abs(sum - 1.) < 1e-12);
     }
     std::puts("Cache bridge union and finite top: passed");
+}
+
+struct ProbeCacheEdits {
+    static constexpr bool changes_base = false, changes_cache = true;
+    using Model = ProbeModel;
+    using Stats = Model::Statistics<true, true>;
+    bool include_feedback = false, active = false;
+    void reset(const Stats&) { active = false; }
+    void activate(const Stats&, const Model::CandidateIndex&, uint32_t cid) {
+        assert(!active && cid == 0);
+        active = true;
+    }
+    std::optional<PairRow> pair(const PrefixCache& cache, const Model::CandidateIndex& splits,
+                                const Model::Target& x, uint32_t cid, uint32_t j, FlatMap<uint32_t, 64>&) const {
+        assert(active && j == x.pos + 1 && j <= splits.length(cid));
+        assert(cache.uni_count(splits.words[cid]) == x.pos);
+        return PairRow{2, 0, 1};
+    }
+    void feedback(const Model::Target& x, const PrefixCache& cache, const PairResponse& response,
+                  std::vector<double>& right) const {
+        assert(active && cache.uni_count(x.word) == std::count(x.doc, x.doc + x.pos, x.word));
+        assert(std::abs(response.gain(response.row)) < 1e-14);
+        if (include_feedback && x.pos == 2) {
+            assert(response.row.total == 0);
+            right[0] += response.gain({2, 0, 1});
+        }
+    }
+};
+
+void check_cache_edits() {
+    const uint32_t tokens[] = {7,3,1,3,1,3, 1,3,1,3, 7,3,1,3,1,3};
+    const uint32_t lens[] = {6,4,6}, src[] = {7}, pieces[] = {5,6}, offsets[] = {0,2};
+    auto* m = static_cast<ProbeModel*>(fit_impl<uint32_t>({tokens, lens, 3}, 8, 0, 50., 1e-4, 1, 0));
+    assert(m);
+    m->prepare_top(2, 1);
+    auto gains = [&](auto rule, bool cache) {
+        double left, right;
+        uint64_t count;
+        const auto rc = m->score_delete_words_impl<true, true>(tokens, lens, 3, src, pieces, offsets, 1,
+            2, 1., cache, 1, &left, &right, &count, rule);
+        assert(!rc && count == 2);
+        return std::make_pair(left, right);
+    };
+    assert(gains(ProbeModel::WordEdits{}, false) == gains(ProbeCacheEdits{}, false));
+    const auto plain = gains(ProbeModel::WordEdits{}, true);
+    const auto local = gains(ProbeCacheEdits{}, true);
+    const auto feedback = gains(ProbeCacheEdits{true}, true);
+    // At the finite top each inserted row divides the original probability by 1 + (2 - 1/2).
+    const double cost = 2 * std::log2(2.5);
+    assert(std::abs(plain.first - local.first - cost) < 1e-12);
+    assert(std::abs(plain.second - local.second - cost) < 1e-12);
+    assert(std::abs(local.second - feedback.second - cost) < 1e-12);
+    delete m;
+    std::puts("Cache row replay and document feedback at pre-update cuts: passed");
 }
 
 void check_cache_match_depth() {
@@ -640,6 +868,8 @@ int main() {
     check_statistics();
     check_fold_selection();
     check_candidate_index();
+    check_row_rule();
+    check_base_cuts();
     check_step_trace<false>();
     check_step_trace<true>();
     std::puts("Forward cuts and shifted upper segments versus replay, with and without LOO: passed");
@@ -651,6 +881,7 @@ int main() {
     check_bridge_changes();
     check_cache_mix();
     check_cache_bridge_row();
+    check_cache_edits();
     check_cache_match_depth();
     for (uint32_t V : {16U, 70000U}) {
         check_owned_unpack<uint32_t>(V);

@@ -16,6 +16,15 @@ g++ -O2 -std=c++17 -pthread tests/test_core.cpp -o build/test_core
 ./build/test_core
 ```
 
+## Feature acceptance contract
+
+`test_feature_contract` in `test_any_gram.py` calls `check_feature(fit, load, reference)` from `feature_contract.py`. To reuse the corpus, prefixes and splits for a new feature, supply three entry points:
+
+- `fit(docs, V, threads, compact)` and `load(path, threads, unpack)` return context-managed models with the `AnyGram` scoring, generation, deletion and save methods.
+- `reference(docs, V, n, drop)` returns an independent `bits(doc, cache)` oracle. `n=None` denotes unbounded order. `drop=None` uses the whole corpus; otherwise exclude that document by index, freezing full-corpus discounts and training-time feature choices.
+
+The contract checks token losses, full distributions, sampling, leave-one-out and batched versus individual candidates across both in-memory layouts and mapped and unpacked loads. Token 6 occurs once, in the last document. With this fold fixed, expanding the split gives separate left and right gain references for uncached bigrams. Test other approximations as described below. The native probes `ProbeRows`, `ProbeEdits` and `ProbeCacheEdits` also check probability rows, the three base cuts and the ordering of cache replay.
+
 ## Acceptance criteria for deletion perturbations
 
 1. **Local recursion**: check row normalization and compare probability and backoff mass individually. Cover the finite top, unbounded order, LOO, duplicate and empty documents, recurrent sources across window boundaries and multi-piece splits. `local_left_step`, `local_right_step` and `cache_right_terms` in `test_any_gram.py` use explicit follower tables. For a new approximation, specify what stays fixed, what changes and an example distinguishing the formulas.

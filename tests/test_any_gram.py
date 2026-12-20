@@ -543,6 +543,25 @@ def check_brute_force_parity(order):
 
 class TestAnyGram(unittest.TestCase):
 
+    def test_feature_contract(self):
+        if __package__:
+            from .feature_contract import check_feature
+        else:
+            from feature_contract import check_feature
+
+        def fit(docs, vocab, threads, compact):
+            return AnyGram(n_threads=threads).fit(docs, vocab, compact=compact)
+
+        def reference(docs, vocab, order, drop):
+            full = RefShrinkageMKN(docs, vocab, order)
+            if drop is None:
+                return full.bits
+            fold = RefShrinkageMKN(docs[:drop] + docs[drop + 1:], vocab, order)
+            fold.D_glob, fold.D_cont, fold.D_top = full.D_glob, full.D_cont, full.D_top
+            return fold.bits
+
+        check_feature(fit, AnyGram.load, reference)
+
     def test_orders(self):
         for o in (1, 2, 3, 4, 6, 8, 'inf'):
             with self.subTest(order=o):

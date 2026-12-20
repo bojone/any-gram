@@ -14,18 +14,18 @@ A call to `fit()` or `score()` passes through the Python API, the C bindings, an
 
 ### Reading the single source file
 
-Search `_core.cpp` for `// [N]` or `// [N.M]` to jump to a chapter or section. For the probability model, follow `CountRow → Affine → Prediction` in `[3.2]` and then `score_step` in `[7.2]`. For deletion perturbations, start with `DeletionScan::run` in `[8.7]`.
+Search `_core.cpp` for `// [N]` or `// [N.M]` to jump to a chapter or section. For the probability model, follow `CountRow → MknRow → Affine → Prediction` in `[3.2]` and then `score_step` in `[7.2]`. For deletion perturbations, start with `DeletionScan::run` in `[8.7]`.
 
 | Source chapter | Question | Entry points |
 | :--- | :--- | :--- |
 | `[1]` Foundations | How are arrays allocated, mapped and processed in parallel? | `Vec`, `FlatMap`, `parallel_for` |
 | `[2]` Suffix index | How does the reversed corpus yield the forward automaton? | `parallel_sa_lcp`, `build_suffix_tree`, `build_weiner_links` |
-| `[3]` Probability | How are discounts estimated and backoff layers composed? | `Counts1to4`, `DiscountBuckets`, `Affine` |
-| `[4]` Document cache | How does the prefix of the current document affect prediction? | `CacheMix`, `PrefixCache` |
-| `[5]` Model and training | How is the model fitted, stored and unpacked? | `fit_impl`, `AnyGramModel`, `View` |
+| `[3]` Probability | How are discounts estimated and backoff layers composed? | `DiscountBuckets`, `CountRow`, `MknRow`, `Affine` |
+| `[4]` Document cache | How does the prefix of the current document affect prediction? | `CacheMix`, `PairRow`, `PrefixCache` |
+| `[5]` Model and training | How is the model fitted, stored and unpacked? | `fit_impl`, `SuffixTreeView`, `AnyGramModel`, `View` |
 | `[6]` Statistics and exclusion | Which counts apply to this context and fold? | `Statistics`, `Cursor`, `ExclTable` |
-| `[7]` Prediction | How are tokens scored, cuts recorded and samples drawn? | `StepTrace`, `score_step`, `sample_impl` |
-| `[8]` Deletion perturbation | How does a split affect loss at the source and later positions? | `del_score_step`, `del_score_restored`, `DeletionScan` |
+| `[7]` Prediction | How do scoring and sampling share a backoff chain? | `WordRows`, `walk_rows`, `score_step`, `sample_impl` |
+| `[8]` Deletion perturbation | How does a split affect loss at the source and later positions? | `WordEdits`, `del_score_step`, `del_score_restored`, `DeletionScan` |
 | `[9]` Public API | How are index widths selected and engine functions called? | `fit_dispatch`, `ag_fit`, `ag_score` |
 
 ### Shared components
@@ -97,7 +97,8 @@ Scoring threads share the trained index. With the [online document cache](#44-on
 
 ### 3.4 Full-order discounts, raw corpus, backoff weights & 1st-order base (`estimate_discounts`)
 
-- `estimate_discounts` accumulates full-order $`c^\ast`$ histograms in parallel over `S_rep` and `(sa, leaf_parent)`: orders `< hot` (`hot = 256`) use thread-local counters while longer orders use shared atomics; suffix differences recover singleton counts `n[0]`, followed by `D_glob`, shrinkage + suffix-minimum `D_cont`, interval-product caches, and **immediate release of `sa` and `leaf_parent`** (reclaiming peak memory before allocating `corpus` or `FlatNode`).
+- `estimate_discounts` accumulates full-order $`c^\ast`$ histograms in parallel over `S_rep` and `(sa, leaf_parent)`: orders `< hot` (`hot = 256`) use thread-local counters while longer orders use shared atomics; suffix differences recover singleton counts `n[0]`, followed by `D_glob`, shrinkage and suffix minima for `D_cont`, and the interval-product caches.
+- At this point, `fit_impl` can lend a training extension a read-only `SuffixTreeView`. The view is valid only during the callback; collect any statistics to retain before returning. The compiler removes the callback on the default path. `fit_impl` releases `sa` and `leaf_parent` before allocating `corpus` and `FlatNode` to avoid keeping both sets of large arrays in memory at once.
 - Write `corpus16` / `corpus32` in parallel across documents; build `p_emp` and `p1` from `root_trans`; then compute `tot_cs` and `gamma_cont` in one parallel pass over `S_rep` (when `compact=False`, fuse directly into `FlatNode` writes and immediately release `link/len/occ/edge_head/cstar`, eliminating `tot_cs / gamma_cont` allocation and the second copy pass).
 
 ### 3.5 In-place compaction (`compact()`)
@@ -108,9 +109,11 @@ Scoring threads share the trained index. With the [online document cache](#44-on
 
 ### 4.1 State transitions and batch scoring
 
-- **Backoff order (`Cursor::pop`)**: `trim` caps the history at the query order. Repeatedly calling `pop` on a copy of the cursor visits the unique suffix first, then follows suffix links through repeated states. Each `Span` covers a range of depths. Its leading row may use raw counts (`Raw`) or continuation counts (`Continuation`); the remaining depths form a uniform interval. `Uniform` means the entire span is uniform. `score_step` looks up one token and `fill_next_probs` enumerates all outgoing edges in this same order.
+- **Backoff order (`Cursor::pop`)**: `trim` caps the history at the query order. Repeatedly calling `pop` on a copy of the cursor visits the unique suffix first, then follows suffix links through repeated states. Each `Span` covers a range of depths. Its leading row may use raw counts (`Raw`) or continuation counts (`Continuation`); the remaining depths form a uniform interval. `Uniform` means the entire span is uniform. `walk_rows` selects the counts, discounts and backoff weight for each span. `score_step` looks up a single token; `fill_next_probs` divides the incoming weight by the row total once and distributes mass over all non-`SEP` edges. Both consume the same chain, each with a fixed floating-point evaluation order.
 - **Batch scoring (`ag_score` → `score_impl`)**: `Documents::schedule` sorts nonempty documents longest first. Each worker calls `consume` to claim blocks of 8 (4 for LOO) and reuses its workspace across blocks. Results are reduced in input order. `score_step` calls `trans` once per ancestor and records the longest hit and longest repeated hit in `Hit`. `apply_hits` uses those results to advance the cursor. Use `advance` when no score is needed.
 - **Lazy finite-order preparation (`prepare_top_impl`)**: `resolve_query_order` validates the query order and triggers `prepare_top(order)`. It scans `S_rep` only, recovers exact raw singletons via $`n_1^{\mathrm{raw}}(n) = (M - n + 1) - \sum \mathrm{occ}[v]`$ to compute `D_top`, and populates sparse `top_vals` indexed by `RankBits top_idx` for repeated states covering length `order - 1`.
+
+**Extending a probability row.** `WordRows` in `[7.2]` defines the default rule. For a fixed prefix, `direct` redistributes direct mass among the live edges of an explicit continuation row, with sum $`1-\gamma`$. `finish` completes the chain with a normalized base. Both use the word model's backoff weights, so the cache gate depends only on history. Unigrams and document starts use the empirical distribution. Optional `lookup` and `weights` methods can accelerate edge lookup and access to precomputed weights. Leave-one-out always takes the weights from the current fold.
 
 ### 4.2 Document-level leave-one-out
 
@@ -126,7 +129,7 @@ For example, suppose `[0,1,2]` occurs once and `[3,1,2]` twice. Excluding the fi
 
 **Exact distribution & autoregressive sampling (`ag_next_probs` / `ag_generate` → `sample_impl`)**: Unified behind a single virtual `ModelBase::sample` and `sample_impl`. After advancing `prefix`, `out_probs != nullptr` calls `fill_next_probs` (accumulating non-`SEP` edges along the suffix chain onto `prod * p1[w]`) for a normalized `float64[V]` (summing to 1 within ~$`10^{-16}`$ floating-point rounding); otherwise it generates up to `max_tokens` supporting greedy (`temperature=0`), exact (`temperature=1`), or numerically stable `pow(p / pmax, 1/T)` sampling with a deterministic `SplitMix64` PRNG, stopping early on `eos_token`.
 
-For finite order $`n`$, `sample_impl` validates the entire prefix but advances the global cursor over at most the last $`n - 1`$ tokens. Unbounded queries use the full prefix. At every order, the optional cache counts tokens from the entire prefix.
+For finite order $`n`$, `sample_impl` validates the entire prefix but advances the global cursor over at most the last $`n - 1`$ tokens. Unbounded queries use the full prefix. At every order, the optional cache counts tokens from the entire prefix. For a custom row rule, `rows_at` binds the full prefix before every prediction, including any tokens just generated.
 
 ### 4.4 Online document cache
 

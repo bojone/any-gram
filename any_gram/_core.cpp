@@ -5,7 +5,7 @@
 //
 //   1. Foundations               parallel_for, Vec, FlatMap
 //   2. Suffix index              parallel_sa_lcp, build_suffix_tree, build_weiner_links
-//   3. Probability               DiscountBuckets, CountRow, Affine, Prediction
+//   3. Probability               DiscountBuckets, CountRow, MknRow, Affine, Prediction
 //   4. Document cache            CacheMix, PrefixCache
 //   5. Model and training        fit_impl, AnyGramModel, View, save, load
 //   6. Statistics and exclusion  Statistics, Cursor, build_excl_table
@@ -30,6 +30,7 @@
 #include <memory>
 #include <mutex>
 #include <new>
+#include <optional>
 #include <thread>
 #include <type_traits>
 #include <unordered_map>
@@ -1547,16 +1548,16 @@ inline void shrink_discounts(const Counts1to4& counts, const double* prior, doub
 // [3.2] Composing a backoff chain and evaluating its loss
 
 // A complete global prediction. The cache needs the backoff mass even when p is tiny.
-struct Prediction { double p, backoff; };
+struct Prediction {
+    double p, backoff;
+
+    // With the upper rows fixed, a change in the base reaches p through their product.
+    Prediction shift_base(double delta) const { return {std::max(0.0, p + backoff * delta), backoff}; }
+};
 
 // An unfinished backoff chain p -> direct + keep*p. The empty chain is the identity.
 struct Affine {
     double direct = 0.0, keep = 1.0;
-
-    // A nonempty MKN row with an already normalized (often precomputed) backoff weight.
-    static Affine mkn(uint64_t total, uint64_t count, double gamma, const double* D) {
-        return {discounted(count, D) / double(total), gamma};
-    }
 
     // Compose from longest history to shortest. Reassociating keep products can erase
     // a subnormal backoff mass before the cache takes its fourth root (docs/perturbation.md §6.1).
@@ -1577,14 +1578,29 @@ struct Affine {
     Prediction apply(double base) const { return apply({base, 1.0}); }
 };
 
-// Raw and continuation counts differ in how they are collected, not how they are smoothed.
+// A row shared by every target. Keep the stored gamma for prediction: converting
+// it to a discount sum and back can change the last bit.
+struct MknRow {
+    uint64_t total = 0;
+    double gamma = 1.0;
+    const double* D = nullptr;
+
+    double mass(uint64_t count) const { return discounted(count, D); }
+    double discount_sum() const { return gamma * double(total); }
+    Affine layer(uint64_t count) const {
+        if (!total) return {};
+        return {mass(count) / double(total), gamma};
+    }
+};
+
+// Edits need the unnormalized sum since both the numerator and denominator can change.
 struct CountRow {
     uint64_t total = 0, count = 0;
     double discount_sum = 0.0;
 
     Affine layer(const double* D) const {
         if (!total) return {};
-        return Affine::mkn(total, count, discount_sum / double(total), D);
+        return MknRow{total, discount_sum / double(total), D}.layer(count);
     }
 
     // Redirecting an existing follower removes its old discount. An injected edge has removed = 0.
@@ -1619,7 +1635,8 @@ struct CacheMix {
 
     // M(p) = (U*p + f*mass(c)) / B,  B = U + f*(Z - discount*U).
     static double mass(double c) { return std::max(0.0, c - discount); }
-    double apply(double p, double c) const { return keep * p + scale * mass(c); }
+    double direct(double c) const { return scale * mass(c); }
+    double apply(double p, double c) const { return keep * p + direct(c); }
 
     static CacheMix make(double f, double Z, uint32_t U) {
         if (!Z) return {1.0, 0.0};
@@ -1648,6 +1665,32 @@ struct CacheMix {
         const double slope = out.suffix_keep * inv_ln2 / out.p;
         return {slope * scale * r,
                 slope * (keep / U) * (global.p - (1.0 - discount * global.backoff) * r)};
+    }
+};
+
+// Depth one contains every adjacent pair in the prefix. An empty replacement
+// row is the identity; an absent replacement requests the ordinary replay.
+struct PairRow {
+    double total, count;
+    uint32_t support;
+
+    CacheMix mix(double gate, uint32_t limit) const {
+        return CacheMix::suffix(gate, 1, limit, total, support);
+    }
+};
+
+struct PairResponse {
+    PairRow row;
+    double lower, gate;
+    uint32_t limit;
+    CacheScore out;
+
+    double gain(PairRow edited) const {
+        const auto mix = row.mix(gate, limit);
+        const double before = mix.apply(lower, row.count);
+        const double after = edited.mix(gate, limit).apply(lower, edited.count);
+        const double upper = out.suffix_keep / mix.keep;
+        return out.bits - token_bits(out.p + upper * (after - before));
     }
 };
 
@@ -1731,7 +1774,7 @@ struct PrefixCache {
     // even when the edited suffix itself has no node in the original trie.
     inline double split_suffix(const std::vector<Layer>& path, const uint32_t* doc, uint32_t pos,
                                const uint32_t* seq, uint32_t j, uint32_t cw, uint32_t limit,
-                               double p, double gate) const {
+                               double p, double gate, const std::optional<PairRow>& first = {}) const {
         uint32_t x = seq[j];
         if (!j) {
             for (uint32_t d = 1; d < path.size(); ++d) {
@@ -1747,6 +1790,10 @@ struct PrefixCache {
         for (uint32_t d = 1, end = std::min(pos + j, limit); d <= end; ++d) {
             uint32_t h = d <= j ? seq[j - d] : doc[pos - (d - j)];
             if (d == 1 || cur) cur = trie_edge.get(make_key(cur, h));
+            if (d == 1 && first) {
+                p = first->mix(gate, limit).apply(p, first->count);
+                continue;
+            }
             uint32_t add = d <= j ? cw : (d - j < path.size() ? path[d - j].count : 0u);
             if (!cur && !add) break;
             uint32_t c = cur ? foll_count(cur, x) : 0;
@@ -1759,7 +1806,7 @@ struct PrefixCache {
     // The path and follower rows are valid only before this position updates the cache.
     inline double bridge(const std::vector<Layer>& path, uint32_t t, const uint32_t* seq,
                          uint32_t k, uint32_t w, uint32_t limit, double p, double gate,
-                         FlatMap<uint32_t, 64>& scratch) const {
+                         FlatMap<uint32_t, 64>& scratch, const std::optional<PairRow>& first = {}) const {
         // The SAM bridge can change the gate even below the inserted layers.
         for (uint32_t d = 1; d <= t && d < path.size(); ++d) {
             const auto& nd = nodes[path[d].node - 1];
@@ -1771,6 +1818,10 @@ struct PrefixCache {
         const uint32_t shift = k - 1;
         for (uint32_t j = 1; j <= std::min(shift, limit - t); ++j) {
             if (cur || j == 1) cur = trie_edge.get(make_key(cur, seq[k - j]));
+            if (t == 0 && j == 1 && first) {
+                p = first->mix(gate, limit).apply(p, first->count);
+                continue;
+            }
             if (!cur && !source.node) return p;
             double Z = source.node ? nodes[source.node - 1].Z : 0;
             double count = source.count;
@@ -1831,7 +1882,7 @@ struct PrefixCache {
         const auto root = CacheMix::unigram(b, pos, uni_distinct());
         for (uint32_t w = 0; w < V_; ++w) out[w] *= root.keep;
         for (uint32_t i : uni_idx.used)
-            out[uni_idx.skey[i]] += root.scale * CacheMix::mass(uni_idx.sval[i]);
+            out[uni_idx.skey[i]] += root.direct(uni_idx.sval[i]);
         if (max_depth == 0) return;
         const double gate = CacheMix::gate(b);
         uint32_t lim = std::min(pos, max_depth), cur = 0;
@@ -1938,10 +1989,19 @@ struct Documents {
 template <typename IdxT>
 struct AnyGramModel;
 
-template <typename IdxT, typename PosT = IdxT, typename StateT = IdxT>
+// Borrowed only during the training callback, before the suffix array is released.
+template <class PosT, class StateT>
+struct SuffixTreeView {
+    const PosT* sa;
+    const StateT *parent, *link;
+    const PosT *occ, *buckets;
+    size_t length, states, boundaries;
+};
+
+template <typename IdxT, typename PosT = IdxT, typename StateT = IdxT, class Observe = std::nullptr_t>
 ModelBase* fit_impl(const Documents& docs, uint32_t vocab_size, int32_t order,
                     double m_prior, double eps, int n_threads, int verbose,
-                    bool trainer_mode = false, bool* out_overflow = nullptr) {
+                    bool trainer_mode = false, bool* out_overflow = nullptr, Observe observe = nullptr) {
     using LinkT = std::make_signed_t<IdxT>;
     using EdgeT = std::conditional_t<sizeof(IdxT) == 4, uint32_t, U40>;
     if (order < 0 || vocab_size == 0 || vocab_size >= (1U << 23) || !(m_prior > 0.0) || !(eps > 0.0))
@@ -2060,6 +2120,11 @@ ModelBase* fit_impl(const Documents& docs, uint32_t vocab_size, int32_t order,
     t_stage = now_sec();
 
     m->estimate_discounts(sa, leaf_parent, st_link, st_len, st_cstar, n_threads);
+    if constexpr (!std::is_null_pointer_v<Observe>) {
+        const SuffixTreeView<PosT, StateT> tree{sa.data(), leaf_parent.data(), st_link.data(),
+                                               st_occ.data(), b_off.data(), M, S_rep, b_off.size()};
+        observe(static_cast<const AnyGramModel<IdxT>*>(m), tree, n_threads);
+    }
     // Release SA and leaf_parent immediately before allocating corpus/FlatNodes.
     BigVec<PosT>().swap(sa);
     BigVec<StateT>().swap(leaf_parent);
@@ -2362,22 +2427,27 @@ struct AnyGramModel : ModelBase {
             if constexpr (Compact) if (edge6) { uint32_t d; std::memcpy(&d, edge6 + 6 * e + 2, 4); return static_cast<IdxT>(d); }
             return SAM<IdxT>::dst_of(edge_td[e]);
         }
-        inline IdxT trans(IdxT v, uint32_t w) const {
-            if (v == 0) return root(w);
+        inline uint64_t edge_slot(IdxT v, uint32_t w) const {
             uint64_t lo = eoff(v), hi = eoff(v + 1);
             if (hi - lo <= 8) {
                 for (; lo < hi; ++lo)
-                    if (etok(lo) == w) return edst(lo);
-                return 0;
+                    if (etok(lo) == w) return lo;
+                return UINT64_MAX;
             }
             while (lo < hi) {
                 uint64_t mid = (lo + hi) >> 1;
                 uint32_t t = etok(mid);
                 if (t < w) lo = mid + 1;
                 else if (t > w) hi = mid;
-                else return edst(mid);
+                else return mid;
             }
-            return 0;
+            return UINT64_MAX;
+        }
+        inline IdxT trans(IdxT v, uint32_t w, uint64_t* slot = nullptr) const {
+            if (v == 0) return root(w);
+            const uint64_t e = edge_slot(v, w);
+            if (slot) *slot = e;
+            return e == UINT64_MAX ? 0 : edst(e);
         }
         inline IdxT sep_dst(IdxT v) const {
             uint64_t eb = eoff(v), ee = eoff(v + 1);
@@ -2958,19 +3028,20 @@ struct AnyGramModel : ModelBase {
             return {dst, dst && need_count ? uint32_t(cstar_at(LinkT(depth), dst, nd)) : 0};
         }
 
+        // A raw edge loses occurrences of (parent, tok); a state loses all its excluded visits.
+        uint64_t raw_at(IdxT dst, const ExclNode* parent, uint32_t tok) const {
+            if (!dst) return 0;
+            const uint64_t count = vw.occ_any(dst);
+            if constexpr (!LOO) return count;
+            const uint32_t lost = parent ? ex->sub_cnt(vw.S_rep, dst, ex->next_cnt(*parent, tok)) : 0;
+            return count > lost ? count - lost : 0;
+        }
+
         uint64_t occ(IdxT dst, IdxT parent = 0, uint32_t tok = 0) const {
             const ExclNode* nd = nullptr;
             if (!alive(dst, parent ? nullptr : &nd)) return 0;
-            const uint64_t count = vw.occ_any(dst);
-            if constexpr (!LOO) return count;
-            uint32_t lost = 0;
-            if (parent) {
-                const auto* pn = correction(parent);
-                lost = ex->sub_cnt(vw.S_rep, dst, pn ? ex->next_cnt(*pn, tok) : 0);
-            } else if (nd) {
-                lost = nd->occ_e;
-            }
-            return count > lost ? count - lost : 0;
+            if (parent) return raw_at(dst, correction(parent), tok);
+            return vw.occ_any(dst) - (nd ? nd->occ_e : 0);
         }
 
         struct Context {
@@ -2983,11 +3054,10 @@ struct AnyGramModel : ModelBase {
                 return degree > lost ? degree - lost : 0;
             }
 
-            struct Weights { IdxT total; double gamma; };
-            Weights weights(const double* D) const {
-                if (nd) return {nd->tot_cs_loo, nd->gamma_cont_loo};
+            MknRow weights(const double* D) const {
+                if (nd) return {nd->tot_cs_loo, nd->gamma_cont_loo, D};
                 const IdxT total = vw.tot_cs(v);
-                return {total, total ? vw.gamma(v, total, D) : 1.0};
+                return {total, total ? vw.gamma(v, total, D) : 1.0, D};
             }
         };
 
@@ -3017,19 +3087,13 @@ struct AnyGramModel : ModelBase {
             const uint32_t degree = row.degree();
             if (vw.len(v) != LinkT(len)) return {degree, D[0] * double(degree), degree};
             const auto weights = row.weights(D);
-            return {weights.total, weights.gamma * double(weights.total), degree};
+            return {weights.total, weights.discount_sum(), degree};
         }
 
-        Affine top_layer(IdxT v, const ExclNode* nd, IdxT dst, uint32_t w) const {
-            const IdxT total = vw.eff_count(v);
-            const IdxT lost = nd ? nd->eff_e : 0;
-            if (total <= lost) return {};
-            uint64_t count = dst ? vw.occ_any(dst) : 0;
-            if constexpr (LOO) {
-                const uint32_t sub = ex->sub_cnt(vw.S_rep, dst, nd ? ex->next_cnt(*nd, w) : 0);
-                count = count > sub ? count - sub : 0;
-            }
-            return Affine::mkn(total - lost, count, top_gamma(v, nd, total, total - lost), vw.m.D_top);
+        MknRow top_weights(IdxT v, const ExclNode* nd) const {
+            const IdxT total = vw.eff_count(v), lost = nd ? nd->eff_e : 0;
+            if (total <= lost) return {0, 1.0, vw.m.D_top};
+            return {total - lost, top_gamma(v, nd, total, total - lost), vw.m.D_top};
         }
 
         // An edited context can reach the finite top from a depth without a precomputed gamma.
@@ -3043,12 +3107,14 @@ struct AnyGramModel : ModelBase {
                 if (pos + 1 >= m.corpus_len || vw.corpus_at(pos + 1) >= m.V) return {};
                 return {1, vw.corpus_at(pos + 1) == target ? 1ULL : 0ULL, m.D_top[0]};
             }
+            const uint64_t count = occ(vw.trans(v, target), v, target);
+            if (m.top_order >= 2 && len == uint32_t(m.top_order - 1)) {
+                const auto row = top_weights(v, nd);
+                return {row.total, count, row.discount_sum()};
+            }
             const IdxT total = vw.eff_count(v), lost = nd ? nd->eff_e : 0;
             if (total <= lost) return {};
             const IdxT kept = total - lost;
-            const uint64_t count = occ(vw.trans(v, target), v, target);
-            if (m.top_order >= 2 && len == uint32_t(m.top_order - 1))
-                return {kept, count, top_gamma(v, nd, total, kept) * double(kept)};
 
             const uint64_t begin = vw.eoff(v), end = vw.non_sep_end(v);
             if (end - begin < 16) {
@@ -3700,12 +3766,64 @@ struct AnyGramModel : ModelBase {
         }
     };
 
-    // [7.2] Predict one token and advance the cursor
+    // [7.2] One backoff walk, two consumers: a single word and the full vocabulary
 
-    template <bool Compact, bool LOO, typename Trace = std::nullptr_t>
-    Prediction score_step(const Statistics<Compact, LOO>& stats, Cursor& st, uint32_t w,
-                          bool doc_start, int32_t order, FoldTotals totals, Trace&& trace = nullptr) const {
+    using Span = typename Cursor::Span;
+
+    // A rule bound to one prefix may redistribute 1-gamma among live continuation
+    // edges and refine the base. The word chain owns gamma and the cache gate.
+    struct WordRows {
+        double direct(Span, uint64_t, uint32_t, Affine layer) const { return layer.direct; }
+        double finish(Affine chain, uint32_t, double base) const { return chain.apply(base).p; }
+
+        // Optional indexes must agree with the original edge slots and row weights.
+        template <bool Compact>
+        IdxT lookup(const View<Compact>& vw, Span span, uint32_t w, uint64_t& slot) const {
+            return vw.trans(span.node, w, &slot);
+        }
+        template <class Context>
+        MknRow weights(const Context& ctx, uint32_t, const double* D) const { return ctx.weights(D); }
+    };
+
+    // Each span has at most one explicit MKN row, followed by a uniform interval.
+    // A trace may need the source degree even when that interval is empty.
+    template <bool Compact, bool LOO, class Rows, class Trace, class Visit>
+    void walk_rows(const Statistics<Compact, LOO>& stats, Cursor& st, uint32_t next, int32_t order,
+                   const Rows& rows, const Trace& trace, Visit visit) const {
         constexpr bool record = !std::is_null_pointer_v<Trace>;
+        const auto& vw = stats.vw;
+        bool raw = st.trim(vw, order);
+        for (Cursor path = st; path.l; raw = false) {
+            const auto span = path.pop(vw, raw);
+            const auto [kind, v, lo, k] = span;
+            if (!v) {
+                if (next < V) visit(span, nullptr, raw ? MknRow{1, D_top[0], D_top} : MknRow{}, 1);
+                continue;
+            }
+            const auto* nd = stats.correction(v);
+            MknRow row;
+            if (kind == Span::Raw) row = stats.top_weights(v, nd);
+
+            bool need_degree = lo <= span.uniform_end();
+            if constexpr (record) need_degree |= kind == Span::Continuation && trace.needs_source(k);
+            uint32_t degree = 0;
+            if (kind != Span::Raw || need_degree) {
+                const auto ctx = stats.template context<record>(v, nd);
+                if (kind == Span::Continuation) {
+                    const auto* D = discounts_at(size_t(k) + 1);
+                    if constexpr (LOO) row = ctx.weights(D);
+                    else row = rows.weights(ctx, k, D);
+                }
+                if (need_degree) degree = ctx.degree();
+            }
+            visit(span, nd, row, degree);
+        }
+    }
+
+    template <bool Compact, bool LOO, class Trace = std::nullptr_t, class Rows = WordRows>
+    Prediction score_step(const Statistics<Compact, LOO>& stats, Cursor& st, uint32_t w, bool doc_start,
+                          int32_t order, FoldTotals totals, Trace&& trace = nullptr, const Rows& rows = {}) const {
+        constexpr bool record = !std::is_null_pointer_v<std::remove_reference_t<Trace>>;
         const auto& vw = stats.vw;
         const uint32_t next = st.leaf_next(vw);
         if (order == 1 || doc_start) {
@@ -3715,69 +3833,42 @@ struct AnyGramModel : ModelBase {
 
         Hit hit;
         Affine chain;
-        auto interval = [&](uint32_t lo, uint32_t hi, uint32_t degree,
-                            bool live, bool shifted, bool source) {
-            if (!degree || lo > hi) return;
-            chain.append_interval(interval_product(lo, hi), degree, live);
-            if constexpr (record) trace.record_interval(*this, lo, hi, degree, live, shifted, source);
-        };
-        using Span = typename Cursor::Span;
-        bool raw = st.trim(vw, order);
-        for (Cursor path = st; path.l; raw = false) {
-            const auto span = path.pop(vw, raw);
+        walk_rows(stats, st, next, order, rows, trace, [&](Span span, const ExclNode* nd, MknRow row, uint32_t degree) {
             const auto [kind, v, lo, k] = span;
-            const uint32_t hi = span.uniform_end();
-            if (!v) {
-                if (next >= V) continue;
-                const bool live = w == next;
-                if (kind == Span::Raw) chain = Affine::mkn(1, live, D_top[0], D_top);
-                interval(lo, hi, 1, live, live, live && stats.live_leaf(st.leaf_pos + 1));
-                continue;
-            }
-            const auto* nd = stats.correction(v);
-            const IdxT dst = vw.trans(v, w);
+            const auto hi = span.uniform_end();
+            uint64_t slot = 0;
+            const IdxT dst = v ? rows.lookup(vw, span, w, slot) : 0;
             const ExclNode* target = nullptr;
-            const bool live = stats.alive(dst, &target);
-            if (live) hit.record(dst, k, n_states);
+            const bool live = v ? stats.alive(dst, &target) : w == next;
+            if (v && live) hit.record(dst, k, n_states);
+            bool shifted = live;
             if (kind == Span::Raw) {
-                chain = stats.top_layer(v, nd, dst, w);
-                if (lo <= hi) {
-                    const auto row = stats.template context<record>(v, nd);
-                    interval(lo, hi, row.degree(), live, live, live);
-                }
-                continue;
-            }
-
-            const auto context = stats.template context<record>(v, nd);
-            const bool longest = kind == Span::Continuation;
-            bool need_count = longest, record_source = false;
-            if constexpr (record) {
-                need_count |= trace.needs_shifted();
-                record_source = longest && trace.needs_source(k);
-            }
-            const IdxT count = live && need_count ? stats.cstar_at(LinkT(k), dst, target) : 0;
-            if (longest) {
-                const double* D = discounts_at(size_t(k) + 1);
-                const auto row = context.weights(D);
+                chain = row.layer(v ? stats.raw_at(dst, nd, w) : uint64_t(live));
+            } else if (v) {
+                bool need_count = kind == Span::Continuation;
+                if constexpr (record) need_count |= trace.needs_shifted();
+                const IdxT count = live && need_count ? stats.cstar_at(LinkT(k), dst, target) : 0;
+                shifted = count > 0;  // A live edge can have no left predecessor at the corpus boundary.
                 if (row.total) {
-                    const auto layer = Affine::mkn(row.total, count, row.gamma, D);
+                    auto layer = row.layer(count);
+                    if (live) layer.direct = rows.direct(span, slot, w, layer);
                     chain.append(layer);
                     if constexpr (record) trace.record_layer(k, layer);
                 }
-            }
-            if (lo <= hi || record_source) {
-                const uint32_t degree = context.degree();
                 if constexpr (record) {
-                    if (record_source) trace.record_source(k, degree, live);
+                    if (kind == Span::Continuation && trace.needs_source(k)) trace.record_source(k, degree, live);
                 }
-                // A live edge can have no left predecessor at the corpus boundary.
-                interval(lo, hi, degree, live, count > 0, live);
             }
-        }
+            if (degree && lo <= hi) {
+                chain.append_interval(interval_product(lo, hi), degree, live);
+                if constexpr (record) trace.record_interval(*this, lo, hi, degree, live, shifted,
+                                                            live && (v || stats.live_leaf(st.leaf_pos + 1)));
+            }
+        });
         const double base = stats.continuation(w, totals);
-        if constexpr (record) trace.finish(stats, st, w, order, base);
+        if constexpr (record) trace.finish(stats, st, w, order, rows.finish({}, w, base));
         st.apply_hits(stats, w, next, hit);
-        return chain.apply(base);
+        return {rows.finish(chain, w, base), chain.keep};
     }
 
     // [7.3] Document scoring and leave-one-out matching
@@ -3861,60 +3952,47 @@ struct AnyGramModel : ModelBase {
 
     // [7.4] Full distributions and sampling
 
-    template <bool Compact>
+    template <bool Compact, class Rows = WordRows>
     double fill_next_probs(const View<Compact>& vw, Cursor st, bool doc_start, int32_t order,
-                           double* out) const {
+                           double* out, const Rows& rows = {}) const {
         if (order == 1 || doc_start) {
             std::copy_n(p_emp.data(), V, out);
             return 1.0;
         }
         std::fill_n(out, V, 0.0);
         const Statistics<Compact, false> stats{vw, nullptr};
+        const uint32_t next = st.leaf_next(vw);
         double prod = 1.0;
-        using Span = typename Cursor::Span;
-        bool raw = st.trim(vw, order);
-        for (Cursor path = st; path.l; raw = false) {
-            const auto span = path.pop(vw, raw);
+        walk_rows(stats, st, next, order, rows, nullptr, [&](Span span, const ExclNode*, MknRow row, uint32_t degree) {
             const auto [kind, v, lo, k] = span;
-            const uint32_t hi = span.uniform_end();
-            if (!v) {
-                const uint32_t next = st.leaf_next(vw);
-                if (next >= V) continue;
-                if (kind == Span::Raw) {
-                    out[next] = discounted(1, D_top);
-                    prod = D_top[0];
+            const auto hi = span.uniform_end();
+            const uint64_t begin = v ? vw.eoff(v) : 0;
+            if (row.total) {
+                // Scale once per unmodified row, preserving the distribution's multiplication order.
+                const double scale = prod / double(row.total);
+                if (!v) out[next] = row.mass(1);
+                else for (uint64_t e = begin, end = vw.non_sep_end(v); e < end; ++e) {
+                    const auto w = vw.etok(e);
+                    const auto dst = vw.edst(e);
+                    const auto count = kind == Span::Raw ? vw.occ_any(dst) : stats.cstar(LinkT(k), dst);
+                    if constexpr (!std::is_same_v<Rows, WordRows>) {
+                        if (kind == Span::Continuation) {
+                            out[w] += prod * rows.direct(span, e, w, row.layer(count));
+                            continue;
+                        }
+                    }
+                    out[w] += scale * row.mass(count);
                 }
-                if (lo <= hi) {
-                    const double p = interval_product(lo, hi);
-                    out[next] += prod * (1.0 - p);
-                    prod *= p;
-                }
-                continue;
+                prod *= row.gamma;
             }
-            const uint64_t begin = vw.eoff(v), end = vw.non_sep_end(v);
-            if (kind == Span::Raw) {
-                if (IdxT total = vw.eff_count(v)) {
-                    const double inv = 1.0 / double(total);
-                    for (uint64_t e = begin; e < end; ++e)
-                        out[vw.etok(e)] += discounted(vw.occ_any(vw.edst(e)), D_top) * inv;
-                    prod = top_vals[top_idx.rank(v)];
-                }
-            } else if (kind == Span::Continuation) {
-                if (IdxT total = vw.tot_cs(v)) {
-                    const double* D = discounts_at(size_t(k) + 1);
-                    const double scale = prod / double(total);
-                    for (uint64_t e = begin; e < end; ++e)
-                        out[vw.etok(e)] += scale * discounted(stats.cstar(LinkT(k), vw.edst(e)), D);
-                    prod *= vw.gamma(v, total, D);
-                }
-            }
-            if (lo <= hi && end > begin) {
-                const double p = interval_product(lo, hi), share = prod * (1.0 - p) / double(end - begin);
-                for (uint64_t e = begin; e < end; ++e) out[vw.etok(e)] += share;
+            if (degree && lo <= hi) {
+                const double p = interval_product(lo, hi), share = prod * (1.0 - p) / double(degree);
+                if (!v) out[next] += share;
+                else for (uint64_t e = begin; e < begin + degree; ++e) out[vw.etok(e)] += share;
                 prod *= p;
             }
-        }
-        for (uint32_t w = 0; w < V; ++w) out[w] += prod * p1[w];
+        });
+        for (uint32_t w = 0; w < V; ++w) out[w] = rows.finish({out[w], prod}, w, p1[w]);
         return prod;
     }
 
@@ -3925,29 +4003,33 @@ struct AnyGramModel : ModelBase {
         return double((z ^ (z >> 31)) >> 11) * (1.0 / 9007199254740992.0);
     }
 
-    template <bool Compact>
+    template <bool Compact, class RowsAt = std::nullptr_t>
     int64_t sample_impl(
         const uint32_t* prefix, size_t prefix_len, size_t max_tokens, int32_t q_order,
         double temperature, int64_t eos_token, uint64_t seed, bool use_cache, double* out_probs,
-        uint32_t* out_tokens) const {
+        uint32_t* out_tokens, RowsAt rows_at = nullptr) const {
+        constexpr bool custom = !std::is_null_pointer_v<RowsAt>;
+        const bool remember = !out_probs && (custom || use_cache);
         const View<Compact> vw(*this);
         Cursor st;
         const uint32_t max_d = PrefixCache::max_depth_for(q_order);
         PrefixCache pc;
         std::vector<uint32_t> hist;
-        if (use_cache && !out_probs) hist.reserve(prefix_len + max_tokens);
-        // Only the global cursor has a finite horizon. Validation and the cache need every token.
+        if (remember) hist.reserve(prefix_len + max_tokens);
+        // Only the global cursor has a finite horizon. Bind the rule to the full prefix.
         const size_t start = q_order > 0 && prefix_len > max_d ? prefix_len - max_d : 0;
         for (size_t i = 0; i < prefix_len; ++i) {
             if (prefix[i] >= V) return -1;
             if (i >= start) st.advance(vw, prefix[i], q_order);
-            if (use_cache) {
-                pc.update_only(prefix, static_cast<uint32_t>(i), prefix[i], max_d);
-                if (!out_probs) hist.push_back(prefix[i]);
-            }
+            if (use_cache) pc.update_only(prefix, static_cast<uint32_t>(i), prefix[i], max_d);
+            if (remember) hist.push_back(prefix[i]);
         }
         auto predict = [&](const uint32_t* history, size_t length, double* out) {
-            const double backoff = fill_next_probs(vw, st, !length, q_order, out);
+            const auto rows = [&] {
+                if constexpr (custom) return rows_at(history, length);
+                else return WordRows{};
+            }();
+            const double backoff = fill_next_probs(vw, st, !length, q_order, out, rows);
             if (use_cache) pc.mix_probs(backoff, history, uint32_t(length), max_d, V, out);
         };
         if (out_probs) {
@@ -3981,10 +4063,8 @@ struct AnyGramModel : ModelBase {
             out_tokens[gen] = next_w;
             if (eos_token >= 0 && static_cast<int64_t>(next_w) == eos_token) return int64_t(gen + 1);
             st.advance(vw, next_w, q_order);
-            if (use_cache) {
-                pc.update_only(hist.data(), static_cast<uint32_t>(hist.size()), next_w, max_d);
-                hist.push_back(next_w);
-            }
+            if (use_cache) pc.update_only(hist.data(), static_cast<uint32_t>(hist.size()), next_w, max_d);
+            if (remember) hist.push_back(next_w);
         }
         return static_cast<int64_t>(gen);
     }
@@ -4016,6 +4096,19 @@ struct AnyGramModel : ModelBase {
         double bits = 0.0;
         uint32_t count = 0, distinct = 0;
         PrefixGradient through{};
+    };
+
+    // A base rule receives the actual predecessor and target on each side of a split.
+    // Original positions are shared; only piece and follower cuts belong to a candidate.
+    struct BaseCut {
+        enum Site { Original, Piece, Follower } site;
+        uint32_t previous, word;
+        uint32_t cid = UINT32_MAX, piece = 0;
+        bool alive = false;
+    };
+
+    struct WordEdits {
+        static constexpr bool changes_base = false, changes_cache = false;
     };
 
     struct BridgeDelta {
@@ -4289,14 +4382,13 @@ struct AnyGramModel : ModelBase {
         }
     };
 
-    // Predict seq[j] given the original cursor and the first j pieces of this split.
-    template <bool Compact, bool LOO>
+    // Predict seq[j] given the history cursor and the first j pieces of this split.
+    template <bool Compact, bool LOO, class Edits>
     Prediction del_score_step(
-        const Statistics<Compact, LOO>& stats, const Target& x, const CandidateIndex& splits,
+        const Statistics<Compact, LOO>& stats, const Cursor& st, const Target& x, const CandidateIndex& splits,
         uint32_t cid, uint32_t j, int32_t order, bool alive, uint32_t source_cs,
-        std::unordered_map<IdxT, double>& raw_sd, AncCache& anc, FoldTotals totals) const {
+        std::unordered_map<IdxT, double>& raw_sd, AncCache& anc, FoldTotals totals, const Edits& edits) const {
         const auto& vw = stats.vw;
-        const Cursor& st = x.ct;
         const auto* seq = splits.sequence(cid);
         const uint32_t w = x.word, piece = seq[j];
         auto source_occ = [&] { return alive ? stats.occ(splits.root[cid]) : 0; };
@@ -4446,7 +4538,14 @@ struct AnyGramModel : ModelBase {
             ++count;
             ++total;
         }
-        return chain.apply(continuation_base(count, total));
+        double base = continuation_base(count, total);
+        if constexpr (Edits::changes_base) {
+            uint32_t prev = j ? seq[j - 1] : x.doc[x.pos - 1];
+            if (!j && prev == w) prev = seq[splits.shift(cid)];
+            const BaseCut cut{BaseCut::Piece, prev, piece, cid, j, alive};
+            base = edits.base(stats, splits, cut, base);
+        }
+        return chain.apply(base);
     }
 
     // [8.4] Right: follower intersections and fold corrections
@@ -4764,7 +4863,8 @@ struct AnyGramModel : ModelBase {
             // Each cut is overwritten on its source's first occurrence, before any read.
         }
 
-        void score_prefix(Target& x) {
+        template <class Edits>
+        void score_prefix(Target& x, const Edits& edits) {
             x.count = cache.uni_count(x.word);
             x.distinct = cache.uni_distinct();
             const auto root = CacheMix::unigram(x.global.backoff, x.pos, x.distinct);
@@ -4787,6 +4887,17 @@ struct AnyGramModel : ModelBase {
                     --cut.delta;
                 }
             }
+            if constexpr (Edits::changes_cache) {
+                if (x.pos && limit) {
+                    PairRow row{};
+                    if (path.size() > 1) {
+                        const auto& nd = cache.nodes[path[1].node - 1];
+                        row = {double(nd.Z), double(path[1].count), nd.U};
+                    }
+                    const PairResponse response{row, r, CacheMix::gate(x.global.backoff), limit, out};
+                    edits.feedback(x, cache, response, right);
+                }
+            }
         }
 
         // Both source positions belong to the left gain. Charge only the open interval.
@@ -4806,8 +4917,17 @@ struct AnyGramModel : ModelBase {
             });
         }
 
-        template <typename Predict>
-        double split_bits(const Target& x, uint32_t cid, Predict predict) {
+        // At cut j, seq[j-1] predicts seq[j] or, when j == length, the first follower.
+        template <class Edits>
+        std::optional<PairRow> pair(const Edits& edits, const Target& x, uint32_t cid, uint32_t j) {
+            if constexpr (Edits::changes_cache) {
+                if (j) return edits.pair(cache, splits, x, cid, j, union_scratch);
+            }
+            return {};
+        }
+
+        template <class Edits, class Predict>
+        double split_bits(const Target& x, uint32_t cid, const Edits& edits, Predict predict) {
             const uint32_t* seq = splits.sequence(cid);
             uint64_t length = x.pos + uint64_t(splits.shift(cid)) * x.count;
             uint32_t distinct = x.distinct;
@@ -4825,7 +4945,7 @@ struct AnyGramModel : ModelBase {
                                      + uint64_t(total) * x.count + prev;
                 double p = CacheMix::unigram(global.backoff, length, distinct).apply(global.p, count);
                 if (limit) p = cache.split_suffix(path, x.doc, x.pos, seq, j, x.count,
-                                                   limit, p, CacheMix::gate(global.backoff));
+                                                   limit, p, CacheMix::gate(global.backoff), pair(edits, x, cid, j));
                 bits += token_bits(p);
                 ++length;
                 if (!count) ++distinct;
@@ -4834,11 +4954,13 @@ struct AnyGramModel : ModelBase {
             return bits;
         }
 
-        double bridge(const Target& x, uint32_t cid, uint32_t t, Prediction restored) {
+        template <class Edits>
+        double bridge(const Target& x, uint32_t cid, uint32_t t, Prediction restored, const Edits& edits) {
             const double b = restored.backoff;
             const double r = CacheMix::unigram(b, x.pos, x.distinct).apply(restored.p, x.count);
-            return cache.bridge(path, t, splits.sequence(cid), splits.length(cid), x.word, limit,
-                                r, CacheMix::gate(b), union_scratch);
+            const auto k = splits.length(cid);
+            return cache.bridge(path, t, splits.sequence(cid), k, x.word, limit,
+                                r, CacheMix::gate(b), union_scratch, pair(edits, x, cid, t ? 0 : k));
         }
 
         void commit(const Target& x) {
@@ -4857,8 +4979,11 @@ struct AnyGramModel : ModelBase {
 
     // [8.7] One scan for all active candidates in a document
 
-    template <bool Compact, bool LOO>
+    template <bool Compact, bool LOO, class Edits = WordEdits>
     struct DeletionScan {
+        Edits edits;
+        double base_delta = 0.0;
+
         struct PendingBridge {
             uint32_t pos, cid;
             size_t offset;
@@ -4878,8 +5003,8 @@ struct AnyGramModel : ModelBase {
         std::array<std::vector<Cursor>, kDeleteHorizon> windows;
 
         DeletionScan(const View<Compact>& vw, const ExclTable* ex, const CandidateIndex& splits,
-                     DeletionGains& gains, int32_t order, bool use_cache, BridgeBank& bank)
-            : model(vw.m), stats{vw, ex}, splits(splits), gains(gains), order(order), use_cache(use_cache),
+                     DeletionGains& gains, int32_t order, bool use_cache, BridgeBank& bank, const Edits& rule)
+            : edits(rule), model(vw.m), stats{vw, ex}, splits(splits), gains(gains), order(order), use_cache(use_cache),
               step(order, memo.raw_sd), prefix(splits, gains, order, use_cache) {
             if (!bank.sets.empty()) memo.bank = &bank;
         }
@@ -4903,6 +5028,13 @@ struct AnyGramModel : ModelBase {
                         if (cursors[j].l) cursors[j].extend_exact(stats, x.word);
                 }
             }
+            if constexpr (Edits::changes_base) {
+                if (!t) {
+                    const BaseCut cut{BaseCut::Follower, splits.sequence(cid)[shift], x.word, cid, 0, event.alive};
+                    return chain.apply(edits.base(stats, splits, cut, step.tail[0].p));
+                }
+                return step.restore(chain, t).shift_base(base_delta);
+            }
             return step.restore(chain, t);
         }
 
@@ -4913,7 +5045,8 @@ struct AnyGramModel : ModelBase {
                 if (splits.words[cid] == x.word) continue;
                 const uint32_t t = x.pos - event.pos - 1;
                 Cursor* cursors = windows[event.pos % kDeleteHorizon].data() + event.offset;
-                bool global = x.ct.l > t;
+                // The immediate predecessor can change even if both word histories miss.
+                bool global = x.ct.l > t || (Edits::changes_base && !t);
                 for (uint32_t j = 0; j < splits.shift(cid) && !global; ++j) global = cursors[j].l != 0;
                 // The path includes depth zero. Its match depth can grow by at most one, just like t.
                 if (!global && (!use_cache || t >= prefix.path.size())) continue;
@@ -4921,7 +5054,7 @@ struct AnyGramModel : ModelBase {
                 if (more) pending[kept++] = event;
 
                 const auto restored = global ? restore(x, event, t, cursors, more) : x.global;
-                const double p = use_cache ? prefix.bridge(x, cid, t, restored) : restored.p;
+                const double p = use_cache ? prefix.bridge(x, cid, t, restored, edits) : restored.p;
                 gains.right[cid] += x.bits - token_bits(p);
             }
             pending.resize(kept);
@@ -4946,14 +5079,28 @@ struct AnyGramModel : ModelBase {
                 const uint32_t cid = ch - 1;
                 ++gains.counts[cid];
                 if (step.max_tail && x.has_next) open_window(window, x.pos, cid, alive);
+                const auto* seq = splits.sequence(cid);
+                const Cursor* history = &x.ct;
+                Cursor rebuilt;
+                if constexpr (Edits::changes_base) {
+                    // Adjacent copies of an absent source share the previous replacement as history.
+                    if (!alive && x.pos && x.doc[x.pos - 1] == x.word) {
+                        for (uint32_t k = 0; k < splits.length(cid); ++k) rebuilt.advance(stats, seq[k], order);
+                        history = &rebuilt;
+                    }
+                }
                 AncCache anc;
                 auto predict = [&](uint32_t j) {
-                    return model.del_score_step(stats, x, splits, cid, j, order, alive, w_rcs,
-                                                memo.raw_sd, anc, totals);
+                    return model.del_score_step(stats, *history, x, splits, cid, j, order, alive, w_rcs,
+                                                memo.raw_sd, anc, totals, edits);
                 };
                 double cost = 0.0;
-                if (use_cache) cost = prefix.split_bits(x, cid, predict);
-                else for (uint32_t j = 0; j < splits.length(cid); ++j) cost += token_bits(predict(j).p);
+                if (use_cache) {
+                    if constexpr (Edits::changes_cache) {
+                        if (!x.count) edits.activate(stats, splits, cid);
+                    }
+                    cost = prefix.split_bits(x, cid, edits, predict);
+                } else for (uint32_t j = 0; j < splits.length(cid); ++j) cost += token_bits(predict(j).p);
                 gains.left[cid] += x.bits - cost;
             }
         }
@@ -4961,6 +5108,7 @@ struct AnyGramModel : ModelBase {
         void run(size_t d, const uint32_t* doc, uint32_t length, uint32_t first_src) {
             const auto totals = stats.totals();
             memo.doc = d;
+            if constexpr (Edits::changes_base || Edits::changes_cache) edits.reset(stats);
             pending.clear();
             if (use_cache) prefix.reset();
             Cursor st;
@@ -4976,7 +5124,15 @@ struct AnyGramModel : ModelBase {
                 x.global = pending.empty()
                     ? model.score_step(stats, st, w, i == 0, order, totals)
                     : model.score_step(stats, st, w, i == 0, order, totals, StepTrace(step));
-                if (use_cache) prefix.score_prefix(x);
+                if constexpr (Edits::changes_base) {
+                    if (i) {
+                        const BaseCut cut{BaseCut::Original, doc[i - 1], w};
+                        const double p = pending.empty() ? stats.continuation(w, totals) : step.tail[0].p;
+                        base_delta = edits.base(stats, splits, cut, p) - p;
+                        x.global = x.global.shift_base(base_delta);
+                    }
+                }
+                if (use_cache) prefix.score_prefix(x, edits);
                 else x.bits = token_bits(x.global.p);
 
                 // At distance eight the old and new sources share a ring slot. Consume it first.
@@ -4990,12 +5146,12 @@ struct AnyGramModel : ModelBase {
 
     // [8.8] Parallel scoring and reduction across documents
 
-    template <bool Compact, bool LOO>
+    template <bool Compact, bool LOO, class Edits = WordEdits>
     int score_delete_words_impl(
         const uint32_t* tokens, const uint32_t* lens, size_t n_docs, const uint32_t* cand_w,
         const uint32_t* split_toks, const uint32_t* split_offs, size_t n_cands, int32_t q_order,
         double loo_threshold, bool use_cache, int n_threads, double* out_left, double* out_right,
-        uint64_t* out_counts) const {
+        uint64_t* out_counts, const Edits& rule = {}) const {
         const View<Compact> vw(*this);
         ensure_loo_meta(vw);
         std::fill_n(out_left, n_cands, 0.0);
@@ -5013,6 +5169,9 @@ struct AnyGramModel : ModelBase {
         if (docs.nonempty.empty()) return 0;
         if constexpr (LOO) detect_own_corpus(vw, docs, n_threads);
         const bool own_corpus = docs.own_corpus();
+        if constexpr (Edits::changes_base || Edits::changes_cache) {
+            if (!own_corpus || q_order == 1) return -1;
+        }
 
         const int nt = worker_count(docs.nonempty.size(), n_threads);
         const bool exact_uni = q_order == 1 && !use_cache;
@@ -5032,8 +5191,8 @@ struct AnyGramModel : ModelBase {
             FlatMap<uint32_t> query_counts;
             MatchState match;
             auto& ex = match.excluded;
-            DeletionScan<Compact, LOO> scan(vw, LOO ? &ex : nullptr, splits, gains, q_order,
-                                            use_cache, bank);
+            DeletionScan<Compact, LOO, Edits> scan(vw, LOO ? &ex : nullptr, splits, gains, q_order,
+                                                   use_cache, bank, rule);
             docs.consume(4, [&](size_t d) {
                 const uint32_t* doc = docs[d];
                 const uint32_t L = docs.lens[d];
@@ -5116,7 +5275,7 @@ ModelBase* fit_dispatch(const uint32_t* tokens, const uint32_t* lens, size_t n_d
     bool overflow = false;
     auto build = [&](int width) {
         return builders[width](docs, vocab_size, order, m_prior, eps, n_threads, verbose,
-                               trainer_mode, &overflow);
+                               trainer_mode, &overflow, nullptr);
     };
     auto* model = build(tier);
     if (overflow && forced_tier < 0 && (tier == 0 || tier == 2)) return build(tier + 1);
