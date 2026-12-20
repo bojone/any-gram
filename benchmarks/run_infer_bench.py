@@ -174,7 +174,6 @@ def main():
         'eval_mtok': round(tot_tokens / 1e6, 2),
         'kenlm': {},
         'any_gram': {},
-        'any_gram_format': 'ANYGRAM1',
     }
     for n in (3, 6):
         paths = rebuild_kenlm_if_missing(args.suite, args.model, n)
@@ -188,6 +187,8 @@ def main():
                   flush=True)
 
     ag_path = WORK / 'ag' / f'{args.suite}__{args.model}' / 'model.agm'
+    with ag_path.open('rb') as f:
+        res['any_gram_format'] = f.read(8).decode('ascii')
     for o in (3, 6, 'inf'):
         res['any_gram'][str(o)] = {
             '1T': bench_anygram(ag_path, o, eval_data, tot_bytes, tot_tokens, 1),

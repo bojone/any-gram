@@ -14,7 +14,11 @@ A call to `fit()` or `score()` passes through the Python API, the C bindings, an
 
 ### Reading the single source file
 
-Search `_core.cpp` for `// [N]` or `// [N.M]` to jump to a chapter or section. For the probability model, follow `CountRow → MknRow → Affine → Prediction` in `[3.2]` and then `score_step` in `[7.2]`. For deletion perturbations, start with `DeletionScan::run` in `[8.7]`.
+Search `_core.cpp` for `// [N]` or `// [N.M]` to jump to a chapter or section. Here are three routes through the engine:
+
+- **How does a row become a prediction?** Follow `CountRow → MknRow → Affine → Prediction` in `[3.2]` to `score_step` in `[7.2]`. Scoring and generation share `walk_rows`.
+- **How does a class vote affect a prediction?** `partition` in `[5.7]` groups tokens. `ClassIndex` in `[5.8]` stores the votes. `ClassFold` in `[6.6]` adjusts them during exclusion, and `ClassRows` in `[7.2]` allocates probability. See the [class equations](algorithm_en.md#8-word-classes-cls).
+- **How does a split change loss?** Start with the scan order in `DeletionScan::run` in `[8.7]`, then compare how `WordEdits` and `ClassEdits` adjust the base.
 
 | Source chapter | Question | Entry points |
 | :--- | :--- | :--- |
@@ -26,7 +30,7 @@ Search `_core.cpp` for `// [N]` or `// [N.M]` to jump to a chapter or section. F
 | `[6]` Statistics and exclusion | Which counts apply to this context and fold? | `Statistics`, `Cursor`, `ExclTable` |
 | `[7]` Prediction | How do scoring and sampling share a backoff chain? | `WordRows`, `walk_rows`, `score_step`, `sample_impl` |
 | `[8]` Deletion perturbation | How does a split affect loss at the source and later positions? | `WordEdits`, `del_score_step`, `del_score_restored`, `DeletionScan` |
-| `[9]` Public API | How are index widths selected and engine functions called? | `fit_dispatch`, `ag_fit`, `ag_score` |
+| `[9]` Public API | How are index widths selected and engine functions called? | `fit_dispatch`, `ag_fit`, `ag_score_ex` |
 
 ### Shared components
 
@@ -39,7 +43,7 @@ Search `_core.cpp` for `// [N]` or `// [N.M]` to jump to a chapter or section. F
 | `RankBits` | Two-level Poppy rank bitvector: 1 bit/item in `bits` plus one 24-byte `RankBlock{uint64_t base; uint16_t sub[8];}` per 512 bits (~1.375 bits/item total) for $`O(1)`$ `contains(i)` and `rank(i)`. |
 | `SparseU8<WideT>` | Byte array + sorted overflow table: values below $`255`$ (`OV = 255`) live inline in `main[i]`; rare values $`\ge 255`$ store `255` and binary-search `(ov_idx, ov_val)`. |
 | `CompactCSR` | One exact 64-bit base `blk_off` per 256 states + `uint16_t` local offsets (~2.03 B/state); rare blocks spanning $`\ge 65536`$ edges set a bit in `heavy_blk` and store 257 exact 64-bit offsets in `heavy_off`. |
-| `FlatNode<IdxT>` | Cache-line-aligned AoS state for `unpack=True`: `alignas(32/64)` packing `edge_begin / link / len / occ / tot_cs / cstar / gamma` (`static_assert` enforces 32 B for 32-bit, 64 B for 64-bit), collapsing 5–7 array misses per hop into 1 cache line. |
+| `FlatNode<IdxT>` | Cache-line-aligned AoS state for `fit(..., compact=False)` or `load(..., unpack=True)`: `alignas(32/64)` packing `edge_begin / link / len / occ / tot_cs / cstar / gamma` (`static_assert` enforces 32 B for 32-bit, 64 B for 64-bit), collapsing 5–7 array misses per hop into 1 cache line. |
 
 ## 2. Index layout
 
@@ -56,7 +60,7 @@ Here $`M`$ is the length of the stream including separators, and $`S_{\mathrm{re
 | 2 | $`S_{\mathrm{rep}} \lt 2^{32}-1`$ | 64 | 40 | 32 | 40 | 39.7 |
 | 3 | Otherwise | 64 | 40 | 40 | 40 | 41.6 |
 
-The builder promotes tier 0 if edge offsets overflow. On 30 GB, tiers 2 and 3 peaked at 38.5 and 40.3 B/token. `compact_from` writes `ANYGRAM1` directly from build arrays; the low bit of `flags` records the `IdxT` width.
+The builder promotes tier 0 if edge offsets overflow. On 30 GB, tiers 2 and 3 peaked at 38.5 and 40.3 B/token. `compact_from` writes `ANYGRAM2` directly from build arrays; the low bit of `flags` records the `IdxT` width.
 
 ### 2.2 States and transitions
 
@@ -77,7 +81,7 @@ The builder promotes tier 0 if edge offsets overflow. On 30 GB, tiers 2 and 3 pe
 
 Scoring threads share the trained index. With the [online document cache](#44-online-document-cache) enabled, each thread reuses its own `PrefixCache` and clears the counts at the start of each document.
 
-`Documents` represents both training and query batches. `offsets[d]` is the start of a document in the input array. The training stream inserts `SEP` at the beginning and after every document, so `corpus_begin(d)` is `offsets[d] + d + 1`. `fit_impl` checks `tokens[i] < vocab_size` in parallel. For `order == 1` or `N + n_docs == 0`, it builds a single-root model and calls `compact_from`. Otherwise the build has five stages:
+`Documents` represents both training and query batches. `offsets[d]` is the start of a document in the input array. The training stream inserts `SEP` at the beginning and after every document, so `corpus_begin(d)` is `offsets[d] + d + 1`. `fit_impl` checks `tokens[i] < vocab_size` in parallel. For `N + n_docs == 0`, it builds a single-root model and calls `compact_from`. Otherwise the build has six stages:
 
 ### 3.1 Reversed stream & parallel SA + Kasai LCP (`parallel_sa_lcp`)
 
@@ -104,13 +108,17 @@ Scoring threads share the trained index. With the [online document cache](#44-on
 ### 3.5 In-place compaction (`compact()`)
 
 - Build `gamma_idx / gamma_vals`, adaptive 32-bit `link32` / `root32` (`build_slim32`), four `SparseU8` tables, and `CompactCSR`. When $`V \lt 65535`$ and $`S_{\mathrm{rep}} + M \le 2^{32}`$, `pack_edges6` packs 6-byte edges forward in place within the 8-byte `edge_td` buffer (reclaiming tail pages via `madvise(MADV_DONTNEED)` on Linux), releasing all wide build arrays.
+### 3.6 Class-conditioned columns (`ClassIndex`)
+
+Before releasing the suffix array, `ClassEvidence` gathers unique suffix positions and one witness per suffix link, by bucket. Once the word index is ready, `partition` learns the labels. `collect_class_rows` pools votes by state, class and successor. `ClassWork::select` keeps a row when its leave-one-type-out gain exceeds $`\ln(32M)`$ nats, where $`M`$ includes separators. The coefficient 32 fixes the selection budget; the class mask has 64 bits. Workers merge results in a deterministic order.
+
 
 ## 4. Streaming Scoring, Next-Token Probabilities & Sampling
 
 ### 4.1 State transitions and batch scoring
 
 - **Backoff order (`Cursor::pop`)**: `trim` caps the history at the query order. Repeatedly calling `pop` on a copy of the cursor visits the unique suffix first, then follows suffix links through repeated states. Each `Span` covers a range of depths. Its leading row may use raw counts (`Raw`) or continuation counts (`Continuation`); the remaining depths form a uniform interval. `Uniform` means the entire span is uniform. `walk_rows` selects the counts, discounts and backoff weight for each span. `score_step` looks up a single token; `fill_next_probs` divides the incoming weight by the row total once and distributes mass over all non-`SEP` edges. Both consume the same chain, each with a fixed floating-point evaluation order.
-- **Batch scoring (`ag_score` → `score_impl`)**: `Documents::schedule` sorts nonempty documents longest first. Each worker calls `consume` to claim blocks of 8 (4 for LOO) and reuses its workspace across blocks. Results are reduced in input order. `score_step` calls `trans` once per ancestor and records the longest hit and longest repeated hit in `Hit`. `apply_hits` uses those results to advance the cursor. Use `advance` when no score is needed.
+- **Batch scoring (`ag_score_ex` → `score_impl`)**: `Documents::schedule` sorts nonempty documents longest first. Each worker calls `consume` to claim blocks of 8 (4 for LOO) and reuses its workspace across blocks. Results are reduced in input order. `score_step` calls `trans` once per ancestor and records the longest hit and longest repeated hit in `Hit`. `apply_hits` uses those results to advance the cursor. Use `advance` when no score is needed.
 - **Lazy finite-order preparation (`prepare_top_impl`)**: `resolve_query_order` validates the query order and triggers `prepare_top(order)`. It scans `S_rep` only, recovers exact raw singletons via $`n_1^{\mathrm{raw}}(n) = (M - n + 1) - \sum \mathrm{occ}[v]`$ to compute `D_top`, and populates sparse `top_vals` indexed by `RankBits top_idx` for repeated states covering length `order - 1`.
 
 **Extending a probability row.** `WordRows` in `[7.2]` defines the default rule. For a fixed prefix, `direct` redistributes direct mass among the live edges of an explicit continuation row, with sum $`1-\gamma`$. `finish` completes the chain with a normalized base. Both use the word model's backoff weights, so the cache gate depends only on history. Unigrams and document starts use the empirical distribution. Optional `lookup` and `weights` methods can accelerate edge lookup and access to precomputed weights. Leave-one-out always takes the weights from the current fold.
@@ -124,6 +132,8 @@ Ordinary and leave-one-out scoring share `score_step`. Both this function and th
 3. **Query statistics.** `Statistics<Compact, LOO>` binds the index view and the exclusion table. `Compact` selects the physical layout; `LOO` selects the full corpus or a fold. `occ` counts occurrences, `cstar` counts distinct predecessors, and `node_raw` and `node_cont` return row statistics. `FoldTotals` holds the token and continuation totals separately. During scoring, exclusion counts are read-only. `context` prepares derived statistics on demand, and each worker caches discount-bucket changes in its exclusion table.
 
 For example, suppose `[0,1,2]` occurs once and `[3,1,2]` twice. Excluding the first document drops the raw count of `1,2` from 3 to 2 and its distinct predecessor count from 2 to 1. `check_statistics` checks both paths.
+
+**Which class loses a vote?** For a suffix link $`xh\to h`$, if $`xh`$ ends at position $`i`$ in the excluded document, its left token $`x`$ is at $`i-\lvert h\rvert`$. `build_excl_table` records one end position per directly visited state. Parents added along suffix links inherit the child's position. The same scan records the predecessor and follower of each relevant unique type. `ClassFold` uses these records to remove a vote only when the last occurrence of a type disappears. Coverage matches use positions in the excluded training document. A finite order $`n`$ needs only rows with $`\lvert h\rvert\le n-2`$, so bigrams need only the class base.
 
 ### 4.3 Next-token probabilities and sampling
 
@@ -141,19 +151,19 @@ At each document boundary, `PrefixCache::reset()` clears counts and reuses the a
 | Distribution and generation | `mix_probs` | Combine scale factors in reverse and add local counts to the vocabulary distribution. |
 | Deletion perturbation | `query_only` / `update_only` | Separate queries from updates so candidates share the same prefix. |
 
-The C entry points are `ag_score_cache`, `ag_next_probs_cache`, `ag_generate_cache`, and `ag_score_delete_words_cache`. See [Algorithm §7](algorithm_en.md#7-online-document-cache-cache) and the [perturbation implementation checklist](perturbation_en.md#7-implementing-a-perturbation-for-a-new-feature).
+`ag_score_ex`, `ag_sample_ex` and `ag_score_delete_words_ex` share the same query flags. Earlier entry points such as `ag_score_cache` wrap these functions for compatibility. See [Algorithm §7](algorithm_en.md#7-online-document-cache-cache) and the [perturbation implementation checklist](perturbation_en.md#7-implementing-a-perturbation-for-a-new-feature).
 
-## 5. Single-File Binary Format (`ANYGRAM1`) & Zero-Copy `mmap`
+## 5. Single-File Binary Format (`ANYGRAM2`) & Zero-Copy `mmap`
 
-An `.agm` file consists of a **64-byte fixed header** followed by **27 length-prefixed (`uint64_t count`), 8-byte-padded array blobs**.
+Current `.agm` files have a **64-byte fixed header and 39 contiguous array blocks**. Each starts with a `uint64_t` element count and ends with zero padding to an 8-byte boundary. Blocks 0–26 store the word model, 27–35 the class statistics and 36–38 the class lookup directory.
 
 ### 5.1 64-Byte Header Layout (Little-Endian)
 
 | Offset | Type | Field | Description |
 | ---: | :--- | :--- | :--- |
-| `0..7` | `char[8]` | `MAGIC` | Fixed magic `ANYGRAM1` |
+| `0..7` | `char[8]` | `MAGIC` | Fixed magic `ANYGRAM2` |
 | `8..11` | `uint32_t` | `V` | Vocabulary size ($`1 \le V \lt 2^{23}`$) |
-| `12..15` | `int32_t` | `order` | Fitted order (`0` = `'inf'`, $`\ge 1`$ = finite order) |
+| `12..15` | `uint32_t` | `groups` | Number of classes in use (1–64) |
 | `16..23` | `double` | `m_prior` | Empirical-Bayes prior strength |
 | `24..31` | `double` | `eps` | 1st-order additive smoothing floor |
 | `32..55` | `double[3]` | `D_glob` | Corpus-wide pooled prior $`(\bar{D}_1, \bar{D}_2, \bar{D}_3)`$ |
@@ -164,7 +174,7 @@ An `.agm` file consists of a **64-byte fixed header** followed by **27 length-pr
 
 | # | Blob | Element Width | Description |
 | ---: | :--- | :--- | :--- |
-| 0 | `layout` | `uint8_t[8]` | Adaptive widths `[link_w, root_w, edge_w, corpus_w, 0, 0, 0, 0]` (`4/8`, `4/8`, `6/8`, `2/4`) |
+| 0 | `layout` | `uint8_t[8]` | `[link_w, root_w, edge_w, corpus_w, 1, 0, 0, 0]`. The first four widths are `4/8`, `4/8`, `6/8`, `2/4`; the fifth byte must be `1` for the required lookup directory |
 | 1 | `link` | `link_w` | `uint32_t(link[v] + 1)` if `link_w == 4`, else `LinkT` (length $`S_{\mathrm{rep}}`$) |
 | 2–4 | `len_c.{main, ov_idx, ov_val}` | `1 / 8 / sizeof(LinkT)` | `SparseU8` state lengths |
 | 5 | `root_trans` | `root_w` | Root transition table (length $`V + 1`$) |
@@ -178,12 +188,20 @@ An `.agm` file consists of a **64-byte fixed header** followed by **27 length-pr
 | 24 | `p_emp` | `8` (`double`) | Empirical 1st-order distribution (length $`V`$) |
 | 25 | `p1` | `8` (`double`) | KN continuation 1st-order distribution (length $`V`$) |
 | 26 | `D_cont` | `24` (`double[3]`) | Trimmed variable-length continuation discounts; last row equals header `D_glob` |
+| 27 | `labels` | `1` | Class ID per token |
+| 28–29 | `bottom` | `1 / 4` | Base counts and overflow values |
+| 30–32 | `ids, states, rows` | `W / (8+2W) / 2W` | Active states, masks and offsets, row totals and supports; `W = sizeof(IdxT)` |
+| 33–35 | `slots, pool` | `1 / W / 4` | Word-edge codes, overflow values and multi-class count pool |
+| 36 | `ranges` | `2W` | Half-open range of non-`SEP` word edges for each active state |
+| 37 | `hints` | `2W + 8` | Class directory index, continuation total and backoff weight per token ID; empty for a degenerate partition |
+| 38 | `members` | `4` | 64 counts of tokens with within-document followers, one per class |
 
 ### 5.3 Writeback Pipeline, Load Validation & `unpack`
 
 - **Parallel I/O (`write_blobs_parallel`)**: On POSIX, pre-sizes via `ftruncate` and writes 32 MiB chunks across up to 16 `pwrite` threads; on Linux, pipelines 128 MiB writeback windows via `sync_file_range` + `posix_fadvise(POSIX_FADV_DONTNEED)` to bound dirty pages on 100 GB+ files.
-- **Load validation (`load()`)**: Strictly verifies magic `ANYGRAM1`, header parameter bounds, exact blob lengths, exact EOF, valid per-row discount bounds in `D_cont`, and exact match between the tail row of `D_cont` and `D_glob`.
-- **`unpack=True`, `fit(..., compact=False)` & re-save**: `unpack()` expands `S_rep` in parallel into cache-line-aligned `FlatNode` structs + 8-byte edges + owned `corpus / p_emp / p1 / D_cont`, releasing all compact containers and closing `mmap`; `fit(..., compact=False)` (C API `ag_fit_trainer`) fuses `FlatNode` population directly into the backoff pass and immediately frees build-time arrays, skipping `tot_cs / gamma_cont` and compact/unpack roundtrips. A subsequent `save()` compacts directly from `FlatNode` in place into the standard `ANYGRAM1` layout with zero full-table copy.
+- **Mapping and validation**: `ag_load_threads` uses the requested worker count; the original `ag_load` C entry point defaults to eight. Check the header, block lengths, final discount row, labels, masks and exact EOF. `valid_columns` validates contiguous runs of states in parallel, reads overflow values sequentially within each run, then checks that the runs cover the count pool without gaps or overlaps. A two-level bitmap groups states into pages of 256 and allocates second-level bits only for occupied pages. The directory keeps ranges and root hints together to avoid scattered reads across the word index.
+- **Format boundary**: The loader requires all 39 `ANYGRAM2` blocks and rejects early 36-block files without a directory. The standalone [converter](../tools/convert_v1.py) maps `ANYGRAM1` read-only and recovers token IDs and document lengths from block 23. Two consecutive `SEP` markers encode an empty document. The tool calls `fit()` to rebuild both indexes using the vocabulary size, `m_prior` and `eps` from the header.
+- **`unpack=True`, `fit(..., compact=False)` & re-save**: `unpack()` expands `S_rep` in parallel into cache-line-aligned `FlatNode` structs + 8-byte edges + owned `corpus / p_emp / p1 / D_cont / ClassIndex`, releasing all compact containers and closing `mmap`; `fit(..., compact=False)` (C API `ag_fit_trainer`) fuses `FlatNode` population directly into the backoff pass and immediately frees build-time arrays, skipping `tot_cs / gamma_cont` and compact/unpack roundtrips. A subsequent `save()` compacts directly from `FlatNode` in place into the standard `ANYGRAM2` layout with zero full-table copy.
 - **Candidate index (`CandidateIndex`)**: Group splits by source. Within each split, `count_pieces` records total and previous occurrences of each piece. Both uncached unigrams and the document cache use `for_distinct` to visit pieces in first-occurrence order. At higher orders `prepare_contexts` precomputes adjacent pairs, proper suffixes and first-step bridge intersections in parallel across candidates. These lookups use the full corpus; each fold applies its own corrections at query time.
 - **Deletion perturbation (`score_delete_words_impl`)**: Shares document-level LOO with scoring. For uncached unigrams, `UnigramDeletion` pools folds by excluded count. If tiny smoothing allows probabilities to reach the floor, it groups unseen types separately by excluded length. Sparse corrections apply only when the source occurs in the query or the excluded document. `DeletionScan::run` scans the other paths by target position. `PrefixReplay::score_prefix` reads the pre-update prefix, `score_right` consumes old windows, and `score_left` opens new windows and predicts each piece with `del_score_step`. Finally `commit` updates the document cache once with the original token.
 - **Exact extension versus backoff**: A split fragment must match in full. `Statistics::walk` calls `next` for each token and stops at the first miss. `edge` returns the destination and continuation count in one lookup. Test them separately: an edge at the corpus boundary can have no left neighbor. A bridge starts with `Cursor::exact` and advances with `extend_exact`; ordinary `advance` can fall back to a shorter suffix.
@@ -193,12 +211,12 @@ An `.agm` file consists of a **64-byte fixed header** followed by **27 length-pr
 
 - `_normalize_order` accepts positive integers $`n \ge 1`$ and `'inf'` (case-insensitive; also accepts `'infinity'`, `math.inf`, `None`), rejecting booleans, non-integer floats, and invalid strings.
 - `__init__` validates finite positive `m_prior` / `eps` and `n_threads >= 1`; `fit()` enforces $`1 \le V \lt 2^{23}`$ and token range bounds; `_pack_docs` accepts nested Python sequences, 2D NumPy arrays, or zero-copy `(flat, lens)` pairs while verifying non-negative lengths and `lens.sum() == len(flat)` before touching C++.
-- `_resolve_query_order` forbids querying a higher order or `'inf'` on a finite-order model while letting `order=None` default to the fitted order; `_normalize_loo` requires a finite number $`\le 1`$ (negative disables LOO, `[0, 1]` sets threshold) while rejecting booleans, non-numeric values, values `> 1`, and LOO on `order=1` models; `_normalize_cache` strictly requires `bool`.
+- `_query` passes the order and two boolean switches to the C interface. Bit 0 of `options` selects `cache` and bit 1 selects `cls`. `_normalize_loo` validates the threshold: negative disables exclusion, `[0, 1]` enables it.
 - Context-manager hooks (`__enter__ / __exit__`) support deterministic cleanup via `with AnyGram.load(...) as lm:`.
 
 ## 7. Theoretical Limits & Bottleneck Profile
 
-To quantify how close the engine sits to information-theoretic and hardware ceilings, we audited all four resource dimensions on Xeon Platinum 8575C (48-thread fit / 32-thread scoring):
+This section breaks down storage, memory, scoring and build costs for the `ANYGRAM1` word index on a Xeon Platinum 8575C (48 threads for fitting, 32 for scoring). When estimating the footprint of the unified model, also account for class blocks 27–38 in Section 5.
 
 ### 7.1 On-Disk Footprint vs. Empirical Shannon Entropy (300M / 50k, 59.4M tokens)
 

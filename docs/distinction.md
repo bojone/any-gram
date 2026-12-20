@@ -16,6 +16,8 @@ KenLM（Heafield, 2011/2013）和 any-gram 都能直接打分。官方 infini-gr
 
 沿用[性能基准](benchmarks.md#1-评测环境与指标口径)的三档开源语料、硬件与 BPB 定义。每档选两套 BytePiece 0.9.3（L2R）词表。每组内各引擎使用相同的 token 流，每篇文档独立打分。
 
+第 3、4 节记录的是 `ANYGRAM1` 词模型与另外两个引擎的同场实测。要比较 `cls` 和 `cache` 对预测的影响，请看[同一模型上的四组对照](benchmarks.md#词类与缓存)。第 5 节介绍当前接口。
+
 - **对比基线**：**KenLM 0.3.0**（`lmplz` + `build_binary`，Modified Kneser-Ney 配 `--discount_fallback`，按官方默认 `KENLM_MAX_ORDER=6` 编译；同时评测 **probing 哈希表**与 **8-bit 量化 array-trie** 两种格式）与 **官方 infini-gram**（无平滑后缀数组索引）。
 
 ## 3. 精度、训练成本与模型体积对比
@@ -215,13 +217,13 @@ KenLM（Heafield, 2011/2013）和 any-gram 都能直接打分。官方 infini-gr
 
 | 维度 | any-gram | KenLM 0.3.0 | 官方 infini-gram |
 | :--- | :--- | :--- | :--- |
-| 安装与依赖 | `pip install any-gram`（仅 `numpy` + C++17） | CMake + Boost + Eigen + zlib/lzma | Rust (`cargo`) 索引器 + C++ 引擎 + pybind11 |
+| 安装与依赖 | [安装说明](guide.md#安装) · 运行时依赖 NumPy，源码构建需要 C++17 | CMake + Boost + Eigen + zlib/lzma | Rust (`cargo`) 索引器 + C++ 引擎 + pybind11 |
 | 训练接口 | Python `AnyGram().fit(docs)` 一行完成 | 命令行 `lmplz` → 文本 ARPA → `build_binary`（Python 接口只读） | Rust 命令行建索引 → C++ 查询引擎 |
 | 数据输入 | 内存 `int32` / `uint32` / NumPy / `memmap` 零拷贝 | 磁盘空格分隔文本 + 大体积 ARPA 中间文件 | 二进制 token 文件 + 磁盘后缀数组 |
 | 多阶支持 | **一次训练，任意阶 $`1 \le n \le \infty`$ 查询** | 每阶需单独训练；超 6 阶需改宏重编译 | 仅无界原始频次 |
 | 平滑 PPL / BPB | 内置 `ppl()` / `bpb()`（精确 $`\log_2`$） | 返回 $`\log_{10}`$ 且默认对 `</s>` 计费，需手动换算 | 不提供（56%～59% 位置概率为 0） |
 | 留一与防污染 | 内置 `loo` 参数（固定全局折扣下的零重训文档级留一 + 近重复自动扣减） | 需重新训练 $`D`$ 次，无内置防污染打分 | 不提供平滑打分 |
-| 模型加载 | `AnyGram.load()`（`mmap` 毫秒级零拷贝） | `kenlm.Model()`（默认 `POPULATE_OR_READ` 预读入内存，C++ 可配 `LAZY` 惰性 `mmap`） | `mmap` 后缀数组 |
+| 模型加载 | `AnyGram.load()` 默认只读映射，加载时并行校验类别数据 | `kenlm.Model()`（默认 `POPULATE_OR_READ` 预读入内存，C++ 可配 `LAZY` 惰性 `mmap`） | `mmap` 后缀数组 |
 
 ## 6. 相关工具
 

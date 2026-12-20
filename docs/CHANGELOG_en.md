@@ -4,7 +4,16 @@
 
 ## [0.1.4] - In Development
 
-**Online document cache** · Predict the next token using words and phrases already seen in the current document. Existing `.agm` files and C interfaces still work without retraining.
+**Upgrading** · A single `fit()` builds the word index for all orders and the class statistics. Both live in one `.agm` file.
+
+- **API:** Pass constructor arguments by keyword. Replace `AnyGram(order=6).fit(docs).score(test)` with `AnyGram().fit(docs).score(test, order=6)`. Queries default to unbounded context.
+- **Existing models:** `load()` requires a complete `ANYGRAM2` file with its lookup directory. From the repository root, run `python tools/convert_v1.py old.agm new.agm` to rebuild from the stored token stream. Legacy unigram-only files require the original corpus. See [Save & Load](guide_en.md#3-save--load).
+
+**Word classes** · The model learns up to 64 classes from distinct bigrams. Scoring, next-token prediction, generation and deletion perturbations accept `cls=True` alongside `cache=True`. Leave-one-out keeps the partition and selected rows fixed and subtracts votes lost with the document at the requested order.
+
+[Examples](guide_en.md#word-classes-cls) · [Derivation](algorithm_en.md#8-word-classes-cls) · [Classes and cache](benchmarks_en.md#word-classes-and-cache)
+
+**Online document cache** · Predict the next token using words and phrases already seen in the current document.
 
 - **Usage:** Scoring, generation, and deletion perturbation accept the boolean `cache` option. It defaults to `False` and can be combined with leave-one-out scoring.
 - **Half-count discounting:** `cache=True` weights local counts using the global backoff mass. With 900 MB each for training and held-out evaluation, unbounded BPB for BytePiece 100k fell from 1.7110 without caching to **1.3519** (1.3803 with the previous cache).

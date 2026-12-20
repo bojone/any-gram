@@ -130,12 +130,12 @@ inline void parallel_dynamic(size_t n, size_t block, int n_threads,
     });
 }
 
-// [1.2] Allocation, mapped arrays and ANYGRAM1 block I/O
+// [1.2] Allocation, mapped arrays and block I/O
 
-constexpr char MAGIC[8] = {'A', 'N', 'Y', 'G', 'R', 'A', 'M', '1'};
+constexpr char MAGIC[8] = {'A', 'N', 'Y', 'G', 'R', 'A', 'M', '2'};
 constexpr size_t HEADER_BYTES = 64;
 
-// In ANYGRAM1 each array starts with a uint64_t element count and ends on an 8-byte boundary.
+// Each .agm array starts with a uint64_t element count and ends on an 8-byte boundary.
 constexpr size_t blob_padding(size_t bytes) { return (8 - bytes % 8) % 8; }
 
 inline void discard_unused_pages(void* data, size_t used, size_t capacity) {
@@ -623,7 +623,7 @@ struct RankBits {
 
     template <typename Pred>
     void build(size_t n, Pred keep, int n_threads) {
-        const size_t nw = (n + 63) / 64, nsb = (nw + 7) / 8;
+        const size_t nw = (n + 63) / 64;
         bits.assign(nw, 0);
         uint64_t* bp = bits.storage.data();
         parallel_for(nw, n_threads, [&](size_t lo, size_t hi, int) {
@@ -635,6 +635,12 @@ struct RankBits {
                 bp[w] = b;
             }
         });
+        index();
+    }
+
+    void index() {
+        const size_t nw = bits.size(), nsb = (nw + 7) / 8;
+        const auto* bp = bits.data();
         rb.assign(nsb + 1, RankBlock{});
         uint64_t acc = 0;
         for (size_t sb = 0; sb < nsb; ++sb) {
@@ -1919,7 +1925,6 @@ struct PrefixCache {
 
 struct ModelBase {
     uint32_t V = 0;
-    int32_t order = 0;  // 0 = infinity; n >= 1 = finite n-gram
     double m_prior = 1e5;
     double eps = 1e-4;
     double D_glob[3] = {0.5, 0.5, 0.5};
@@ -1931,15 +1936,15 @@ struct ModelBase {
     virtual void prepare_top(int32_t q_order, int n_threads) = 0;
     virtual double score_tokens(const uint32_t* tokens, const uint32_t* lens, size_t n_docs,
                                 int32_t order, double loo_threshold, bool use_cache,
-                                int n_threads, double* out_bits) const = 0;
+                                int n_threads, double* out_bits, bool use_cls = false) const = 0;
     virtual int64_t sample(const uint32_t* prefix, size_t prefix_len, size_t max_tokens,
                            int32_t q_order, double temperature, int64_t eos_token, uint64_t seed,
-                           bool use_cache, double* out_probs, uint32_t* out_tokens) const = 0;
+                           bool use_cache, double* out_probs, uint32_t* out_tokens, bool use_cls = false) const = 0;
     virtual int score_delete_words(const uint32_t* tokens, const uint32_t* lens, size_t n_docs,
                                    const uint32_t* cand_w, const uint32_t* split_toks,
                                    const uint32_t* split_offs, size_t n_cands, int32_t q_order,
                                    double loo_threshold, bool use_cache, int n_threads,
-                                   double* out_left, double* out_right, uint64_t* out_counts) = 0;
+                                   double* out_left, double* out_right, uint64_t* out_counts, bool use_cls = false) = 0;
 };
 
 // Flat input offsets exclude separators; training positions include the initial SEP and one per document.
@@ -1998,6 +2003,50 @@ struct SuffixTreeView {
     size_t length, states, boundaries;
 };
 
+// One distinct x.h.y casts one vote for y in row (h, class(x)). Keep just enough
+// positions to recover x after class induction. A first-symbol bucket has a single writer.
+template <class IdxT>
+struct ClassEvidence {
+    static constexpr IdxT leaf = IdxT(1) << (8 * sizeof(IdxT) - 1);
+    struct Witness { IdxT node, pos; };
+    std::vector<std::vector<Witness>> blocks;
+    const double cost;
+    const uint32_t floor;
+
+    // A row with T pooled types earns at most T/e nats. Keep the calibrated
+    // selection budget independent of the number of occupied classes.
+    explicit ClassEvidence(size_t length)
+        : cost(std::log(32.0 * std::max<size_t>(1, length))),
+          floor(uint32_t(std::exp(1.0) * cost) + 1) {}
+
+    template <class PosT, class StateT>
+    void collect(SuffixTreeView<PosT, StateT> tree, int nt) {
+        std::vector<size_t> starts{0};
+        const size_t batch = std::max<size_t>(1, tree.length / (8 * nt));
+        for (size_t b = 1; b < tree.boundaries; ++b) {
+            const size_t end = tree.buckets[b];
+            if (end - starts.back() >= batch || end == tree.length) starts.push_back(end);
+        }
+        std::vector<uint8_t> seen(tree.states);
+        blocks.resize(starts.size() - 1);
+        parallel_dynamic(blocks.size(), 1, nt, [&](size_t lo, size_t hi) {
+            for (size_t j = lo; j < hi; ++j) {
+                auto& out = blocks[j];
+                for (size_t i = starts[j]; i < starts[j + 1]; ++i) {
+                    const IdxT u = IdxT(tree.parent[i]), pos = IdxT(tree.length - 1 - tree.sa[i]);
+                    if (u && tree.occ[u] >= floor && tree.sa[i]) out.push_back({leaf | u, pos});
+                    for (IdxT v = u; v && !seen[v]; v = IdxT(tree.link[v])) {
+                        seen[v] = 1;
+                        const IdxT parent = IdxT(tree.link[v]);
+                        if (parent && tree.occ[parent] >= floor) out.push_back({v, pos});
+                    }
+                }
+                out.shrink_to_fit();
+            }
+        });
+    }
+};
+
 template <typename IdxT, typename PosT = IdxT, typename StateT = IdxT, class Observe = std::nullptr_t>
 ModelBase* fit_impl(const Documents& docs, uint32_t vocab_size, int32_t order,
                     double m_prior, double eps, int n_threads, int verbose,
@@ -2011,24 +2060,17 @@ ModelBase* fit_impl(const Documents& docs, uint32_t vocab_size, int32_t order,
     const size_t N = docs.total(), n_docs = docs.size();
     auto* m = new AnyGramModel<IdxT>();
     m->V = vocab_size;
-    m->order = order;
     m->m_prior = m_prior;
     m->eps = eps;
     m->io_threads = n_threads;
 
-    if (order == 1 || N + n_docs == 0) {
+    if (N + n_docs == 0) {
         m->F.root_trans.assign(vocab_size + 1, 0);
         m->p1.assign(vocab_size, 1.0 / double(vocab_size));
         m->D_cont.assign(1, {0.5, 0.5, 0.5});
         m->prepare_products();
-        if (N == 0) {
-            m->p_emp.assign(vocab_size, 1.0 / double(vocab_size));
-        } else {
-            m->p_emp.assign(vocab_size, 0.0);
-            for (size_t i = 0; i < N; ++i) m->p_emp.mut(docs.tokens[i]) += 1.0;
-            double denom = double(N) + eps * double(vocab_size);
-            for (uint32_t w = 0; w < vocab_size; ++w) m->p_emp.mut(w) = (m->p_emp[w] + eps) / denom;
-        }
+        m->p_emp.assign(vocab_size, 1.0 / double(vocab_size));
+        m->classes.labels.assign(vocab_size, 0);
         m->compact_from(1, n_threads,
                         [](size_t) { return LinkT(-1); }, [](size_t) { return LinkT(0); },
                         [](size_t) { return IdxT(0); }, [](size_t) { return uint32_t(0); },
@@ -2120,11 +2162,11 @@ ModelBase* fit_impl(const Documents& docs, uint32_t vocab_size, int32_t order,
     t_stage = now_sec();
 
     m->estimate_discounts(sa, leaf_parent, st_link, st_len, st_cstar, n_threads);
-    if constexpr (!std::is_null_pointer_v<Observe>) {
-        const SuffixTreeView<PosT, StateT> tree{sa.data(), leaf_parent.data(), st_link.data(),
-                                               st_occ.data(), b_off.data(), M, S_rep, b_off.size()};
-        observe(static_cast<const AnyGramModel<IdxT>*>(m), tree, n_threads);
-    }
+    const SuffixTreeView<PosT, StateT> tree{sa.data(), leaf_parent.data(), st_link.data(),
+                                           st_occ.data(), b_off.data(), M, S_rep, b_off.size()};
+    ClassEvidence<IdxT> evidence(M);
+    evidence.collect(tree, n_threads);
+    if constexpr (!std::is_null_pointer_v<Observe>) observe(static_cast<const AnyGramModel<IdxT>*>(m), tree, n_threads);
     // Release SA and leaf_parent immediately before allocating corpus/FlatNodes.
     BigVec<PosT>().swap(sa);
     BigVec<StateT>().swap(leaf_parent);
@@ -2237,6 +2279,16 @@ ModelBase* fit_impl(const Documents& docs, uint32_t vocab_size, int32_t order,
             [&](size_t v) -> IdxT { return static_cast<IdxT>(static_cast<uint64_t>(st_ehd[v])); });
         log_stage(verbose, "Compact index", t_stage);
     }
+    t_stage = now_sec();
+    BigVec<PosT>().swap(st_occ); BigVec<PosT>().swap(st_len); BigVec<PosT>().swap(st_tot);
+    BigVec<StateT>().swap(st_link); BigVec<EdgeT>().swap(st_ehd);
+    BigVec<uint32_t>().swap(st_cstar); BigVec<double>().swap(st_gam);
+    if (!m->build_classes(evidence, n_threads)) {
+        if (out_overflow) *out_overflow = true;
+        delete m;
+        return nullptr;
+    }
+    log_stage(verbose, "Class index", t_stage);
     return m;
 }
 
@@ -2649,6 +2701,7 @@ struct AnyGramModel : ModelBase {
         gamma_idx.release(); gamma_vals.release();
         corpus16.own(); corpus32.own();
         p_emp.own(); p1.own(); D_cont.own();
+        classes.own();
         mmap.close();
     }
 
@@ -2731,7 +2784,7 @@ struct AnyGramModel : ModelBase {
         const uint32_t flags = sizeof(IdxT) == 8 ? 1U : 0U, reserved = 0;
         put(MAGIC, 8);
         put(&V, sizeof(V));
-        put(&order, sizeof(order));
+        put(&classes.groups, sizeof(classes.groups));
         put(&m_prior, sizeof(m_prior));
         put(&eps, sizeof(eps));
         put(D_glob, sizeof(D_glob));
@@ -2747,7 +2800,7 @@ struct AnyGramModel : ModelBase {
             static_cast<uint8_t>(root32.active_ptr() ? 4 : sizeof(IdxT)),
             static_cast<uint8_t>(edge6.active_ptr() ? 6 : 8),
             static_cast<uint8_t>(V < 65535 ? 2 : 4),
-            0, 0, 0, 0
+            1, 0, 0, 0  // Local class directory (edge ranges, root hints and member counts).
         };
         Vec<uint8_t> layout;
         layout.assign(lay, lay + 8);
@@ -2763,7 +2816,12 @@ struct AnyGramModel : ModelBase {
             as_blob(tot_cs_c.main), as_blob(tot_cs_c.ov_idx), as_blob(tot_cs_c.ov_val),
             as_blob(gamma_idx.bits), as_blob(gamma_idx.rb), as_blob(gamma_vals),
             lay[3] == 2 ? as_blob(corpus16) : as_blob(corpus32),
-            as_blob(p_emp), as_blob(p1), as_blob(D_cont)
+            as_blob(p_emp), as_blob(p1), as_blob(D_cont),
+            as_blob(classes.labels), as_blob(classes.bottom.small), as_blob(classes.bottom.large),
+            as_blob(classes.ids), as_blob(classes.states), as_blob(classes.rows),
+            as_blob(classes.slots.small), as_blob(classes.slots.large), as_blob(classes.pool),
+            as_blob(classes.ranges), as_blob(classes.hints),
+            {K, reinterpret_cast<const char*>(classes.members.data()), K * sizeof(uint32_t)}
         };
         return write_blobs_parallel(path, hdr, sizeof(hdr), blobs, io_threads);
     }
@@ -2787,17 +2845,23 @@ struct AnyGramModel : ModelBase {
         const char* end = mmap.addr + mmap.size;
         if (static_cast<size_t>(end - cur) < HEADER_BYTES + 16) return false;
         auto take = [&](void* dst, size_t n) { std::memcpy(dst, cur, n); cur += n; };
+        if (std::memcmp(cur, MAGIC, 8)) return false;
         cur += 8;
         take(&V, sizeof(V));
-        take(&order, sizeof(order));
+        take(&classes.groups, sizeof(classes.groups));
+        if (!classes.groups || classes.groups > K) return false;
         take(&m_prior, sizeof(m_prior));
         take(&eps, sizeof(eps));
         take(D_glob, sizeof(D_glob));
-        cur += 8;
-        if (V == 0 || V >= (1U << 23) || order < 0 || !(m_prior > 0) || !(eps > 0)) return false;
+        uint32_t flags, reserved;
+        take(&flags, sizeof(flags));
+        take(&reserved, sizeof(reserved));
+        if (flags != (sizeof(IdxT) == 8 ? 1U : 0U) || reserved || V == 0 || V >= (1U << 23) ||
+            !(m_prior > 0) || !std::isfinite(m_prior) || !(eps > 0) || !std::isfinite(eps)) return false;
         Vec<uint8_t> layout;
-        if (!layout.map(cur, end) || layout.size() < 8 || end - cur < 8) return false;
+        if (!layout.map(cur, end) || layout.size() != 8 || end - cur < 8) return false;
         const uint8_t* lay = layout.data();
+        if (lay[4] != 1 || lay[5] || lay[6] || lay[7]) return false;
         uint64_t S = 0;
         std::memcpy(&S, cur, 8);
         if (S == 0 || !map_slim(F.link, link32, cur, end, lay[0], S) ||
@@ -2808,7 +2872,8 @@ struct AnyGramModel : ModelBase {
         n_states = S;
         if (!csr.blk_off.map(cur, end) || csr.blk_off.size() != (S >> 8) + 1 ||
             !csr.local.map(cur, end) || csr.local.size() != S + 1 ||
-            !csr.heavy_blk.map(cur, end) || !csr.heavy_off.map(cur, end))
+            !csr.heavy_blk.map(cur, end) || csr.heavy_blk.size() != (csr.blk_off.size() + 63) / 64 ||
+            !csr.heavy_off.map(cur, end))
             return false;
         size_t n_heavy = 0;
         for (size_t i = 0; i < csr.heavy_blk.size(); ++i) n_heavy += popcnt64(csr.heavy_blk[i]);
@@ -2818,6 +2883,7 @@ struct AnyGramModel : ModelBase {
         } else if (lay[2] != 8 || !F.edge_td.map(cur, end)) {
             return false;
         }
+        if (csr.offset(S) != (lay[2] == 6 ? edge6.size() / 6 : F.edge_td.size())) return false;
         if (!map_sparse(cstar_c, cur, end, S) || !map_sparse(tot_cs_c, cur, end, S) ||
             !gamma_idx.map(cur, end, S) || !gamma_vals.map(cur, end) ||
             gamma_vals.size() != gamma_idx.count())
@@ -2831,8 +2897,11 @@ struct AnyGramModel : ModelBase {
         } else {
             return false;
         }
+        if (corpus_len > (1ULL << 40) || S > (1ULL << 40)) return false;
+        const View<true> vw(*this);
+        for (size_t w = 0; w <= V; ++w) if (vw.root(w) >= S + corpus_len) return false;
         if (!p_emp.map(cur, end) || p_emp.size() != V || !p1.map(cur, end) || p1.size() != V ||
-            !D_cont.map(cur, end) || D_cont.empty() || cur != end)
+            !D_cont.map(cur, end) || D_cont.empty())
             return false;
         for (size_t k = 0; k < D_cont.size(); ++k) {
             const auto& d = D_cont[k];
@@ -2843,6 +2912,566 @@ struct AnyGramModel : ModelBase {
         if (!std::equal(tail.begin(), tail.end(), D_glob)) return false;
         prepare_products();
         top_order = -1;
+        return classes.load(vw, cur, end, io_threads);
+    }
+
+    // [5.7] Class induction. Each distinct bigram has unit weight, as in a KN continuation.
+    // Move a word to maximize I(class(left); right) with the right vocabulary intact.
+    static constexpr unsigned K = 64;
+    using Evidence = ClassEvidence<IdxT>;
+
+    struct ClassTotals { IdxT total, support; };
+    struct Votes {
+        uint64_t total, support;
+        uint32_t count;
+
+        // Each distinct follower consumes one vote for discovery. Only repeated votes
+        // transfer mass from the word model to the half-discounted class row.
+        Affine posterior() const {
+            if (total == support) return {};
+            const double evidence = double(total - support);
+            const double mass = CacheMix::mass(count) * (evidence / (total - CacheMix::discount * support));
+            return {mass / total, double(support) / total};
+        }
+    };
+
+    template <bool Compact, class Emit>
+    static void successors(const View<Compact>& vw, IdxT v, Emit emit) {
+        if (!v) return;
+        if (v >= vw.S_rep) {
+            const size_t pos = size_t(v) - vw.S_rep + 1;
+            if (pos < vw.m.corpus_len && vw.corpus_at(pos) < vw.m.V) emit(vw.corpus_at(pos));
+            return;
+        }
+        for (size_t e = vw.eoff(v), end = vw.non_sep_end(v); e < end; ++e) emit(vw.etok(e));
+    }
+
+    template <bool Compact>
+    static unsigned partition(const View<Compact>& vw, Vec<uint8_t>& labels) {
+        const uint32_t V = vw.m.V;
+        labels.assign(V, 0);
+        std::vector<uint32_t> words, degree(V);
+        for (uint32_t w = 0; w < V; ++w) {
+            const IdxT v = vw.root(w);
+            if (v && v < vw.S_rep) degree[w] = vw.deg_non_sep(v);
+            else successors(vw, v, [&](uint32_t) { ++degree[w]; });
+            if (degree[w]) words.push_back(w);
+        }
+        if (words.empty()) return 1;
+        std::sort(words.begin(), words.end(), [&](auto a, auto b) {
+            return degree[a] != degree[b] ? degree[a] > degree[b] : a < b;
+        });
+        const unsigned cap = std::min(K, unsigned(words.size()));
+        auto phi = [](uint64_t n) { return n ? double(n) * std::log(double(n)) : 0.; };
+        std::vector<double> gain(words.size() + 1);
+        for (size_t i = 0; i < gain.size(); ++i) gain[i] = phi(i + 1) - phi(i);
+        struct alignas(64) Follower { double add[K]; uint32_t count[K]; };
+        // For sparse token IDs do not allocate 64 counters per unused ID.
+        std::vector<uint32_t> dense;
+        size_t size = V;
+        if (V > vw.m.corpus_len) {
+            dense.resize(V);
+            size = 0;
+            for (size_t w = 0; w < V; ++w) if (vw.root(w)) dense[w] = uint32_t(size++);
+        }
+        std::vector<Follower> rows(size);
+        auto follower = [&](uint32_t y) -> Follower& { return rows[dense.empty() ? y : dense[y]]; };
+        std::array<uint64_t, K> totals{};
+        for (unsigned pass = 0; pass < 2; ++pass) {
+            for (unsigned i = 0; i < words.size(); ++i) {
+                const uint32_t w = words[i], old = labels[w];
+                const IdxT v = vw.root(w);
+                unsigned best = i;
+                if (pass || i >= cap) {
+                    std::array<double, K> delta{};
+                    double stay = 0.;
+#if defined(__GNUC__) || defined(__clang__)
+                    size_t next = 8;
+                    const size_t start = degree[w] > next ? vw.eoff(v) : 0;
+#endif
+                    successors(vw, v, [&](uint32_t y) {
+#if defined(__GNUC__) || defined(__clang__)
+                        if (next < degree[w]) {
+                            const auto& future = follower(vw.etok(start + next++));
+                            for (unsigned g = 0; g < K; g += 8) __builtin_prefetch(future.add + g);
+                            if (pass) __builtin_prefetch(&future.count[old]);
+                        }
+#endif
+                        const auto& row = follower(y);
+                        if (pass) stay += gain[row.count[old] - 1];
+                        for (unsigned g = 0; g < K; ++g) delta[g] += row.add[g];
+                    });
+                    // In the second pass evaluate the old class with w removed.
+                    if (pass) delta[old] = stay;
+                    for (unsigned g = 0; g < cap; ++g) {
+                        const auto n = totals[g] - (pass && g == old ? degree[w] : 0);
+                        delta[g] -= phi(n + degree[w]) - phi(n);
+                    }
+                    best = unsigned(std::max_element(delta.begin(), delta.begin() + cap) - delta.begin());
+                }
+                if (pass && best == old) continue;
+                if (pass) totals[old] -= degree[w];
+                totals[best] += degree[w];
+                labels.mut(w) = uint8_t(best);
+                successors(vw, v, [&](uint32_t y) {
+                    auto& row = follower(y);
+                    if (pass) row.add[old] = gain[--row.count[old]];
+                    row.add[best] = gain[++row.count[best]];
+                });
+            }
+        }
+        std::array<uint8_t, K> used{};
+        for (auto g : labels.storage) used[g] = 1;
+        unsigned groups = 0;
+        for (auto& id : used) if (id) id = uint8_t(groups++);
+        for (auto& g : labels.storage) g = used[g];
+        return groups;
+    }
+
+    // [5.8] Class columns. Only the active states and the exceptional values need rank indexes.
+    template <class T>
+    struct ByteTable {
+        Vec<uint8_t> small;
+        Vec<T> large;
+        RankBits escaped;
+
+        T operator[](size_t i) const { return small[i] == 255 ? large[escaped.rank(i)] : small[i]; }
+        void index(int nt) {
+            escaped.build(small.size(), [&](size_t i) { return small[i] == 255; }, nt);
+        }
+        void pack(const std::vector<T>& values, int nt) {
+            small.resize(values.size());
+            parallel_for(values.size(), nt, [&](size_t lo, size_t hi, int) {
+                for (size_t i = lo; i < hi; ++i) small.mut(i) = uint8_t(std::min<T>(255, values[i]));
+            });
+            index(nt);
+            large.resize(escaped.count());
+            parallel_for(escaped.bits.size(), nt, [&](size_t lo, size_t hi, int) {
+                for (size_t w = lo; w < hi; ++w) {
+                    size_t p = escaped.word_pos(w);
+                    for (auto b = escaped.bits[w]; b; b &= b - 1) large.mut(p++) = values[w * 64 + ctz64(b)];
+                }
+            });
+        }
+        bool map(const char*& cur, const char* end, int nt) {
+            if (!small.map(cur, end) || !large.map(cur, end)) return false;
+            index(nt);
+            return large.size() == escaped.count();
+        }
+        void own() { small.own(); large.own(); }
+    };
+
+    struct ClassIndex {
+        static constexpr IdxT multi = IdxT(1) << (sizeof(IdxT) * 8 - 1);
+        static constexpr IdxT wide = multi >> 1;
+        struct State { uint64_t mask; IdxT first, bias; };
+        static_assert(sizeof(State) == 8 + 2 * sizeof(IdxT));
+        Vec<uint8_t> labels;
+        ByteTable<uint32_t> bottom;
+        Vec<IdxT> ids;
+        Vec<State> states;
+        Vec<ClassTotals> rows;
+        ByteTable<IdxT> slots;
+        Vec<uint32_t> pool;
+
+        // These compact projections keep opening the class index local: inspecting
+        // even a single word edge per selected state faults in widely scattered pages.
+        struct Range { IdxT begin, end; };
+        struct Hint { IdxT index, total; double gamma; };
+        static_assert(sizeof(Hint) == 8 + 2 * sizeof(IdxT));
+        Vec<Range> ranges;
+        Vec<Hint> hints;
+        std::array<uint32_t, K> members{};
+        uint32_t groups = 1;
+        std::array<ClassTotals, K> roots{};
+        std::vector<Affine> root_mix;
+
+        // Only occupied 256-state pages need a second-level bitmap.
+        struct Active {
+            RankBits pages, states;
+            size_t local(size_t v) const { return 256 * pages.rank(v >> 8) + (v & 255); }
+            bool contains(size_t v) const { return pages.contains(v >> 8) && states.contains(local(v)); }
+            size_t rank(size_t v) const { return states.rank(local(v)); }
+        } active;
+
+        void index_states(size_t n) {
+            auto& pages = active.pages;
+            auto& bits = active.states;
+            pages.bits.assign((n + 16383) / 16384, 0);
+            for (size_t i = 0; i < ids.size(); ++i) pages.bits.mut(ids[i] >> 14) |= 1ULL << ((ids[i] >> 8) & 63);
+            pages.index();
+            bits.bits.assign(pages.count() * 4, 0);
+            for (size_t i = 0; i < ids.size(); ++i) {
+                const size_t v = active.local(ids[i]);
+                bits.bits.mut(v >> 6) |= 1ULL << (v & 63);
+            }
+            bits.index();
+        }
+        bool enabled() const { return groups > 1 && groups < labels.size(); }
+        static size_t offset(uint64_t mask, uint64_t bit) { return popcnt64(mask & (bit - 1)); }
+        const ClassTotals& row(const State& s, uint64_t bit) const {
+            return rows[s.first + offset(s.mask, bit)];
+        }
+        uint32_t count(size_t id, unsigned g, size_t edge) const {
+            const auto span = ranges[id];
+            if (edge < span.begin || edge >= span.end) return 0;
+            const IdxT code = slots[IdxT(states[id].bias + edge)];
+            if (!code) return 0;
+            if (!(code & multi)) return (code - 1) % K == g ? uint32_t(1 + (code - 1) / K) : 0;
+            const auto* block = pool.data() + (code & (wide - 1));
+            const uint64_t mask = block[0] | (uint64_t(block[1]) << 32), bit = 1ULL << g;
+            if (!(mask & bit)) return 0;
+            const size_t j = offset(mask, bit);
+            return code & wide ? block[2 + j] : (block[2 + j / 4] >> (8 * (j % 4))) & 255;
+        }
+
+        void prepare_roots(size_t V, int nt) {
+            root_mix.resize(groups * 256);
+            parallel_for(groups, nt, [&](size_t lo, size_t hi, int) {
+                for (size_t g = lo; g < hi; ++g) {
+                    auto& r = roots[g];
+                    for (size_t w = 0; w < V; ++w) {
+                        const auto c = bottom[g * V + w];
+                        r.total += c;
+                        r.support += c != 0;
+                    }
+                    for (unsigned c = 0; c < 256; ++c)
+                        root_mix[256 * g + c] = Votes{r.total, r.support, c}.posterior();
+                }
+            });
+        }
+
+        template <bool Compact>
+        void directory(const View<Compact>& vw) {
+            const size_t V = vw.m.V;
+            ranges.resize(ids.size());
+            for (size_t j = 0; j < ids.size(); ++j) {
+                const auto v = ids[j];
+                ranges.mut(j) = {IdxT(vw.eoff(v)), IdxT(vw.non_sep_end(v))};
+            }
+            hints.resize(V);
+            for (size_t w = 0; w < V; ++w) {
+                const auto v = vw.root(w);
+                auto& hint = hints.mut(w);
+                hint = {IdxT(-1), 0, 1.};
+                if (!v) continue;
+                if (v < vw.S_rep) {
+                    if (active.contains(v)) hint.index = IdxT(active.rank(v));
+                    hint.total = vw.tot_cs(v);
+                    if (hint.total) hint.gamma = vw.gamma(v, hint.total, vw.m.discounts_at(2));
+                    members[labels[w]] += vw.eff_count(v) > 0;
+                } else if (v - vw.S_rep + 1 < vw.m.corpus_len) {
+                    members[labels[w]] += vw.corpus_at(v - vw.S_rep + 1) < V;
+                }
+            }
+        }
+
+        // A contiguous run of states consumes contiguous slices of all three
+        // arrays. One rank lookup starts its overflow stream; adjacent runs must
+        // meet exactly in the multi-class count pool, even across empty runs.
+        bool valid_columns(uint32_t V, int nt) const {
+            struct Slice { size_t first = 0, end = 0; bool valid = false; };
+            constexpr size_t batch = 32;
+            std::vector<Slice> slices((states.size() + batch - 1) / batch);
+            nt = worker_count(1 + slots.small.size() / 65536, nt);
+            parallel_dynamic(slices.size(), 1, nt, [&](size_t lo, size_t hi) {
+                for (size_t b = lo; b < hi; ++b) {
+                    const size_t begin = b * batch, end = std::min(begin + batch, states.size());
+                    auto& slice = slices[b];
+                    size_t e = IdxT(states[begin].bias + ranges[begin].begin);
+                    size_t spill = slots.escaped.rank(e);
+                    for (size_t j = begin; j < end; ++j) {
+                        const size_t last = e + (ranges[j].end - ranges[j].begin);
+                        const auto allowed = states[j].mask;
+                        for (; e < last; ++e) {
+                            const auto byte = slots.small[e];
+                            if (!byte) continue;
+                            const IdxT code = byte == 255 ? slots.large[spill++] : byte;
+                            if (!(code & multi)) {
+                                if (!(allowed & (1ULL << ((code - 1) % K))) || (code - 1) / K >= V) return;
+                                continue;
+                            }
+                            const size_t p = code & (wide - 1);
+                            if (p + 2 > pool.size() || (slice.end && p != slice.end)) return;
+                            if (!slice.end) slice.first = p;
+                            const uint64_t mask = pool[p] | (uint64_t(pool[p + 1]) << 32);
+                            const auto n = popcnt64(mask);
+                            if ((mask & ~allowed) || n < 2) return;
+                            slice.end = p + 2 + ((code & wide) ? n : (n + 3) / 4);
+                        }
+                    }
+                    slice.valid = true;
+                }
+            });
+            size_t next = 0;
+            for (const auto& slice : slices) {
+                if (!slice.valid) return false;
+                if (!slice.end) continue;
+                if (slice.first != next) return false;
+                next = slice.end;
+            }
+            return next == pool.size();
+        }
+
+        bool load(const View<true>& vw, const char* cur, const char* end, int nt) {
+            const uint32_t V = vw.m.V;
+            Vec<uint32_t> counts;
+            if (!labels.map(cur, end) || labels.size() != V || groups > V ||
+                !bottom.map(cur, end, nt) || bottom.small.size() != (enabled() ? size_t(groups) * V : 0) ||
+                !ids.map(cur, end) || !states.map(cur, end) || states.size() != ids.size() ||
+                !rows.map(cur, end) || !slots.map(cur, end, nt) || !pool.map(cur, end) ||
+                !ranges.map(cur, end) || ranges.size() != ids.size() ||
+                !hints.map(cur, end) || hints.size() != (enabled() ? V : 0) ||
+                !counts.map(cur, end) || counts.size() != K || cur != end) return false;
+            std::copy_n(counts.data(), K, members.begin());
+            uint64_t used = 0;
+            for (size_t w = 0; w < V; ++w) {
+                if (labels[w] >= groups) return false;
+                used |= 1ULL << labels[w];
+            }
+            if (popcnt64(used) != groups || (!enabled() && !ids.empty())) return false;
+            for (size_t j = 0; j < ids.size(); ++j)
+                if (!ids[j] || ids[j] >= vw.S_rep || (j && ids[j] <= ids[j - 1])) return false;
+            index_states(vw.S_rep);
+            const auto edge_count = vw.eoff(vw.S_rep);
+            size_t nrows = 0, edges = 0;
+            for (size_t j = 0; j < ids.size(); ++j) {
+                const auto range = ranges[j];
+                const auto& s = states[j];
+                if (range.begin >= range.end || range.end > edge_count || range.end - range.begin > V ||
+                    (j && range.begin < ranges[j - 1].end) || !s.mask || (s.mask & ~used) ||
+                    s.first != nrows || IdxT(s.bias + range.begin) != edges) return false;
+                nrows += popcnt64(s.mask);
+                if (nrows > rows.size()) return false;
+                for (size_t i = s.first; i < nrows; ++i) {
+                    if (!rows[i].support || rows[i].support > V || rows[i].total <= rows[i].support) return false;
+                }
+                edges += range.end - range.begin;
+            }
+            if (nrows != rows.size() || edges != slots.small.size() || !valid_columns(V, nt)) return false;
+            if (enabled()) {
+                for (size_t w = 0; w < V; ++w) {
+                    const auto& hint = hints[w];
+                    if ((hint.index != IdxT(-1) && (hint.index >= ids.size() || ids[hint.index] != vw.root(w))) ||
+                        !(hint.gamma >= 0. && hint.gamma <= 1.)) return false;
+                }
+                for (auto n : members) if (n > V) return false;
+                prepare_roots(V, nt);
+            }
+            return true;
+        }
+
+        void own() {
+            labels.own(); bottom.own(); ids.own(); states.own(); rows.own(); slots.own(); pool.own();
+            ranges.own(); hints.own();
+        }
+    } classes;
+
+    // For h fixed, a ticket (g,y) represents one distinct type x.h.y with class(x)=g.
+    // The pooled prior excludes the held-out type. Ignore y if it has no remaining vote.
+    static constexpr unsigned class_shift = 23;
+    static constexpr uint32_t token_mask = (1u << class_shift) - 1;
+    struct ClassWork {
+        std::vector<uint32_t> pooled;
+        struct Cell { uint32_t y, g, count; };
+        std::vector<Cell> cells;
+        std::vector<ClassTotals> rows;
+
+        uint64_t select(uint32_t* first, uint32_t* end, double cost) {
+            std::sort(first, end);
+            while (end != first && end[-1] == UINT32_MAX) --end;
+            cells.clear(); rows.clear();
+            for (auto p = first; p < end; ++p) ++pooled[*p & token_mask];
+            uint64_t mask = 0;
+            for (auto p = first; p < end;) {
+                const size_t start = cells.size();
+                const auto* begin = p;
+                const auto g = *p >> class_shift;
+                do {
+                    const auto key = *p;
+                    const auto* from = p++;
+                    while (p < end && *p == key) ++p;
+                    cells.push_back({key & token_mask, g, uint32_t(p - from)});
+                } while (p < end && *p >> class_shift == g);
+                const IdxT z = IdxT(p - begin), u = IdxT(cells.size() - start);
+                double gain = 0.;
+                if (z > u) {
+                    const double n = double(z - 1), keep = u / n;
+                    const double scale = (1. - keep) * (end - first - 1) / (n - .5 * u);
+                    for (size_t j = start; j < cells.size(); ++j) {
+                        const auto c = cells[j].count, r = pooled[cells[j].y];
+                        if (c == 1) {
+                            if (r > 1) gain += std::log((u - 1) / n);
+                        } else if (n > u) gain += c * std::log(keep + scale * (c - 1.5) / (r - 1));
+                    }
+                }
+                if (gain <= cost) cells.resize(start);
+                else {
+                    mask |= 1ULL << g;
+                    rows.push_back({z, u});
+                }
+            }
+            for (auto p = first; p < end; ++p) pooled[*p & token_mask] = 0;
+            return mask;
+        }
+    };
+
+    template <bool Compact>
+    bool collect_class_rows(const View<Compact>& vw, Evidence& evidence, int nt) {
+        RankBits candidates;
+        candidates.build(n_states, [&](size_t v) { return v && vw.tot_cs(v) >= evidence.floor; }, nt);
+        const size_t nr = candidates.count();
+        std::vector<IdxT> ids;
+        std::vector<size_t> start{0};
+        for (size_t i = 0; i < candidates.bits.size(); ++i) {
+            for (auto b = candidates.bits[i]; b; b &= b - 1) {
+                const IdxT v = IdxT(64 * i + ctz64(b));
+                ids.push_back(v);
+                start.push_back(start.back() + vw.tot_cs(v));
+            }
+        }
+        std::vector<uint32_t> tickets(start.back(), UINT32_MAX);
+        auto tail = start;
+        std::atomic<bool> valid{true};
+        parallel_dynamic(evidence.blocks.size(), 1, nt, [&](size_t lo, size_t hi) {
+            for (size_t j = lo; j < hi; ++j) {
+                for (auto [node, pos] : evidence.blocks[j]) {
+                    const bool unique = (node & Evidence::leaf) != 0;
+                    const IdxT u = unique ? node ^ Evidence::leaf : IdxT(vw.link(node));
+                    if (!candidates.contains(u) || pos < IdxT(vw.len(u))) continue;
+                    const auto x = vw.corpus_at(pos - vw.len(u));
+                    if (x == V) continue;
+                    const uint32_t key = uint32_t(classes.labels[x]) << class_shift;
+                    const size_t r = candidates.rank(u);
+                    auto vote = [&](uint32_t y) {
+                        if (tail[r] < start[r + 1]) tickets[tail[r]++] = key | y;
+                        else valid.store(false, std::memory_order_relaxed);
+                    };
+                    if (!unique) successors(vw, node, vote);
+                    else if (vw.corpus_at(pos + 1) < V) vote(vw.corpus_at(pos + 1));
+                }
+                evidence.blocks[j].clear();
+                evidence.blocks[j].shrink_to_fit();
+            }
+        });
+
+        if (!valid.load()) return false;
+
+        // Each batch emits its own ordered slice. Prefix sums in the final concatenation
+        // make both the column offsets and the file bytes independent of scheduling.
+        struct Batch {
+            std::vector<IdxT> ids, codes;
+            std::vector<typename ClassIndex::State> states;
+            std::vector<ClassTotals> rows;
+            std::vector<uint32_t> pool;
+        };
+        constexpr size_t batch = 64;
+        std::vector<Batch> chunks((nr + batch - 1) / batch);
+        parallel_for(chunks.size(), nt, [&](size_t lo, size_t hi, int) {
+            ClassWork work;
+            work.pooled.resize(V);
+            std::vector<uint32_t> ordinal(V);
+            std::vector<uint64_t> masks;
+            std::vector<uint8_t> width;
+            for (size_t j = lo; j < hi; ++j) {
+                auto& out = chunks[j];
+                for (size_t i = j * batch; i < std::min(nr, j * batch + batch); ++i) {
+                    const uint64_t mask = work.select(tickets.data() + start[i], tickets.data() + tail[i], evidence.cost);
+                    if (!mask) continue;
+                    const auto v = ids[i];
+                    const size_t begin = vw.eoff(v), degree = vw.deg_non_sep(v), base = out.codes.size();
+                    out.ids.push_back(v);
+                    out.states.push_back({mask, IdxT(out.rows.size()), IdxT(base - begin)});
+                    out.rows.insert(out.rows.end(), work.rows.begin(), work.rows.end());
+                    out.codes.resize(base + degree);
+                    masks.assign(degree, 0);
+                    width.assign(degree, 0);
+                    for (uint32_t e = 0; e < degree; ++e) ordinal[vw.etok(begin + e)] = e;
+                    for (auto cell : work.cells) {
+                        const auto e = ordinal[cell.y];
+                        masks[e] |= 1ULL << cell.g;
+                        if (cell.count > 255) width[e] = 1;
+                    }
+                    // A single class fits directly in the edge code. Several classes share
+                    // a 64-bit mask and a vector of byte or full-width counts in mask order.
+                    for (size_t e = 0; e < degree; ++e) {
+                        const uint64_t bits = masks[e];
+                        if (!(bits & (bits - 1))) continue;
+                        const auto n = popcnt64(bits);
+                        if (out.pool.size() >= ClassIndex::wide) {
+                            valid.store(false, std::memory_order_relaxed);
+                            return;
+                        }
+                        out.codes[base + e] = ClassIndex::multi | (width[e] ? ClassIndex::wide : 0) | IdxT(out.pool.size());
+                        out.pool.push_back(uint32_t(bits));
+                        out.pool.push_back(uint32_t(bits >> 32));
+                        out.pool.resize(out.pool.size() + (width[e] ? n : (n + 3) / 4));
+                    }
+                    for (auto cell : work.cells) {
+                        const auto e = ordinal[cell.y];
+                        auto& code = out.codes[base + e];
+                        if (!(code & ClassIndex::multi)) code = 1 + (cell.count - 1) * K + cell.g;
+                        else {
+                            const auto p = (code & (ClassIndex::wide - 1)) + 2;
+                            const auto k = ClassIndex::offset(masks[e], 1ULL << cell.g);
+                            if (width[e]) out.pool[p + k] = cell.count;
+                            else out.pool[p + k / 4] |= cell.count << (8 * (k % 4));
+                        }
+                    }
+                }
+            }
+        });
+        if (!valid.load()) return false;
+        std::vector<IdxT> codes;
+        size_t n_codes = 0, n_pool = 0, n_rows = 0;
+        for (const auto& b : chunks) {
+            n_codes += b.codes.size();
+            n_pool += b.pool.size();
+            n_rows += b.rows.size();
+        }
+        if (n_pool > ClassIndex::wide || n_rows > std::numeric_limits<IdxT>::max()) return false;
+        codes.reserve(n_codes);
+        classes.pool.storage.reserve(n_pool);
+        classes.rows.storage.reserve(n_rows);
+        for (auto& b : chunks) {
+            for (auto& state : b.states) {
+                state.first += IdxT(classes.rows.size());
+                state.bias += IdxT(codes.size());
+            }
+            for (auto& code : b.codes) if (code & ClassIndex::multi) code += IdxT(classes.pool.size());
+            auto append = [](auto& dest, const auto& source) { dest.insert(dest.end(), source.begin(), source.end()); };
+            append(classes.ids.storage, b.ids);
+            append(classes.states.storage, b.states);
+            append(classes.rows.storage, b.rows);
+            append(codes, b.codes);
+            append(classes.pool.storage, b.pool);
+            b = {};
+        }
+        classes.slots.pack(codes, nt);
+        classes.index_states(n_states);
+        return true;
+    }
+
+    bool build_classes(Evidence& evidence, int nt) {
+        if (csr.local.active_ptr()) return build_classes(View<true>(*this), evidence, nt);
+        return build_classes(View<false>(*this), evidence, nt);
+    }
+
+    template <bool Compact>
+    bool build_classes(const View<Compact>& vw, Evidence& evidence, int nt) {
+        classes.groups = partition(vw, classes.labels);
+        if (!classes.enabled()) return true;
+        {
+            std::vector<uint32_t> counts(size_t(classes.groups) * V);
+            for (uint32_t x = 0; x < V; ++x) {
+                const size_t base = size_t(classes.labels[x]) * V;
+                successors(vw, vw.root(x), [&](uint32_t y) { ++counts[base + y]; });
+            }
+            classes.bottom.pack(counts, nt);
+        }
+        if (!collect_class_rows(vw, evidence, nt)) return false;
+        classes.directory(vw);
+        classes.prepare_roots(V, nt);
         return true;
     }
 
@@ -2885,6 +3514,13 @@ struct AnyGramModel : ModelBase {
         mutable std::vector<Change> changes;
         std::vector<ExclEdge> edges;
         std::vector<uint32_t> parent, indeg, queue;
+
+        // A suffix ends at the same position as its child. One witness per node
+        // therefore suffices to recover x for every shortest history x.h -> h.
+        struct UniqueType { IdxT context; uint32_t left, right; };
+        uint32_t class_depth = 0;
+        std::vector<uint32_t> witness;
+        std::vector<UniqueType> unique;
         size_t e_beg = 0, e_end = 0;
         uint32_t excl_len = 0;
         uint64_t lost_c1 = 0, lost_vocab = 0;
@@ -2893,6 +3529,7 @@ struct AnyGramModel : ModelBase {
             node_idx.clear(); nodes.clear(); node_keys.clear();
             uni_cnt.clear(); uni_cs_loo.clear(); edges.clear(); changes.clear();
             parent.clear(); indeg.clear(); queue.clear();
+            witness.clear(); unique.clear();
             e_beg = beg; e_end = end; excl_len = Le; lost_c1 = lost_vocab = 0;
         }
         inline ExclNode* find_node(IdxT k) { uint32_t v = node_idx.get(k); return v ? &nodes[v - 1] : nullptr; }
@@ -3407,12 +4044,16 @@ struct AnyGramModel : ModelBase {
             if (!rv) { last_vi = UINT32_MAX; continue; }
             uint32_t vi = ex.get_node(rv);
             last_vi = vi;
+            if (ex.class_depth && vi == ex.witness.size()) ex.witness.push_back(i);
             ExclNode& nd = ex.nodes[vi];
             if (i >= leaf_from && st.l_rep == i + 1 && static_cast<uint32_t>(vw.len(rv)) == i + 1)
                 nd.d_cstar += 1;
             if (st.in_leaf && st.l > st.l_rep && st.l_rep >= 1 && i >= st.l_rep &&
-                static_cast<uint32_t>(vw.len(rv)) == st.l_rep && ex.is_excl_leaf(st.leaf_pos))
+                static_cast<uint32_t>(vw.len(rv)) == st.l_rep && ex.is_excl_leaf(st.leaf_pos)) {
                 nd.d_cstar += 1;
+                if (st.l_rep <= ex.class_depth && i + 1 < Le && classes.active.contains(rv))
+                    ex.unique.push_back({rv, excl[i - st.l_rep], excl[i + 1]});
+            }
             nd.occ_e += 1;
             if (i + 1 < Le) ex.add_next(nd, excl[i + 1]);
         }
@@ -3424,7 +4065,11 @@ struct AnyGramModel : ModelBase {
             IdxT p = static_cast<IdxT>(vw.link(ex.node_keys[vi]));
             if (!p) continue;
             uint32_t pi = ex.get_node(p);
-            if (pi >= ex.parent.size()) { ex.parent.push_back(UINT32_MAX); ex.indeg.push_back(0); }
+            if (pi >= ex.parent.size()) {
+                ex.parent.push_back(UINT32_MAX);
+                ex.indeg.push_back(0);
+                if (ex.class_depth) ex.witness.push_back(ex.witness[vi]);
+            }
             ex.parent[vi] = pi;
             ex.indeg[pi] += 1;
         }
@@ -3660,6 +4305,91 @@ struct AnyGramModel : ModelBase {
         });
     }
 
+    // [6.6] The class partition and selected rows stay fixed across folds. Remove a
+    // vote only when the excluded document takes the last occurrence of its type.
+    struct ClassFold {
+        struct Loss { uint32_t total = 0, vanished = 0; };
+        FlatMap<uint64_t, 64> row_ids, cells;
+        std::vector<Loss> losses;
+        FlatMap<uint32_t> dropped;
+        std::array<ClassTotals, K> roots{};
+        std::array<uint32_t, K> members{};
+
+        template <bool Compact, bool LOO>
+        void reset(const Statistics<Compact, LOO>& stats, bool with_higher) {
+            const auto& vw = stats.vw;
+            const auto& index = vw.m.classes;
+            roots = index.roots;
+            members = index.members;
+            dropped.clear();
+            row_ids.clear();
+            cells.clear();
+            losses.clear();
+            if (!stats.ex) return;
+            const auto& ex = *stats.ex;
+            for (auto slot : ex.uni_cnt.used) {
+                const uint32_t x = ex.uni_cnt.skey[slot], g = index.labels[x];
+                const auto v = vw.root(x);
+                auto remove = [&](uint32_t y) {
+                    const uint32_t key = g * vw.m.V + y;
+                    --roots[g].total;
+                    if (++dropped.upsert(key) == index.bottom[key]) --roots[g].support;
+                };
+                if (v >= vw.S_rep) {
+                    const auto y = vw.corpus_at(v - vw.S_rep + 1);
+                    if (y < vw.m.V) { --members[g]; remove(y); }
+                } else if (const auto* nd = ex.find_node(v)) {
+                    if (nd->eff_e && nd->eff_e == vw.eff_count(v)) --members[g];
+                    ex.for_edges(*nd, [&](uint32_t y, uint32_t) { if (!stats.next(v, y)) remove(y); });
+                }
+            }
+            if (!with_higher || !ex.class_depth) return;
+            auto drop = [&](IdxT u, uint32_t x, uint32_t y) {
+                const auto state_id = index.active.rank(u);
+                const auto& s = index.states[state_id];
+                const auto g = index.labels[x];
+                if (!(s.mask & (1ULL << g))) return;
+                const auto edge = vw.edge_slot(u, y);
+                auto& id = row_ids.upsert(uint64_t(u) * K + g);
+                if (!id) {
+                    losses.emplace_back();
+                    id = uint32_t(losses.size());
+                }
+                auto& loss = losses[id - 1];
+                ++loss.total;
+                if (++cells.upsert(edge * K + g) == index.count(state_id, g, edge)) ++loss.vanished;
+            };
+            for (const auto& t : ex.unique) drop(t.context, t.left, t.right);
+            for (size_t j = 0; j < ex.nodes.size(); ++j) {
+                if (ex.parent[j] == UINT32_MAX) continue;
+                const IdxT u = ex.node_keys[ex.parent[j]];
+                if (!index.active.contains(u) || uint64_t(vw.len(u)) > ex.class_depth) continue;
+                // A coverage match can exclude a document different from the query.
+                const auto x = vw.corpus_at(ex.e_beg + ex.witness[j] - vw.len(u));
+                if (!(index.states[index.active.rank(u)].mask & (1ULL << index.labels[x]))) continue;
+                const IdxT v = ex.node_keys[j];
+                const bool gone = ex.nodes[j].occ_e == vw.occ(v);
+                ex.for_edges(ex.nodes[j], [&](uint32_t y, uint32_t) {
+                    if (gone || !stats.next(v, y)) drop(u, x, y);
+                });
+            }
+        }
+
+        Votes root(const AnyGramModel& m, uint32_t g, uint32_t w) const {
+            const uint32_t key = g * m.V + w;
+            return {roots[g].total, roots[g].support, m.classes.bottom[key] - dropped.get(key)};
+        }
+        Votes adjust(IdxT v, uint32_t g, uint64_t edge, Votes votes) const {
+            if (auto id = row_ids.get(uint64_t(v) * K + g)) {
+                const auto& loss = losses[id - 1];
+                votes.total -= loss.total;
+                votes.support -= loss.vanished;
+                votes.count -= cells.get(edge * K + g);
+            }
+            return votes;
+        }
+    };
+
     // ============================================================================
     // [7] Prediction
     // ============================================================================
@@ -3785,6 +4515,55 @@ struct AnyGramModel : ModelBase {
         MknRow weights(const Context& ctx, uint32_t, const double* D) const { return ctx.weights(D); }
     };
 
+    // A class layer changes only the distribution of the direct mass 1-gamma.
+    // The bottom row instead refines the normalized continuation unigram.
+    template <bool LOO>
+    struct ClassRows : WordRows {
+        const AnyGramModel& m;
+        const ClassFold* fold;
+        const uint32_t* doc;
+        size_t pos;
+
+        template <class Context>
+        MknRow weights(const Context& ctx, uint32_t k, const double* D) const {
+            if (k != 1) return ctx.weights(D);
+            const auto& h = m.classes.hints[doc[pos - 1]];
+            return {h.total, h.gamma, D};
+        }
+        double direct(Span span, uint64_t edge, uint32_t, Affine layer) const {
+            if (pos <= span.depth) return layer.direct;
+            const auto& index = m.classes;
+            IdxT id;
+            if (span.depth == 1) {
+                id = index.hints[doc[pos - 1]].index;
+                if (id == IdxT(-1)) return layer.direct;
+            } else {
+                if (!index.active.contains(span.node)) return layer.direct;
+                id = IdxT(index.active.rank(span.node));
+            }
+            const auto& s = index.states[id];
+            const auto g = index.labels[doc[pos - span.depth - 1]];
+            const uint64_t bit = 1ULL << g;
+            if (!(s.mask & bit)) return layer.direct;
+            const auto r = index.row(s, bit);
+            Votes votes{r.total, r.support, index.count(id, g, edge)};
+            if constexpr (LOO) votes = fold->adjust(span.node, g, edge, votes);
+            const auto mix = votes.posterior();
+            return mix.keep * layer.direct + (1. - layer.keep) * mix.direct;
+        }
+        double finish(Affine chain, uint32_t y, double base) const {
+            const auto& index = m.classes;
+            const auto g = index.labels[doc[pos - 1]];
+            if constexpr (LOO) chain.append(fold->root(m, g, y).posterior());
+            else {
+                const auto c = index.bottom[g * m.V + y];
+                const auto r = index.roots[g];
+                chain.append(c < 256 ? index.root_mix[256 * g + c] : Votes{r.total, r.support, c}.posterior());
+            }
+            return chain.apply(base).p;
+        }
+    };
+
     // Each span has at most one explicit MKN row, followed by a uniform interval.
     // A trace may need the source degree even when that interval is empty.
     template <bool Compact, bool LOO, class Rows, class Trace, class Visit>
@@ -3873,9 +4652,10 @@ struct AnyGramModel : ModelBase {
 
     // [7.3] Document scoring and leave-one-out matching
 
-    template <bool Compact, bool LOO>
+    template <bool Compact, bool LOO, bool Classes>
     double score_doc(const Statistics<Compact, LOO>& stats, const uint32_t* doc, uint32_t length,
-                     int32_t order, double* out, PrefixCache* cache, MatchState* match = nullptr) const {
+                     int32_t order, double* out, PrefixCache* cache, ClassFold* fold, MatchState* match = nullptr) const {
+        if constexpr (Classes && LOO) fold->reset(stats, true);
         const FoldTotals totals = LOO ? stats.totals() : FoldTotals{};
         const uint32_t limit = PrefixCache::max_depth_for(order);
         if (cache) cache->reset();
@@ -3883,7 +4663,11 @@ struct AnyGramModel : ModelBase {
         Cursor st;
         for (uint32_t i = 0; i < length; ++i) {
             const uint32_t w = doc[i];
-            const auto pred = score_step(stats, st, w, i == 0, order, totals);
+            const auto rows = [&] {
+                if constexpr (Classes) return ClassRows<LOO>{{}, *this, fold, doc, i};
+                else return WordRows{};
+            }();
+            const auto pred = score_step(stats, st, w, i == 0, order, totals, nullptr, rows);
             const double bits = token_bits(cache ? cache->mix_and_update(pred, doc, i, w, limit) : pred.p);
             if (out) out[i] = bits;
             sum += bits;
@@ -3892,7 +4676,7 @@ struct AnyGramModel : ModelBase {
         return sum;
     }
 
-    template <bool Compact>
+    template <bool Compact, bool Classes>
     double score_impl(
         const uint32_t* AG_RESTRICT tokens, const uint32_t* AG_RESTRICT lens, size_t n_docs, int32_t q_order,
         double loo_threshold, bool use_cache, int n_threads, double* AG_RESTRICT out_bits) const {
@@ -3910,6 +4694,13 @@ struct AnyGramModel : ModelBase {
         const int nt = worker_count((docs.nonempty.size() + batch - 1) / batch, n_threads);
         parallel_for(nt, nt, [&](size_t, size_t, int) {
             MatchState match;
+            std::conditional_t<Classes, ClassFold, std::nullptr_t> scratch{};
+            ClassFold* correction = nullptr;
+            if constexpr (Classes) {
+                correction = &scratch;
+                if (loo && !classes.states.empty())
+                    match.excluded.class_depth = q_order ? uint32_t(q_order - 2) : UINT32_MAX;
+            }
             PrefixCache pc;
             PrefixCache* cache = use_cache ? &pc : nullptr;
             const Statistics<Compact, false> full{vw, nullptr};
@@ -3923,12 +4714,16 @@ struct AnyGramModel : ModelBase {
                     return;
                 }
                 // At unbounded order a clean document needs only one pass for scoring and matching.
+                auto score_full = [&](MatchState* trace) {
+                    return score_doc<Compact, false, Classes>(full, doc, length, q_order, out, cache, correction, trace);
+                };
                 const bool matched = loo && select_fold(vw, docs, d, match, loo_threshold, n_threads, [&] {
-                    if (fused) doc_bits[d] = score_doc(full, doc, length, q_order, out, cache, &match);
+                    if (fused) doc_bits[d] = score_full(&match);
                     else match.collect(vw, doc, length);
                 });
-                if (matched) doc_bits[d] = score_doc(fold, doc, length, q_order, out, cache);
-                else if (!fused) doc_bits[d] = score_doc(full, doc, length, q_order, out, cache);
+                if (matched)
+                    doc_bits[d] = score_doc<Compact, true, Classes>(fold, doc, length, q_order, out, cache, correction);
+                else if (!fused) doc_bits[d] = score_full(nullptr);
             });
         });
         double total = 0.0;
@@ -3941,13 +4736,14 @@ struct AnyGramModel : ModelBase {
 
     double score_tokens(
         const uint32_t* tokens, const uint32_t* lens, size_t n_docs, int32_t q_order,
-        double loo_threshold, bool use_cache, int n_threads, double* out_bits) const override {
-        if (n_states == 0 && loo_threshold >= 0.0) return -1.0;
-        if (csr.local.active_ptr())
-            return score_impl<true>(tokens, lens, n_docs, q_order, loo_threshold, use_cache,
-                                    n_threads, out_bits);
-        return score_impl<false>(tokens, lens, n_docs, q_order, loo_threshold, use_cache,
-                                 n_threads, out_bits);
+        double loo_threshold, bool use_cache, int n_threads, double* out_bits, bool use_cls = false) const override {
+        auto run = [&](auto tag) {
+            constexpr bool C = decltype(tag)::value;
+            if (use_cls && q_order != 1 && classes.enabled())
+                return score_impl<C, true>(tokens, lens, n_docs, q_order, loo_threshold, use_cache, n_threads, out_bits);
+            return score_impl<C, false>(tokens, lens, n_docs, q_order, loo_threshold, use_cache, n_threads, out_bits);
+        };
+        return csr.local.active_ptr() ? run(std::true_type{}) : run(std::false_type{});
     }
 
     // [7.4] Full distributions and sampling
@@ -4072,12 +4868,19 @@ struct AnyGramModel : ModelBase {
     int64_t sample(
         const uint32_t* prefix, size_t prefix_len, size_t max_tokens, int32_t q_order,
         double temperature, int64_t eos_token, uint64_t seed, bool use_cache, double* out_probs,
-        uint32_t* out_tokens) const override {
-        if (csr.local.active_ptr())
-            return sample_impl<true>(prefix, prefix_len, max_tokens, q_order, temperature,
-                                     eos_token, seed, use_cache, out_probs, out_tokens);
-        return sample_impl<false>(prefix, prefix_len, max_tokens, q_order, temperature, eos_token,
+        uint32_t* out_tokens, bool use_cls = false) const override {
+        auto run = [&](auto tag) {
+            constexpr bool C = decltype(tag)::value;
+            auto rows = [&](const uint32_t* history, size_t length) {
+                return ClassRows<false>{{}, *this, nullptr, history, length};
+            };
+            if (use_cls && q_order != 1 && classes.enabled())
+                return sample_impl<C>(prefix, prefix_len, max_tokens, q_order, temperature, eos_token,
+                                      seed, use_cache, out_probs, out_tokens, rows);
+            return sample_impl<C>(prefix, prefix_len, max_tokens, q_order, temperature, eos_token,
                                   seed, use_cache, out_probs, out_tokens);
+        };
+        return csr.local.active_ptr() ? run(std::true_type{}) : run(std::false_type{});
     }
 
     // ============================================================================
@@ -4977,6 +5780,106 @@ struct AnyGramModel : ModelBase {
         }
     };
 
+    // [8.6.1] Fixed-class perturbation: correct the base at all three cuts. The
+    // higher-order allocation is frozen; the original word bridges carry the change.
+    struct ClassEdits {
+        static constexpr bool changes_base = true, changes_cache = true;
+        ClassFold fold;
+        struct Rival { uint32_t source, cid, next; double share; };
+        FlatMap<uint32_t, 64> heads;
+        std::vector<Rival> rivals;
+
+        template <class Stats>
+        void reset(const Stats& stats) {
+            fold.reset(stats, false);
+            heads.clear();
+            rivals.clear();
+        }
+
+        template <class Stats>
+        double base(const Stats& stats, const CandidateIndex& splits, BaseCut cut, double p) const {
+            const auto& m = stats.vw.m;
+            const auto g = m.classes.labels[cut.previous];
+            auto r = fold.root(m, g, cut.word);
+            if (cut.site == BaseCut::Piece && cut.alive && cut.word != splits.words[cut.cid]) {
+                if (!cut.piece) {
+                    const auto n = fold.root(m, g, splits.words[cut.cid]).count;
+                    const auto shared = est_cap(r.count, n, fold.members[g]);
+                    r.total -= shared;
+                    if (r.count && n) --r.support;
+                    r.count += n - shared;
+                } else if (!stats.alive(splits.pair_dst[splits.offsets[cut.cid] + cut.piece])) {
+                    ++r.total;
+                    if (!r.count++) ++r.support;
+                }
+            }
+            return r.posterior().apply(p).p;
+        }
+
+        // The expanded prefix changes both endpoints of old pairs. Insert the
+        // internal pairs of every completed split and of the current partial split.
+        std::optional<PairRow> pair(const PrefixCache& cache, const CandidateIndex& splits, const Target& x,
+                                    uint32_t cid, uint32_t j, FlatMap<uint32_t, 64>& scratch) const {
+            if (splits.mult[splits.offsets[cid] + j - 1].total <= 1) return {};
+            const auto* seq = splits.sequence(cid);
+            const auto k = splits.length(cid), w = splits.words[cid], h = seq[j - 1];
+            const auto y = j == k ? x.word : seq[j];
+            if (j == k) j = 0;
+            const auto prev = x.pos ? (x.doc[x.pos - 1] == w ? seq[k - 1] : x.doc[x.pos - 1]) : UINT32_MAX;
+            const auto a = cache.trie_edge.get(cache.make_key(0, h));
+            const auto b = h == seq[k - 1] ? cache.trie_edge.get(cache.make_key(0, w)) : 0;
+            auto hits = [&](uint32_t t) {
+                return (a ? cache.foll_count(a, t) : 0) + (b ? cache.foll_count(b, t) : 0);
+            };
+            uint32_t u = cache.union_size(a, b, scratch);
+            double z = (a ? cache.nodes[a - 1].Z : 0.) + (b ? cache.nodes[b - 1].Z : 0.);
+            double c = hits(y);
+            const auto moved = hits(w), cw = cache.uni_count(w);
+            if (moved) --u;
+            scratch.clear();
+            auto insert = [&](uint32_t t, uint32_t n) {
+                if (!n) return;
+                if (!hits(t)) {
+                    auto& seen = scratch.upsert(t);
+                    if (!seen) ++u;
+                    seen = 1;
+                }
+                z += n;
+                if (t == y) c += n;
+            };
+            z -= moved;
+            insert(seq[0], moved + (j && prev == h));
+            for (uint32_t t = 1; t < k; ++t) if (seq[t - 1] == h) insert(seq[t], cw + (t < j));
+            return PairRow{z, c, u};
+        }
+
+        // A new first pair competes with existing followers of the first piece.
+        // Only the excess over the old parent frequency is charged to that pair.
+        template <class Stats>
+        void activate(const Stats& stats, const CandidateIndex& splits, uint32_t cid) {
+            const auto start = splits.offsets[cid];
+            if (splits.mult[start].total != 1 || splits.pair_dst[start + 1]) return;
+            const auto a = splits.pieces[start], w = splits.words[cid];
+            const auto n = stats.occ(splits.root[cid]), m = stats.occ(stats.vw.root(a));
+            if (n <= m || !m) return;
+            auto& head = heads.upsert(a);
+            rivals.push_back({w, cid, head, double(n - m) / n});
+            head = uint32_t(rivals.size());
+        }
+        void feedback(const Target& x, const PrefixCache& cache, const PairResponse& response,
+                      std::vector<double>& right) const {
+            if (rivals.empty()) return;
+            for (auto e = heads.get(x.doc[x.pos - 1]); e; e = rivals[e - 1].next) {
+                const auto& rival = rivals[e - 1];
+                if (rival.source == x.word) continue;
+                auto row = response.row;
+                row.total += cache.uni_count(rival.source);
+                ++row.support;
+                right[rival.cid] += rival.share * response.gain(row);
+            }
+        }
+    };
+
     // [8.7] One scan for all active candidates in a document
 
     template <bool Compact, bool LOO, class Edits = WordEdits>
@@ -5169,9 +6072,6 @@ struct AnyGramModel : ModelBase {
         if (docs.nonempty.empty()) return 0;
         if constexpr (LOO) detect_own_corpus(vw, docs, n_threads);
         const bool own_corpus = docs.own_corpus();
-        if constexpr (Edits::changes_base || Edits::changes_cache) {
-            if (!own_corpus || q_order == 1) return -1;
-        }
 
         const int nt = worker_count(docs.nonempty.size(), n_threads);
         const bool exact_uni = q_order == 1 && !use_cache;
@@ -5226,9 +6126,14 @@ struct AnyGramModel : ModelBase {
         const uint32_t* tokens, const uint32_t* lens, size_t n_docs, const uint32_t* cand_w,
         const uint32_t* split_toks, const uint32_t* split_offs, size_t n_cands, int32_t q_order,
         double loo_threshold, bool use_cache, int n_threads, double* out_left, double* out_right,
-        uint64_t* out_counts) override {
+        uint64_t* out_counts, bool use_cls = false) override {
         auto run = [&](auto comp_tag, auto loo_tag) {
-            return score_delete_words_impl<decltype(comp_tag)::value, decltype(loo_tag)::value>(
+            constexpr bool C = decltype(comp_tag)::value, LOO = decltype(loo_tag)::value;
+            if (use_cls && q_order != 1 && classes.enabled())
+                return score_delete_words_impl<C, LOO, ClassEdits>(
+                    tokens, lens, n_docs, cand_w, split_toks, split_offs, n_cands, q_order,
+                    loo_threshold, use_cache, n_threads, out_left, out_right, out_counts);
+            return score_delete_words_impl<C, LOO>(
                 tokens, lens, n_docs, cand_w, split_toks, split_offs, n_cands, q_order,
                 loo_threshold, use_cache, n_threads, out_left, out_right, out_counts);
         };
@@ -5284,16 +6189,13 @@ ModelBase* fit_dispatch(const uint32_t* tokens, const uint32_t* lens, size_t n_d
 
 int32_t resolve_query_order(ModelBase* m, int32_t query_order, int n_threads, double loo = -1.0) {
     if (!m || query_order < 0 || !std::isfinite(loo) || loo > 1.0) return -1;
-    if (loo >= 0.0 && m->order == 1) return -1;
-    const int32_t order = query_order ? query_order : m->order;
-    if (m->order && order > m->order) return -1;
-    if (order >= 2) m->prepare_top(order, clamp_threads(n_threads));
-    return order;
+    if (query_order >= 2) m->prepare_top(query_order, clamp_threads(n_threads));
+    return query_order;
 }
 
 }  // namespace
 
-// [9.2] C entry points
+// [9.2] C entry points. The fit order slot is retained for ABI compatibility only.
 
 extern "C" {
 
@@ -5310,18 +6212,28 @@ AG_API void* ag_fit_trainer(const uint32_t* tokens, const uint32_t* lens, size_t
                         true);
 }
 
+// Query options: bit 0 = online cache, bit 1 = class-conditioned rows.
+AG_API int ag_score_delete_words_ex(void* handle, const uint32_t* tokens, const uint32_t* lens,
+                                   size_t n_docs, const uint32_t* cand_w, const uint32_t* split_toks,
+                                   const uint32_t* split_offs, size_t n_cands, int32_t query_order,
+                                   double loo_threshold, int n_threads, double* out_left, double* out_right,
+                                   uint64_t* out_counts, int options) {
+    auto* m = static_cast<ModelBase*>(handle);
+    const int32_t order = resolve_query_order(m, query_order, n_threads, loo_threshold);
+    if (order < 0 || (options & ~3)) return -1;
+    return m->score_delete_words(tokens, lens, n_docs, cand_w, split_toks, split_offs, n_cands,
+                                 order, loo_threshold, options & 1, clamp_threads(n_threads), out_left,
+                                 out_right, out_counts, options & 2);
+}
+
 AG_API int ag_score_delete_words(void* handle, const uint32_t* tokens, const uint32_t* lens,
                                  size_t n_docs, const uint32_t* cand_w, const uint32_t* split_toks,
                                  const uint32_t* split_offs, size_t n_cands, int32_t query_order,
                                  double loo_threshold, int n_threads, double* out_left,
                                  double* out_right, uint64_t* out_counts) {
-    auto* m = static_cast<ModelBase*>(handle);
-    const int32_t order = resolve_query_order(m, query_order, n_threads, loo_threshold);
-    if (order < 0 || m->order == 1) return -1;
-    if (n_cands == 0) return 0;
-    return m->score_delete_words(tokens, lens, n_docs, cand_w, split_toks, split_offs, n_cands,
-                                 order, loo_threshold, false, clamp_threads(n_threads), out_left,
-                                 out_right, out_counts);
+    return ag_score_delete_words_ex(handle, tokens, lens, n_docs, cand_w, split_toks, split_offs,
+                                    n_cands, query_order, loo_threshold, n_threads, out_left, out_right,
+                                    out_counts, 0);
 }
 
 AG_API int ag_score_delete_words_cache(void* handle, const uint32_t* tokens, const uint32_t* lens,
@@ -5330,13 +6242,9 @@ AG_API int ag_score_delete_words_cache(void* handle, const uint32_t* tokens, con
                                        size_t n_cands, int32_t query_order, double loo_threshold,
                                        int n_threads, double* out_left, double* out_right,
                                        uint64_t* out_counts) {
-    auto* m = static_cast<ModelBase*>(handle);
-    const int32_t order = resolve_query_order(m, query_order, n_threads, loo_threshold);
-    if (order < 0 || m->order == 1) return -1;
-    if (n_cands == 0) return 0;
-    return m->score_delete_words(tokens, lens, n_docs, cand_w, split_toks, split_offs, n_cands,
-                                 order, loo_threshold, true, clamp_threads(n_threads), out_left,
-                                 out_right, out_counts);
+    return ag_score_delete_words_ex(handle, tokens, lens, n_docs, cand_w, split_toks, split_offs,
+                                    n_cands, query_order, loo_threshold, n_threads, out_left, out_right,
+                                    out_counts, 1);
 }
 
 AG_API void ag_free(void* handle) { delete static_cast<ModelBase*>(handle); }
@@ -5350,25 +6258,27 @@ AG_API int ag_save(const void* handle, const char* path) {
     return (m && m->save(path)) ? 0 : -1;
 }
 
-AG_API void* ag_load(const char* path) {
+AG_API void* ag_load_threads(const char* path, int n_threads) {
     uint32_t flags = 0;
     {
         std::ifstream is(path, std::ios::binary);
         char hdr[HEADER_BYTES];
         if (!is.read(hdr, sizeof(hdr))) return nullptr;
-        if (std::memcmp(hdr, MAGIC, 8) != 0) return nullptr;
+        if (std::memcmp(hdr, MAGIC, 8)) return nullptr;
         std::memcpy(&flags, hdr + HEADER_BYTES - 8, sizeof(flags));
     }
     if (flags > 1U) return nullptr;
     auto load_as = [&](auto idx_tag) -> void* {
         using IdxT = decltype(idx_tag);
         auto* m = new AnyGramModel<IdxT>();
+        m->io_threads = clamp_threads(n_threads);
         if (!m->load(path)) { delete m; return nullptr; }
-        m->io_threads = 8;
         return m;
     };
     return (flags & 1U) ? load_as(uint64_t{}) : load_as(uint32_t{});
 }
+
+AG_API void* ag_load(const char* path) { return ag_load_threads(path, 8); }
 
 // Test hooks: force any build width tier (0..3) on small/medium corpora to verify bit-parity & RSS.
 AG_API void* ag_fit_tier(const uint32_t* tokens, const uint32_t* lens, size_t n_docs,
@@ -5386,7 +6296,7 @@ AG_API void* ag_fit_64(const uint32_t* tokens, const uint32_t* lens, size_t n_do
                        3, 0);
 }
 
-AG_API int ag_get_order(const void* handle) { return static_cast<const ModelBase*>(handle)->order; }
+AG_API int ag_get_order(const void*) { return 0; }  // Compatibility with older bindings.
 AG_API uint32_t ag_get_vocab_size(const void* handle) {
     return static_cast<const ModelBase*>(handle)->V;
 }
@@ -5400,75 +6310,71 @@ AG_API void ag_get_global_discount(const void* handle, double* out3) {
     out3[0] = m->D_glob[0]; out3[1] = m->D_glob[1]; out3[2] = m->D_glob[2];
 }
 
-// Per-token log2 probabilities at query_order (0 = model's fitted order; >= 1 = evaluate the same
-// corpus model at that finite order, provided query_order <= fitted order or fitted order is inf).
+// query_order = 0 selects the unbounded model. Finite queries share the same index.
 // Total bits (-sum log2 p) at query_order, optionally writing per-token bits into out_bits.
-AG_API double ag_score(void* handle, const uint32_t* tokens, const uint32_t* lens, size_t n_docs,
-                       int32_t query_order, int n_threads, double* out_bits) {
+AG_API double ag_score_ex(void* handle, const uint32_t* tokens, const uint32_t* lens,
+                       size_t n_docs, int32_t query_order, double loo_threshold,
+                       int n_threads, double* out_bits, int options) {
+    auto* m = static_cast<ModelBase*>(handle);
+    const int32_t order = resolve_query_order(m, query_order, n_threads, loo_threshold);
+    if (order < 0 || (options & ~3)) return -1.;
+    return m->score_tokens(tokens, lens, n_docs, order, loo_threshold, options & 1,
+                           clamp_threads(n_threads), out_bits, options & 2);
+}
+
+AG_API int64_t ag_sample_ex(void* handle, const uint32_t* prefix, size_t prefix_len,
+                            size_t max_tokens, int32_t query_order, double temperature,
+                            int64_t eos_token, uint64_t seed, int n_threads,
+                            double* out_probs, uint32_t* out_tokens, int options) {
     auto* m = static_cast<ModelBase*>(handle);
     const int32_t order = resolve_query_order(m, query_order, n_threads);
-    if (order < 0) return -1.0;
-    return m->score_tokens(tokens, lens, n_docs, order, -1.0, false, clamp_threads(n_threads),
-                           out_bits);
+    if (order < 0 || (options & ~3) || !(temperature >= 0.) || (!out_probs && !out_tokens)) return -1;
+    return m->sample(prefix, prefix_len, max_tokens, order, temperature, eos_token, seed,
+                     options & 1, out_probs, out_tokens, options & 2);
+}
+
+AG_API double ag_score(void* handle, const uint32_t* tokens, const uint32_t* lens, size_t n_docs,
+                       int32_t query_order, int n_threads, double* out_bits) {
+    return ag_score_ex(handle, tokens, lens, n_docs, query_order, -1., n_threads, out_bits, 0);
 }
 
 AG_API double ag_score_loo(void* handle, const uint32_t* tokens, const uint32_t* lens,
                            size_t n_docs, int32_t query_order, double loo_threshold, int n_threads,
                            double* out_bits) {
-    auto* m = static_cast<ModelBase*>(handle);
-    const int32_t order = resolve_query_order(m, query_order, n_threads, loo_threshold);
-    if (order < 0) return -1.0;
-    return m->score_tokens(tokens, lens, n_docs, order, loo_threshold, false,
-                           clamp_threads(n_threads), out_bits);
+    return ag_score_ex(handle, tokens, lens, n_docs, query_order, loo_threshold, n_threads, out_bits, 0);
 }
 
 AG_API double ag_score_cache(void* handle, const uint32_t* tokens, const uint32_t* lens,
                              size_t n_docs, int32_t query_order, double loo_threshold,
                              int n_threads, double* out_bits) {
-    auto* m = static_cast<ModelBase*>(handle);
-    const int32_t order = resolve_query_order(m, query_order, n_threads, loo_threshold);
-    if (order < 0) return -1.0;
-    return m->score_tokens(tokens, lens, n_docs, order, loo_threshold, true,
-                           clamp_threads(n_threads), out_bits);
+    return ag_score_ex(handle, tokens, lens, n_docs, query_order, loo_threshold, n_threads, out_bits, 1);
 }
 
 AG_API int ag_next_probs(void* handle, const uint32_t* prefix, size_t prefix_len,
                          int32_t query_order, int n_threads, double* out_probs) {
-    auto* m = static_cast<ModelBase*>(handle);
-    const int32_t order = resolve_query_order(m, query_order, n_threads);
-    if (order < 0 || !out_probs) return -1;
-    return int(m->sample(prefix, prefix_len, 0, order, 1.0, -1, 0, false, out_probs, nullptr));
+    return int(ag_sample_ex(handle, prefix, prefix_len, 0, query_order, 1., -1, 0,
+                            n_threads, out_probs, nullptr, 0));
 }
 
 AG_API int ag_next_probs_cache(void* handle, const uint32_t* prefix, size_t prefix_len,
                                int32_t query_order, int n_threads, double* out_probs) {
-    auto* m = static_cast<ModelBase*>(handle);
-    const int32_t order = resolve_query_order(m, query_order, n_threads);
-    if (order < 0 || !out_probs) return -1;
-    return int(m->sample(prefix, prefix_len, 0, order, 1.0, -1, 0, true, out_probs, nullptr));
+    return int(ag_sample_ex(handle, prefix, prefix_len, 0, query_order, 1., -1, 0,
+                            n_threads, out_probs, nullptr, 1));
 }
 
 AG_API int64_t ag_generate(void* handle, const uint32_t* prefix, size_t prefix_len,
                            size_t max_tokens, int32_t query_order, double temperature,
                            int64_t eos_token, uint64_t seed, int n_threads, uint32_t* out_tokens) {
-    auto* m = static_cast<ModelBase*>(handle);
-    if (!(temperature >= 0.0)) return -1;
-    const int32_t order = resolve_query_order(m, query_order, n_threads);
-    if (order < 0) return -1;
-    return m->sample(prefix, prefix_len, max_tokens, order, temperature, eos_token, seed, false,
-                     nullptr, out_tokens);
+    return ag_sample_ex(handle, prefix, prefix_len, max_tokens, query_order, temperature, eos_token,
+                        seed, n_threads, nullptr, out_tokens, 0);
 }
 
 AG_API int64_t ag_generate_cache(void* handle, const uint32_t* prefix, size_t prefix_len,
                                  size_t max_tokens, int32_t query_order, double temperature,
                                  int64_t eos_token, uint64_t seed, int n_threads,
                                  uint32_t* out_tokens) {
-    auto* m = static_cast<ModelBase*>(handle);
-    if (!(temperature >= 0.0)) return -1;
-    const int32_t order = resolve_query_order(m, query_order, n_threads);
-    if (order < 0) return -1;
-    return m->sample(prefix, prefix_len, max_tokens, order, temperature, eos_token, seed, true,
-                     nullptr, out_tokens);
+    return ag_sample_ex(handle, prefix, prefix_len, max_tokens, query_order, temperature, eos_token,
+                        seed, n_threads, nullptr, out_tokens, 1);
 }
 
 }  // extern "C"

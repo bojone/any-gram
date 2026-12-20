@@ -6,7 +6,7 @@
 
 <p align="center">
   <a href="https://pypi.org/project/any-gram/"><img src="https://img.shields.io/badge/PyPI-v0.1.3-6D28D9?style=flat-square&labelColor=334155" alt="PyPI v0.1.3"/></a>
-  <a href="https://www.python.org/"><img src="https://img.shields.io/badge/Python-3.8%2B-D97706?style=flat-square&labelColor=334155" alt="Python 3.8+"/></a>
+  <a href="https://www.python.org/"><img src="https://img.shields.io/badge/Python-3.10%2B-D97706?style=flat-square&labelColor=334155" alt="Python 3.10+"/></a>
   <a href="https://github.com/bojone/any-gram/blob/main/LICENSE"><img src="https://img.shields.io/badge/License-Apache_2.0-64748B?style=flat-square&labelColor=334155" alt="Apache-2.0"/></a>
 </p>
 
@@ -24,12 +24,14 @@
 
 </div>
 
-**any-gram** 是一个支持任意阶的 Modified Kneser-Ney（MKN）语言模型库。每种分词方案**只需训练一次**，就能从 1 阶评测到无穷阶，观察上下文长度对预测效果的影响。
+**any-gram** 是一个支持任意阶的 Modified Kneser–Ney（MKN）语言模型库。每种分词方案**只需训练一次**，就能用同一个模型比较不同上下文长度、词类共享和文档缓存对预测的影响。
 
 ## 快速上手
 
+正式版可用 `pip install any-gram` 安装。本文介绍 `main` 分支的 **0.1.4 开发版**，包含 `cls` 和 `cache`。运行全部示例需要 Python 3.10+、Git 和 C++17 编译器：
+
 ```bash
-pip install any-gram
+python -m pip install --upgrade git+https://github.com/bojone/any-gram.git
 ```
 
 输入是按文档分组的 token ID。下面直接用 UTF-8 字节作为 token，比较同一段文本在不同阶数下的每字节比特数（BPB，越低越好）。
@@ -52,12 +54,22 @@ for n in (1, 2, 6, 'inf'):
 
 ## 核心特性
 
-- **任意阶查询**：`order='inf'` 不预设上下文长度上限。在同一个模型上指定有限阶数，结果与按该阶数单独训练一致。
+- **任意阶查询**：`AnyGram().fit(docs)` 一次构建完整索引。查询时选择 `order=1`、`order=6` 等有限阶，或使用默认的 `order='inf'`。
+- **词类共享**：`cls=True` 让后继相似的历史词共享统计证据。模型自动学习最多 64 类，同一个文件可以直接比较开启与关闭的效果。
 - **文档级留一法**：`loo=1` 在打分时扣除匹配的训练文档，避免模型靠记住原文获得过低的 BPB。也可降低阈值以识别近重复文档。
 - **在线文档缓存**：`cache=True` 利用当前文档中已经出现的词和短语预测下一个词。每篇文档独立计数，可与留一法同时使用。
-- **紧凑存储**：C++17 核心并行构建索引，运行时只依赖 NumPy。单个 `.agm` 文件支持 `mmap` 按需加载，也可用 `unpack=True` 换取更高打分吞吐。
+- **单文件存储**：`ANYGRAM2` 把词索引和类别统计保存在同一个 `.agm` 文件里。默认用 `mmap` 按需读取，也可用 `unpack=True` 换取更高打分吞吐。旧文件见[迁移指南](https://github.com/bojone/any-gram/blob/main/docs/guide.md#3-模型保存与加载)。
 
-> 在线文档缓存随 **0.1.4** 开发版提供。要在正式发布前试用，请[从源码安装](https://github.com/bojone/any-gram/blob/main/docs/guide.md#安装)。[查看更新日志](https://github.com/bojone/any-gram/blob/main/docs/CHANGELOG.md)
+### 词类和缓存分别用什么信息？
+
+训练时见过「北京 的 地铁」和「上海 的 地铁」，那么「深圳 的」后面可能接什么？如果三个地名同属一类，开启 `cls=True` 后，模型退到「的」时仍能借助另外两个城市的搭配来预测「地铁」。`cache=True` 则利用当前文档的前文，例如本文刚刚提过「深圳 的 地铁」。
+
+```python
+print(lm.bpb(test, sizes, cls=True))
+print(lm.bpb(test, sizes, cls=True, cache=True))
+```
+
+上面的字节小样例只演示接口。在约 10 GB 语料上训练、用约 24 MB 中英代码混合文本评测时，开启词类共享让 BPB-inf 从 **1.1535 降到 1.1321**；已开启缓存时，则从 **0.9939 降到 0.9808**。详见[四组对照](https://github.com/bojone/any-gram/blob/main/docs/benchmarks.md#词类与缓存)和[词类原理](https://github.com/bojone/any-gram/blob/main/docs/algorithm.md#8-词类共享cls)。
 
 ## 算法原理
 
@@ -69,7 +81,7 @@ for n in (1, 2, 6, 'inf'):
 
 ### 构建与打分
 
-在 900 MB 中英代码混合语料上，使用 BytePiece 100k 词表，训练并保存模型用时 **7.2 秒**，峰值内存 **6.69 GB**。同一个索引打分，BPB 从 6 阶的 1.7238 降至无穷阶的 **1.7110**。
+以下是 `ANYGRAM1` 词模型的历史基准。在 900 MB 中文、英文和代码混合语料上，使用 BytePiece 100k 词表，训练并保存模型用时 **7.2 秒**，峰值内存 **6.69 GB**。同一个索引打分，BPB 从 6 阶的 1.7238 降至无穷阶的 **1.7110**。
 
 ![900 MB 语料上各引擎的构建耗时、模型体积和打分吞吐](https://raw.githubusercontent.com/bojone/any-gram/main/docs/assets/engine_comparison.svg)
 

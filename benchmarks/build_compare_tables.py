@@ -38,8 +38,8 @@ def load(d: Path, suite: str, name: str) -> dict:
         raise FileNotFoundError(p)
     result = json.loads(p.read_text())
     model = result.get('any_gram', result)
-    if model.get('model_format') != 'ANYGRAM1':
-        raise ValueError(f'{p}: full-order ANYGRAM1 results required')
+    if model.get('model_format') not in ('ANYGRAM1', 'ANYGRAM2'):
+        raise ValueError(f'{p}: full-order results required')
     return result
 
 
@@ -48,8 +48,8 @@ def load_infer(suite: str, name: str) -> dict | None:
     if not p.exists():
         return None
     result = json.loads(p.read_text())
-    if result.get('any_gram_format') != 'ANYGRAM1':
-        raise ValueError(f'{p}: full-order ANYGRAM1 timings required')
+    if result.get('any_gram_format') not in ('ANYGRAM1', 'ANYGRAM2'):
+        raise ValueError(f'{p}: full-order timings required')
     return result
 
 
@@ -72,7 +72,7 @@ def setup_lines(en: bool) -> list[str]:
             '',
             '- **Hardware**: Intel Xeon Platinum 8575C (192 vCPU), Python 3.12, Linux x86_64.',
             '- **Model**: any-gram uses the sole full-order Shrinkage-MKN algorithm (with the '
-            'global prior as an upper bound on continuation discounts) and `ANYGRAM1` repeat-only '
+            'global prior as an upper bound on continuation discounts) and repeat-only '
             'storage. The other engines retain their recorded versions/configurations. '
             'Memory is in decimal GB; kernel KiB values are converted using 1024 bytes per KiB.',
             '- **Protocol**: Training runs in an isolated subprocess with kernel-tracked peak RSS. '
@@ -89,7 +89,7 @@ def setup_lines(en: bool) -> list[str]:
         '每个领域测试集大小与训练切片一致（各 32 / 100 / 300 MB）。',
         '',
         '- **硬件环境**：Intel Xeon Platinum 8575C（192 vCPU），Python 3.12，Linux x86_64。',
-        '- **模型版本**：any-gram 使用唯一的全阶收缩 MKN（以全局先验为各阶回退折扣上界）与 `ANYGRAM1` '
+        '- **模型版本**：any-gram 使用唯一的全阶收缩 MKN（以全局先验为各阶回退折扣上界）与 '
         '重复状态存储；其他引擎沿用记录中的版本和配置。内存统一为十进制 GB，内核 KiB 按 1024 字节换算。',
         '- **公平性协议**：训练在**独立子进程**中进行并读取内核记录的峰值物理内存；'
         '各引擎输入**完全相同的 token 流**（每篇文档一行，句首 `<s>`，打分均不对句尾 `</s>` 计费）。',
@@ -141,7 +141,7 @@ def generate_distinction(en: bool) -> str:
           'orders.')
         a('2. **Fit once, query every order**: The global prior, continuation discounts, and '
           'repeat-only suffix automaton depend only on the corpus, not on $`n`$. One '
-          "`AnyGram(order='inf')` fit answers any $`1 \\le n \\le \\infty`$ query—bit-identical to "
+          "`AnyGram()` fit answers any $`1 \\le n \\le \\infty`$ query—bit-identical to "
           'fitting order $`n`$ separately.')
         a('3. **Exact $`c^\\ast`$ in linear space, parallel build & fast scoring**: Suffix-automaton / '
           'suffix-tree duality constructs the repeat-only SAM and exact $`c^\\ast`$ directly in '
@@ -192,7 +192,7 @@ def generate_distinction(en: bool) -> str:
         a('1. **全阶统一的数学定义**：Shrinkage-MKN 将各阶 Chen & Goodman 折扣按有效样本量向全语料共享先验收缩，'
           '既保留低阶经典 MKN 的行为，又消除了高阶 Good-Turing 退化，使 $`n \\to \\infty`$ 有严格、不退化的极限。')
         a('2. **一次训练，任意阶评测**：全局先验、逐阶回退折扣与重复状态后缀自动机只依赖语料、与 $`n`$ 无关。'
-          "只需训练一次 `AnyGram(order='inf')`，即可直接评测任意 $`1 \\le n \\le \\infty`$，"
+          "只需训练一次 `AnyGram()`，即可直接评测任意 $`1 \\le n \\le \\infty`$，"
           '结果与单独训练 $`n`$ 阶模型逐位一致。')
         a('3. **线性空间精确 $`c^\\ast`$、全核并行构建与极速打分**：借助后缀自动机–后缀树对偶定理，'
           '通过反转后缀数组与并行虚树 Weiner 链接在 $`O(N)`$ 空间内直接构建重复状态 SAM 与精确 $`c^\\ast`$，'
@@ -582,8 +582,8 @@ def generate_benchmarks(en: bool) -> str:
     clean_path = LARGE_DIR / 'clean_eval_10gb/results_v8.json'
     clean = json.loads(clean_path.read_text()) if clean_path.exists() else None
     for result in [res for _, _, res in large_rows] + ([clean] if clean else []):
-        if result.get('model_format') != 'ANYGRAM1':
-            raise ValueError('Large-model BPB must be refreshed with ANYGRAM1')
+        if result.get('model_format') not in ('ANYGRAM1', 'ANYGRAM2'):
+            raise ValueError('Large-model BPB requires a full-order index')
     agm10_path = LARGE_DIR / '10gb_50k_inf.agm'
     agm30_path = LARGE_DIR / '30gb_20k_inf.agm'
     gb10 = agm10_path.stat().st_size / 1e9 if agm10_path.exists() else None

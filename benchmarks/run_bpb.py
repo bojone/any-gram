@@ -51,14 +51,14 @@ def main():
         V = int(tr['vocab_size'])
 
         t_fit = time.perf_counter()
-        lm = AnyGram(order='inf', m_prior=args.m_prior, n_threads=args.threads).fit(
+        lm = AnyGram(m_prior=args.m_prior, n_threads=args.threads).fit(
             (tr['train_flat'], tr['train_lens']), vocab_size=V)
         fit_s = time.perf_counter() - t_fit
 
         tot_bytes = tot_tokens = 0
         tot_bits = {o: 0.0 for o in ORDERS}
         res = {
-            'model_format': 'ANYGRAM1',
+            'model_format': 'ANYGRAM2',
             'rss_unit': 'GB',
             'vocab_size': V,
             'train_tokens': int(len(tr['train_flat'])),

@@ -56,7 +56,7 @@ with AnyGram(eps=0.5).fit(docs, 3) as old, AnyGram(eps=0.5).fit(edited, 3) as ne
 
 The total is 1.959358 bits, of which 1.596788 come from the second document. The term “right” includes statistical effects in other documents and earlier positions of the same document.
 
-> **Pin the comparison settings.** `score_delete_words()` defaults to `loo=1.0`, while `score()` and `scores()` default to `loo=-1.0`. Omitting `loo` only from the two calls to `score()` above gives a refit gain of 0.587668 bits. Pass `order`, `loo` and `cache` explicitly to both paths and keep `vocab_size`, `eps` and `m_prior` fixed. Even for order-one queries, build the index at order two or higher, or infinity, for LOO and perturbations.
+> **Pin the comparison settings.** `score_delete_words()` defaults to `loo=1.0`, while `score()` and `scores()` default to `loo=-1.0`. Omitting `loo` only from the two calls to `score()` above gives a refit gain of 0.587668 bits. Pass `order`, `loo`, `cls` and `cache` explicitly to both paths and keep `vocab_size`, `eps` and `m_prior` fixed.
 
 ## 2. Position-aligned refitting
 
@@ -479,9 +479,18 @@ Follow the [Python API](../any_gram/core.py) into the [C++ core](../any_gram/_co
 | Remaining positions | `StepOut`, `del_score_restored`, `del_bridge_layer` | The two-piece `Up1Slot` fast path and the general path implement the same row formulas. |
 | Frequency-layer perturbation | `CacheScore`, `CacheMix::hit_gain`, `prefix_gradient` | On the same original path, check the hit by finite difference and each length and support derivative by central differences. |
 | Document state | `PrefixCache::query_only`, `bridge`, `PrefixCut`, `update_only` | Order of original-path queries, candidate replay, interval settlement and original-token updates. |
-| Outputs | `score_delete_words_impl`, `ag_score_delete_words`, `ag_score_delete_words_cache` | Two total gains and an occurrence count per candidate, with the caller's sign and units. |
+| Word classes | `ClassFold`, `ClassEdits::base`, `ClassEdits::pair` | Check the predecessor at each cut, votes removed and added, and pair replay. |
+| Outputs | `score_delete_words_impl`, `ag_score_delete_words_ex` | Two total gains and an occurrence count per candidate, with the caller's sign and units. |
 
-**Scope of extensions.** `WordRows` defines prediction for a given prefix. `WordEdits` specifies what to recompute after a split. `score_delete_words_impl` accepts custom edit rules for document leave-one-out on the original training corpus at orders two and above, including infinite order. These rules cover a predecessor-dependent base and pair statistics in the document cache. If a feature also changes higher-order rows, backoff weights or cross-document statistics, derive their propagation separately using §7.1 and revisit the skip conditions below.
+#### Word classes: what changes after a split?
+
+From order two to infinity, `cls=True` uses the current fold's [class base](algorithm_en.md#8-word-classes-cls). Consider splitting $`w\to(a,b)`$ in $`x\thinspace w\thinspace y`$. Both the original token and the first piece follow $`x`$. The second piece $`b`$ follows $`a`$, and the predecessor of $`y`$ changes from $`w`$ to $`b`$.
+
+- **Adjust the base.** `ClassEdits` merges votes for the source and first piece, estimating their overlap. Internal pieces add votes only for new pairs.
+- **Replay the cache.** With caching enabled, replay pairs involving repeated pieces directly. Estimate competition between the first new pair and existing followers using excess frequency.
+- **Freeze the partition and row selection.** Higher-order bridges use the word model and omit changes in higher-order class allocation. A full refit can also change labels and the set of selected rows.
+
+#### Scan order
 
 `DeletionScan::run` follows this sequence. `Target::ct` holds the cursor before the target; `score_step` advances the original cursor. `PrefixReplay::before` is $`S_v(i)`$ and `score_prefix` computes `Target::through` as $`S_v(i+1)`$. Both `score_right` and `score_left` can read these sums before `commit` updates the prefix.
 

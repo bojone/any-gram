@@ -6,27 +6,24 @@ Start with [fitting and scoring](#2-fit--score), or [load an existing model](#3-
 
 ### Installation
 
-NumPy is the only runtime dependency. For the online document cache, use the second command to install the 0.1.4 development version.
+This guide covers 0.1.4 in development on `main`. It requires Python 3.10+ and NumPy. For word classes, document caching and `ANYGRAM2`, install from source with Git and a C++17 compiler:
 
 ```bash
-# Stable
-pip install any-gram
-
-# Development (requires a C++17 compiler)
-pip install git+https://github.com/bojone/any-gram.git
+python -m pip install --upgrade git+https://github.com/bojone/any-gram.git
 ```
+
+Install the stable release with `python -m pip install any-gram`. When upgrading, move `order` to the query methods and [convert existing files](#3-save--load).
 
 ## 1. `AnyGram`
 
 ```python
 from any_gram import AnyGram
 
-lm = AnyGram(order='inf', m_prior=1e5, eps=1e-4, n_threads=32, verbose=False)
+lm = AnyGram(m_prior=1e5, eps=1e-4, n_threads=32, verbose=False)
 ```
 
 | Parameter | Default | Description |
 | :--- | :--- | :--- |
-| `order` | `'inf'` | N-gram order $`n \ge 1`$; `'inf'` (default; also accepts `math.inf` or `None`) fits the unbounded limit ($`n \to \infty`$). A fitted `'inf'` model can be scored at any finite order $`n`$. |
 | `m_prior` | `1e5` | Empirical-Bayes prior strength shrinking per-order Chen & Goodman discounts toward the corpus-wide pooled prior $`\bar{D}`$. |
 | `eps` | `1e-4` | Additive smoothing mass for unseen tokens at the 1st-order base level. |
 | `n_threads` | `32` | Number of C++ worker threads for fitting and scoring (results are bit-identical across thread counts). |
@@ -46,21 +43,21 @@ lm = AnyGram(order='inf', m_prior=1e5, eps=1e-4, n_threads=32, verbose=False)
 | `generate()` | Return only newly generated token IDs. |
 | `save()` / `load()` | Save or load an `.agm` file. |
 | `free()` | Release memory and mappings. Also supports `with`. |
-| `order` / `vocab_size` / `global_discount` | Fitted order, vocabulary size, and global discounts. |
+| `vocab_size` / `global_discount` | Vocabulary size and global discounts. |
 
 <details>
 <summary>Method signatures and defaults</summary>
 
 ```text
 fit(docs, vocab_size=None, compact=True)
-score(docs, order=None, loo=-1.0, cache=False)
-scores(docs, order=None, loo=-1.0, cache=False)
-ppl(docs, order=None, loo=-1.0, cache=False)
-bpb(docs, byte_lens, order=None, loo=-1.0, cache=False)
-score_delete_words(docs, splits, order=None, loo=1.0, cache=False)
-next_probs(prefix=(), order=None, cache=False)
-generate(prefix=(), max_tokens=64, order=None, temperature=1.0,
-         eos_token=None, seed=None, cache=False)
+score(docs, order='inf', loo=-1.0, cache=False, cls=False)
+scores(docs, order='inf', loo=-1.0, cache=False, cls=False)
+ppl(docs, order='inf', loo=-1.0, cache=False, cls=False)
+bpb(docs, byte_lens, order='inf', loo=-1.0, cache=False, cls=False)
+score_delete_words(docs, splits, order='inf', loo=1.0, cache=False, cls=False)
+next_probs(prefix=(), order='inf', cache=False, cls=False)
+generate(prefix=(), max_tokens=64, order='inf', temperature=1.0,
+         eos_token=None, seed=None, cache=False, cls=False)
 save(path)
 AnyGram.load(path, n_threads=32, unpack=False)
 free()
@@ -79,7 +76,7 @@ train_docs = [list(b'abcabc'), list(b'abdc')]
 test_docs = [list(b'abcab'), list(b'abd')]
 train_byte_lens = [len(doc) for doc in train_docs]
 test_byte_lens = [len(doc) for doc in test_docs]
-lm = AnyGram(order='inf').fit(train_docs, vocab_size=256)
+lm = AnyGram().fit(train_docs, vocab_size=256)
 
 for n in (1, 2, 3, 6, 'inf'):
     bpb = lm.bpb(test_docs, test_byte_lens, order=n)
@@ -90,10 +87,12 @@ bits, n_tokens = lm.score(test_docs)
 token_bits = lm.scores(test_docs)
 ```
 
-`order=None` uses the fitted order. An unbounded model supports every order; a finite model supports queries up to its fitted order.
+`order` is a query parameter. Use a positive integer for a finite order, or `'inf'` (default), `math.inf` or `None` for unbounded context. Replace `AnyGram(order=6).fit(docs).score(test)` with `AnyGram().fit(docs).score(test, order=6)`. Pass constructor arguments by keyword.
 
-- **BPB** is $`\text{bits} / \sum_i \text{byte_lens}_i`$. Compare tokenizers on the same original texts, using their UTF-8 byte lengths.
-- **PPL** is $`2^{\text{bits} / \text{n_tokens}}`$. It depends on tokenization, so keep the tokenizer fixed when comparing models.
+`score()` returns the total bits $`\mathcal{L}`$ (`bits`) and the token count $`N_{\mathrm{eval}}`$ (`n_tokens`). The two metrics use different denominators:
+
+- **BPB** is $`\mathcal{L} / N_{\mathrm{bytes}}`$, where `sum(test_byte_lens)` counts the UTF-8 bytes in the original test texts. Compare tokenizers on the same texts.
+- **PPL** is $`2^{\mathcal{L} / N_{\mathrm{eval}}}`$. It depends on tokenization, so keep the tokenizer fixed when comparing models.
 
 ### Prediction and generation
 
@@ -108,11 +107,11 @@ gen = lm.generate(prefix, max_tokens=32, temperature=0.8, seed=42)
 `generate()` highlights:
 - `prefix` may be empty `()` (sampling the first token from $`P_{\mathrm{emp}}`$); returns only newly generated token IDs (including `eos_token` if hit early).
 - `temperature=1.0` samples from the exact model distribution, `temperature=0.0` is greedy decoding, and any positive value rescales by $`P^{1/T}`$; an integer `seed` guarantees reproducible output. Call `next_probs()` directly if you want custom `top_k` / `top_p` filtering.
-- Accepts any `order` on the same `'inf'` index (`order=2 / 3 / 6 / 'inf'`).
+- Both `next_probs()` and `generate()` let you switch `order`, `cls` and `cache` on the same model.
 
 ### Leave-One-Out (LOO) & Anti-Contamination Scoring
 
-`score()`, `scores()`, `bpb()`, and `ppl()` all accept an optional `loo` argument with zero retraining and zero extra `.agm` storage (requires a model fitted with `order >= 2` or `'inf'`):
+`score()`, `scores()`, `bpb()`, and `ppl()` all accept an optional `loo` argument with zero retraining and zero extra `.agm` storage:
 
 ```python
 train_bpb = lm.bpb(train_docs, train_byte_lens, loo=1)
@@ -121,12 +120,14 @@ eval_bpb = lm.bpb(test_docs, test_byte_lens, loo=0.5)
 
 | `loo` | Use case | Behavior |
 | :--- | :--- | :--- |
-| Negative (default `-1.0`) | Standard held-out evaluation | Native streaming scoring without deduction. |
-| `1` / `1.0` | In-corpus LOO / exact-copy removal | Deducts a training document's exact counts, $`c^\ast`$, and backoff weights iff the input matches 100% (exact full-document membership `SEP · d · SEP`, including duplicated training docs, or 100% unique-span coverage); becomes a no-op when no 100% match exists. |
-| $`0 \lt \tau \lt 1`$ (e.g. `0.5`) | Unknown test sets with possible near-duplicates | Computes each training document $`d'`$'s **unique-span union coverage** $`\mathrm{overlap}(d, d') \in [0, 1]`$; deducts the closest document $`d^\ast`$ iff $`\mathrm{overlap}(d, d^\ast) \ge \tau`$, scoring clean documents natively. |
-| `0` / `0.0` | Strictest anti-contamination probe | **Always** deducts the closest matching training document $`d^\ast`$ whenever any unique match exists ($`\mathrm{overlap} \gt 0`$). |
+| Negative (default `-1.0`) | Independent test set | Use the full training statistics. |
+| `1` | Training-set cross-validation or exact copies | Exclude one document on an exact match or 100% coverage by unique spans. |
+| $`0 \lt \tau \lt 1`$ (e.g. `0.5`) | Possible near duplicates | Exclude the best match if coverage reaches $`\tau`$. |
+| `0` | Probe smaller overlaps | Exclude the best match whenever coverage is positive. |
 
-Two boundary notes: (1) all counts, $`c^\ast`$, and backoff weights are deducted exactly, while global discounts $`\hat{D}_k`$ stay fixed at their full-corpus estimates (differing from discount-refit LOO by the single-document token share $`O(L_d / N)`$); (2) anti-contamination mode deducts at most the single closest training document per input and locates overlap via corpus-unique matches (`occ == 1`)—see [Algorithm §5](algorithm_en.md#5-document-level-leave-one-out-scoring) for details.
+With exclusion enabled, the model first looks for an exact document match. Otherwise it uses spans that occur just once in training. Coverage is the fraction of query positions in the union of matching spans from a given training document. At most one document is excluded, even when the training set contains multiple copies.
+
+Exclusion updates frequencies, continuation counts and backoff weights while keeping full-corpus discounts fixed. With word classes enabled, labels and selected rows stay fixed and votes lost with the document are removed. See [Algorithm §5](algorithm_en.md#5-document-level-leave-one-out-scoring).
 
 <details>
 <summary>Throughput and contamination checks on 300 MB</summary>
@@ -134,6 +135,21 @@ Two boundary notes: (1) all counts, $`c^\ast`$, and backoff weights are deducted
 On a 300 MB corpus (32 threads, flat view `compact=False`), `loo=1` reaches **218 MB/s** on training documents (1.38 s for a full 300 MB LOO pass; **407 MB/s** at 64 threads) and **580 MB/s** on clean held-out sets (matching non-LOO, with `+0.0000` shift on clean ZH/EN); `loo=0.5` reaches **498 MB/s** on clean eval, recovering held-out BPB across 90%–100% near-duplicates (`0.3631 → 1.6229` at 98% overlap) while shifting clean ZH/EN BPB by only `+0.002`–`+0.005`.
 
 </details>
+
+### Word classes (`cls`)
+
+`fit()` learns up to 64 classes from each token's set of followers. Set `cls=True` to share evidence among members of a class during backoff. The model stores the partition and the selected rows for all orders. Document starts and unigram queries have no predecessor to group, so toggling `cls` gives identical scores there.
+
+Run all four settings on the same model. Each pair changes only `cls`, isolating its contribution at a fixed cache setting:
+
+```python
+for cache in (False, True):
+    for cls in (False, True):
+        bpb = lm.bpb(test_docs, test_byte_lens, order='inf', cache=cache, cls=cls)
+        print(f'{cache=}, {cls=}: {bpb:.4f} BPB')
+```
+
+On tiny corpora, similar tokens may each get their own class, so some scores can coincide. See [class induction and backoff](algorithm_en.md#8-word-classes-cls) and [results on 10 GB](benchmarks_en.md#word-classes-and-cache).
 
 ### Online Document Cache (`cache`)
 
@@ -165,7 +181,7 @@ left, right, counts = lm.score_delete_words(train_docs, splits, cache=True)
 delete_loss = -(left + right)
 ```
 
-`splits` also accepts a two-dimensional array of ID triples. Smaller losses favor splitting. This method defaults to `loo=1.0`. Both deletion scoring and leave-one-out require a model fitted with `order >= 2` or `'inf'`.
+`splits` also accepts a two-dimensional array of ID triples. Smaller losses favor splitting. This method defaults to `loo=1.0`. With `cls=True`, the estimator corrects the base under fixed classes and keeps the word-level approximation for higher-order bridges.
 
 Each candidate is evaluated independently. `left` and `right` are total gains in bits, and `counts` counts source occurrences. See [Deletion perturbations](perturbation_en.md) for a hand calculation and a check against refitting.
 
@@ -196,7 +212,17 @@ with AnyGram.load('model.agm') as restored:
     assert restored.score(test_docs) == lm.score(test_docs)
 ```
 
-One `.agm` file stores the index and preserves the available orders. Both loading modes give identical scores:
+`AnyGram.load()` accepts only complete `ANYGRAM2` files containing the word index, class statistics and lookup directory. It maps the file with `mmap` by default and validates class data in contiguous runs. `n_threads` controls parallel validation and unpacking.
+
+**Migrating older files.** Run the [converter](../tools/convert_v1.py) from the repository root and choose a new output path:
+
+```bash
+python tools/convert_v1.py old.agm new.agm
+```
+
+The tool recovers the token stream, document boundaries, vocabulary size, `m_prior` and `eps` from `ANYGRAM1` and calls `fit()` once. Allow time and memory for a full training run. To reproduce old finite-order scores, specify the original order at query time, e.g. `lm.score(docs, order=6)`. Legacy unigram-only files contain only frequencies and require refitting from the original corpus.
+
+Both loading modes give identical scores. The following speeds refer to the earlier word model:
 
 | Loading mode | Best for | Chinese | English | Code |
 | :--- | :--- | ---: | ---: | ---: |
@@ -207,7 +233,7 @@ Values are scoring throughput on a 900 MB model (MB/s, 32 threads, `order='inf'`
 
 ### Memory Footprint & Large Corpora
 
-Estimate memory from the total token count. In these runs, peak memory was **37–42 B/token** and model files used **12–17 B/token**.
+The `ANYGRAM1` word model below used **37–42 B/token** at peak and **12–17 B/token** on disk. When planning for `ANYGRAM2`, also allow for working memory during class induction and storage for the [class index](implementation_en.md#36-class-conditioned-columns-classindex).
 
 | Corpus | Tokens | Peak RSS | Model Size | Time |
 | :--- | ---: | ---: | ---: | ---: |
@@ -217,7 +243,7 @@ Estimate memory from the total token count. In these runs, peak memory was **37�
 | 10 GB (ZH/EN/code, 50k vocab) | 2.06B | 76.2 GB | 28.4 GB | 1.4 min (fit) |
 | 30 GB (WuDao ZH, 20k vocab) | 6.94B | 267.3 GB | 109.8 GB | 5.3 min (fit) |
 
-(96M–900M fit-plus-save times were measured with `ANYGRAM1` and 48 threads; 10 GB and 30 GB are fresh end-to-end 64-thread pure fit measurements, with disk save taking 28.6 s and 254.3 s respectively—see [Benchmarks](benchmarks_en.md). Memory uses decimal GB.)
+The 96–900 MB runs used 48 threads and include saving. The 10 GB and 30 GB rows report fit time on 64 threads; saving took another 28.6 s and 254.3 s respectively. Memory uses decimal GB. See [Benchmarks](benchmarks_en.md).
 
 For multi-GB corpora, pass zero-copy `(flat, lens)` via `numpy.memmap` (`flat` as contiguous `uint32` or `int32`, `lens` as `uint32`) to avoid Python list overhead, and set `AnyGram(..., verbose=True)` to monitor stage progress. Saved `.agm` models are scored via zero-copy `mmap`, so the OS page cache handles models larger than available RAM.
 

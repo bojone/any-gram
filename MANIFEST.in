@@ -2,5 +2,6 @@ include README.md README_en.md LICENSE
 include any_gram/*.cpp
 recursive-include docs *.md *.svg
 recursive-include tests *.py *.cpp *.md
+include tools/convert_v1.py
 recursive-include benchmarks *.py *.cpp
 include benchmarks/cache_900m.csv

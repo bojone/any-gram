@@ -6,7 +6,7 @@ from tempfile import TemporaryDirectory
 import numpy as np
 
 
-def check_feature(fit, load, reference):
+def check_feature(fit, load, reference, **query):
     """fit(docs, V, threads, compact), load(path, threads, unpack), reference(docs, V, n, drop)."""
     docs = [[], [0, 1, 2, 0, 1, 2], [0, 1, 2, 0, 1, 2], [3, 1, 4], [4, 1, 2], [5, 1, 4], [0, 6, 4, 0]]
     vocab = 8
@@ -25,7 +25,7 @@ def check_feature(fit, load, reference):
             full = reference(docs, vocab, n, None)
             folds = [reference(docs, vocab, n, i) for i in range(len(docs))]
             for cache in (False, True):
-                opts = dict(order=n, cache=cache)
+                opts = dict(order=n, cache=cache, **query)
                 want = [full(d, cache) for d in queries]
                 held = [ref(d, cache) for ref, d in zip(folds, docs)]
                 baseline = None

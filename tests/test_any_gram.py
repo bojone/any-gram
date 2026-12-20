@@ -486,13 +486,44 @@ def cache_right_terms(ref, full, doc, split):
     return gains
 
 
-def ag1_blob_widths(raw):
+def class_partition(docs, vocab):
+    """Reference moves: literally remove and reinsert each set of successors."""
+    followers = [set() for _ in range(vocab)]
+    for doc in docs:
+        for x, y in zip(doc, doc[1:]):
+            followers[x].add(y)
+    words = sorted((x for x in range(vocab) if followers[x]), key=lambda x: (-len(followers[x]), x))
+    rows = [Counter() for _ in range(min(64, len(words)))]
+    labels = [0] * vocab
+
+    def phi(n):
+        return n * math.log(n) if n else 0.
+
+    for refit in (False, True):
+        for i, x in enumerate(words):
+            ys = sorted(followers[x])
+            if refit:
+                rows[labels[x]].subtract(ys)
+
+            def gain(g):
+                r = rows[g]
+                n = sum(r.values())
+                return sum(phi(r[y] + 1) - phi(r[y]) for y in ys) - (phi(n + len(ys)) - phi(n))
+
+            labels[x] = max(range(len(rows)), key=gain) if refit or i >= len(rows) else i
+            rows[labels[x]].update(ys)
+    ids = {g: i for i, g in enumerate(sorted(set(labels)))}
+    return [ids[g] for g in labels]
+
+
+def blob_widths(raw):
     import struct
     w_idx = 8 if (struct.unpack_from('<I', raw, 56)[0] & 1) else 4
     lay = raw[72:80]
     return [
         1, lay[0], 1, 8, w_idx, lay[1], 1, 8, w_idx, 8, 2, 8, 8, 1 if lay[2] == 6 else 8, 1, 8, 4,
-        1, 8, w_idx, 8, 24, 8, lay[3], 8, 8, 24
+        1, 8, w_idx, 8, 24, 8, lay[3], 8, 8, 24, 1, 1, 4, w_idx, 8 + 2 * w_idx, 2 * w_idx, 1, w_idx,
+        4, 2 * w_idx, 8 + 2 * w_idx, 4
     ]
 
 
@@ -500,12 +531,11 @@ def read_discount_table(path):
     import struct
     raw = Path(path).read_bytes()
     pos = 64
-    for width in ag1_blob_widths(raw):
+    for width in blob_widths(raw)[:27]:
         count = struct.unpack_from('<Q', raw, pos)[0]
         data = pos + 8
         pos = data + ((count * width + 7) & ~7)
-    assert pos == len(raw)
-    return np.frombuffer(raw, '<f8', offset=data).reshape(count, 3), raw, data
+    return np.frombuffer(raw, '<f8', offset=data, count=3 * count).reshape(count, 3), raw, data
 
 
 def make_corpus(rng, trial):
@@ -528,10 +558,10 @@ def check_brute_force_parity(order):
         V, docs = make_corpus(rng, trial)
         ord_arg = None if order == 'inf' else order
         ref = RefShrinkageMKN(docs, V, ord_arg, m_prior=50.0)
-        lm = AnyGram(order=order, m_prior=50.0, n_threads=4).fit(docs, vocab_size=V)
+        lm = AnyGram(m_prior=50.0, n_threads=4).fit(docs, vocab_size=V)
         test_docs = [rng.integers(0, V, size=int(rng.integers(1, 14))).tolist()
                      for _ in range(4)] + docs[:3]
-        got = lm.scores(test_docs)
+        got = lm.scores(test_docs, order=order)
         for d, lp in zip(test_docs, got):
             for i, w in enumerate(d):
                 exp = ref.prob(d[:i], w)
@@ -562,6 +592,179 @@ class TestAnyGram(unittest.TestCase):
 
         check_feature(fit, AnyGram.load, reference)
 
+        # No high row in this fixture can pay its coding cost. Compute the class
+        # base directly from bigram types with the full partition frozen across folds.
+        class ClassReference(RefShrinkageMKN):
+            def prob_and_backoff(self, prefix, w):
+                p, keep = super().prob_and_backoff(prefix, w)
+                if prefix and self.order != 1:
+                    row = self.votes[self.labels[prefix[-1]]]
+                    z, u = sum(row.values()), len(row)
+                    if z > u:
+                        q = max(0., row[w] - .5) / (z - .5 * u)
+                        p += keep * (1. - u / z) * (q - self.p1[w])
+                return p, keep
+
+        def class_reference(docs, vocab, order, drop):
+            full = ClassReference(docs, vocab, order)
+            data = docs if drop is None else docs[:drop] + docs[drop + 1:]
+            fold = full if drop is None else ClassReference(data, vocab, order)
+            fold.D_glob, fold.D_cont, fold.D_top = full.D_glob, full.D_cont, full.D_top
+            fold.labels = class_partition(docs, vocab)
+            fold.votes = defaultdict(Counter)
+            for x, y in {pair for d in data for pair in zip(d, d[1:])}:
+                fold.votes[fold.labels[x]][y] += 1
+            return fold.bits
+
+        check_feature(fit, AnyGram.load, class_reference, cls=True)
+
+    def test_class_index(self):
+        import struct
+        docs = [[x, 0, 1 + x % 2, x, 3 + x % 2] for x in range(5, 685)]
+        # The same type now occurs twice in one document, but contributes one vote.
+        docs[0][:0] = docs[0][:3]
+        V = 686
+        labels = class_partition(docs, V)
+        with tempfile.TemporaryDirectory() as td, AnyGram(n_threads=2).fit(docs, V) as lm:
+            path = Path(td) / 'classes.agm'
+            lm.save(path)
+            self.assertEqual(list(Path(td).iterdir()), [path])
+            raw = path.read_bytes()
+            self.assertEqual(raw[:8], b'ANYGRAM2')
+            self.assertEqual(struct.unpack_from('<I', raw, 12)[0], 64)
+            offsets, pos = [], 64
+            for width in blob_widths(raw):
+                offsets.append(pos)
+                size = struct.unpack_from('<Q', raw, pos)[0] * width
+                pos += 8 + ((size + 7) & ~7)
+            self.assertEqual(pos, len(raw))
+            start = offsets[27] + 8
+            self.assertEqual(raw[start:start + V], bytes(labels))
+            self.assertGreater(struct.unpack_from('<Q', raw, offsets[35])[0], 0)
+
+            # After removing the document, x is absent. The continuation row at 0
+            # has two outcomes, and every remaining vote of class(x) favors one.
+            plain = lm.scores(docs, loo=1)
+            shared = lm.scores(docs, loo=1, cls=True)
+            mask = struct.unpack_from('<Q', raw, offsets[31] + 8)[0]
+            self.assertEqual(labels.count(labels[0]), 1)
+            discount = struct.unpack_from('<3d', raw, offsets[26] + 8)[2]
+            self.assertTrue(mask & (1 << labels[5]))
+            for i, (x, _, y, *_) in enumerate(docs):
+                diff = 2.**-shared[i][2] - 2.**-plain[i][2]
+                votes = [d[2] for d in docs if d[0] != x and labels[d[0]] == labels[x]]
+                if mask & (1 << labels[x]):
+                    self.assertEqual(set(votes), {y})
+                    self.assertAlmostEqual(diff, (1. - 1. / len(votes)) * (340 - discount) / 679)
+                else:
+                    self.assertAlmostEqual(diff, 0.)
+
+            # Coverage matching must use positions from the complete excluded document.
+            for n in (2, 3, 'inf'):
+                opts = dict(loo=1., cls=True, cache=True, order=n)
+                full = lm.scores(docs, **opts)
+                queries = [docs[1][:-1], docs[0], docs[1]]
+                parts = lm.scores(queries, **opts)
+                for got, want in zip(parts, [full[1][:-1], full[0], full[1]]):
+                    np.testing.assert_array_equal(got, want)
+
+            splits = [(5, [6, 7, 6]), (5, [2, 2]), (0, [3, 4])]
+            for unpack in (False, True):
+                with AnyGram.load(path, n_threads=3, unpack=unpack) as other:
+                    for cache in (False, True):
+                        for n in (1, 2, 3, 'inf'):
+                            opts = dict(order=n, cls=True, cache=cache)
+                            h = [5, 0]
+                            p = other.next_probs(h, **opts)
+                            self.assertAlmostEqual(p.sum(), 1.)
+                            bits = lm.scores([h + [y] for y in range(V)], **opts)
+                            np.testing.assert_allclose(p, [2.**-a[-1] for a in bits], atol=1e-14)
+                            self.assertEqual(lm.generate(h, 12, seed=71, **opts),
+                                             other.generate(h, 12, seed=71, **opts))
+                            for loo in (1., -1.):
+                                got = other.score_delete_words(docs, splits, loo=loo, **opts)
+                                ref = lm.score_delete_words(docs, splits, loo=loo, **opts)
+                                np.testing.assert_allclose(got, ref, atol=1e-9)
+                    other.save(path)
+                    self.assertEqual(path.read_bytes(), raw)
+                    self.assertEqual(lm.score(docs, cls=True), other.score(docs, cls=True))
+
+            self.assertEqual(raw[76:80], b'\x01\0\0\0')
+            no_directory = bytearray(raw)
+            no_directory[76] = 0
+            bad_label = bytearray(raw)
+            bad_label[start] = 64
+            bad_pool = bytearray(raw)
+            struct.pack_into('<Q', bad_pool, offsets[35] + 8, 0)
+            bad_range = bytearray(raw)
+            struct.pack_into('<II', bad_range, offsets[36] + 8, 1, 1)
+            bad_hint = bytearray(raw)
+            struct.pack_into('<d', bad_hint, offsets[37] + 16, math.nan)
+            bad_members = bytearray(raw)
+            struct.pack_into('<I', bad_members, offsets[38] + 8, V + 1)
+            for invalid in (bad_label, bad_pool, bad_range, bad_hint, bad_members, no_directory,
+                            no_directory[:offsets[36]], raw[:offsets[27]], raw[:offsets[36]],
+                            raw[:-1], raw + b'!'):
+                path.write_bytes(invalid)
+                with self.assertRaises(IOError):
+                    AnyGram.load(path)
+
+    def test_convert_v1(self):
+        import struct
+        from tools.convert_v1 import _documents, convert
+
+        stream = np.array([7, 7, 0, 1, 2, 3, 4, 7, 7, 5, 7], dtype=np.uint16)
+        flat, lens = _documents(stream, 7, chunk_size=2)
+        np.testing.assert_array_equal(flat, [0, 1, 2, 3, 4, 5])
+        np.testing.assert_array_equal(lens, [0, 5, 0, 1])
+        with self.assertRaises(ValueError):
+            _documents(stream[:-1], 7)
+
+        cases = [(0, 12, []), (2, 4, [[], []]), (6, 70000, [[], [69999, 2], [], [3], []]),
+                 (0, 686, [[x, 0, 1 + x % 2, x, 3 + x % 2] for x in range(5, 685)])]
+        for order, V, docs in cases:
+            with self.subTest(order=order, V=V), tempfile.TemporaryDirectory() as td:
+                source, target = Path(td) / 'old.agm', Path(td) / 'new.agm'
+                with AnyGram(m_prior=123., eps=1e-3, n_threads=2).fit(docs, V) as lm:
+                    lm.save(source)
+                # V1 ends at the discount table and stores the order in place of the class count.
+                table, raw, offset = read_discount_table(source)
+                old = bytearray(raw[:offset + table.nbytes])
+                struct.pack_into('<8sIi', old, 0, b'ANYGRAM1', V, order)
+                old[76] = 0
+                source.write_bytes(old)
+                with self.assertRaises(IOError):
+                    AnyGram.load(source)
+                with self.assertRaises(FileExistsError):
+                    convert(source, source)
+                convert(source, target, n_threads=1)
+                self.assertEqual(source.read_bytes(), old)
+                self.assertEqual(target.read_bytes(), raw)
+                target.unlink()
+                for invalid in (raw, old[:78], old[:-1], old + b'!'):
+                    source.write_bytes(invalid)
+                    with self.assertRaises(ValueError):
+                        convert(source, target)
+                struct.pack_into('<i', old, 12, 1)
+                source.write_bytes(old)
+                with self.assertRaisesRegex(ValueError, 'unigram-only'):
+                    convert(source, target)
+                self.assertFalse(target.exists())
+
+    def test_class_options(self):
+        docs = [[0, 1, 2, 3], [1, 2, 3], [4, 0]]
+        with AnyGram(n_threads=1).fit(docs, 5) as lm:
+            for fn, args in ((lm.score, (docs, 6, -1.)), (lm.scores, (docs, 6, -1.)),
+                             (lm.ppl, (docs, 6, -1.)), (lm.bpb, (docs, [4, 3, 2], 6, -1.)),
+                             (lm.score_delete_words, (docs, [(4, [1, 2])], 6, 1.)),
+                             (lm.next_probs, ([0, 1], 6)), (lm.generate, ([0, 1], 5, 6, 1., None, 42))):
+                np.testing.assert_equal(fn(*args, False, True), fn(*args, cache=False, cls=True))
+                with self.assertRaises(ValueError):
+                    fn(*args, cls=1)
+            bits, count = lm.score(docs, cache=True, cls=True)
+            self.assertAlmostEqual(lm.ppl(docs, cache=True, cls=True), 2.**(bits / count))
+            self.assertAlmostEqual(lm.bpb(docs, [4, 3, 2], cache=True, cls=True), bits / 9)
+
     def test_orders(self):
         for o in (1, 2, 3, 4, 6, 8, 'inf'):
             with self.subTest(order=o):
@@ -571,18 +774,18 @@ class TestAnyGram(unittest.TestCase):
         rng = np.random.default_rng(31415)
         V, docs = make_corpus(rng, 0)
         test_docs = [rng.integers(0, V, size=16).tolist() for _ in range(6)] + docs[:4]
-        lm_inf = AnyGram(order='inf', m_prior=50.0, n_threads=4).fit(docs, vocab_size=V)
+        lm_inf = AnyGram(m_prior=50.0, n_threads=4).fit(docs, vocab_size=V)
         with tempfile.TemporaryDirectory() as td:
             path = Path(td) / 'inf.agm'
             lm_inf.save(path)
             with AnyGram.load(path, n_threads=4) as lm_loaded:
                 for n in (1, 2, 3, 6, 10):
-                    lm_n = AnyGram(order=n, m_prior=50.0, n_threads=4).fit(docs, vocab_size=V)
-                    p_sep = np.concatenate(lm_n.scores(test_docs))
+                    lm_n = AnyGram(m_prior=50.0, n_threads=1).fit(docs, V, compact=False)
+                    p_sep = np.concatenate(lm_n.scores(test_docs, order=n))
                     p_uni = np.concatenate(lm_inf.scores(test_docs, order=n))
                     p_ld = np.concatenate(lm_loaded.scores(test_docs, order=n))
                     assert np.array_equal(
-                        p_sep, p_uni), f'order={n} mismatch between separate fit and inf-fit query'
+                        p_sep, p_uni), f'order={n} mismatch between flat and compact query'
                     assert np.array_equal(p_sep, p_ld), f'order={n} mismatch after save/load'
 
     def test_convergence(self):
@@ -600,7 +803,7 @@ class TestAnyGram(unittest.TestCase):
             mutated = block.copy()
             mutated[int(rng.integers(100, 140))] = int(rng.integers(0, 3))
             docs.append([5] + mutated + [6])
-        lm = AnyGram(order='inf', m_prior=50.0, n_threads=4).fit(docs, 8)
+        lm = AnyGram(m_prior=50.0, n_threads=4).fit(docs, 8)
         ref = RefShrinkageMKN(docs, 8, None, m_prior=50.0)
         assert any(k > 96 and d != ref.D_glob for k, d in ref.D_cont.items())
         probes = [block[:i] + [w] for i in (30, 31, 32, 95, 96, 97, 140) for w in (0, 7)]
@@ -641,7 +844,7 @@ class TestAnyGram(unittest.TestCase):
                 mutated[int(rng.integers(0, len(spine)))] = int(rng.integers(0, 4))
             docs.append([4] + mutated + [5])
         docs.extend(rng.integers(0, 6, size=int(rng.integers(4, 15))).tolist() for _ in range(20))
-        lm = AnyGram(order='inf', m_prior=1.0, n_threads=4).fit(docs, vocab_size=6)
+        lm = AnyGram(m_prior=1.0, n_threads=4).fit(docs, vocab_size=6)
         ref = RefShrinkageMKN(docs, 6, None, m_prior=1.0)
         with tempfile.TemporaryDirectory() as td:
             path = Path(td) / 'cap.agm'
@@ -663,7 +866,7 @@ class TestAnyGram(unittest.TestCase):
         block = [0, 1, 2, 3] * 1024
         docs = [[4] + block + [5], [5] + block + [4]]
         query = block + [6] + block
-        lm = AnyGram(order='inf', n_threads=4).fit(docs, vocab_size=8)
+        lm = AnyGram(n_threads=4).fit(docs, vocab_size=8)
         positions = [97, 511, 4095, 4096, 4097, len(query) - 1]
         for n in (1, 2, 3, 6, 12):
             full = lm.scores([query], order=n)[0]
@@ -686,7 +889,7 @@ class TestAnyGram(unittest.TestCase):
         byte_lens = [len(d) * 3 for d in docs]
         with tempfile.TemporaryDirectory() as td:
             p = Path(td) / 'loo.agm'
-            with AnyGram(order='inf', m_prior=1e15, n_threads=4).fit(docs, vocab_size=V) as lm:
+            with AnyGram(m_prior=1e15, n_threads=4).fit(docs, vocab_size=V) as lm:
                 D_glob = lm.global_discount
                 lm.save(p)
                 refs = []
@@ -741,14 +944,14 @@ class TestAnyGram(unittest.TestCase):
                     for m in loaded[1:]:
                         m.free()
 
-        with AnyGram(order=1, n_threads=4).fit(docs, vocab_size=V) as lm1:
-            with self.assertRaises(ValueError):
-                lm1.score(docs, loo=1)
+        with AnyGram(n_threads=4).fit(docs, vocab_size=V) as lm1:
+            self.assertEqual(lm1.score(docs, order=1, loo=1),
+                             lm1.score(docs, order=1, loo=1, cls=True))
 
         # Single-token vocabulary: p == 1 up to 1-ulp rounding must never yield negative bits
         # or be mistaken for an OOV error sentinel.
         v1_docs = [[0] * L for L in (11, 21, 20, 12, 16, 20, 5, 20, 16)]
-        with AnyGram(order='inf', m_prior=1e15, n_threads=3).fit(v1_docs, vocab_size=1) as lm_v1:
+        with AnyGram(m_prior=1e15, n_threads=3).fit(v1_docs, vocab_size=1) as lm_v1:
             for loo in (-1, 1, 0.5):
                 for order in (1, 2, 4, 6, 'inf'):
                     bits, n_tok = lm_v1.score(v1_docs, order=order, loo=loo)
@@ -764,7 +967,7 @@ class TestAnyGram(unittest.TestCase):
             d[:40] + [(d[40] + 1) % 500] + d[41:80] + [(d[80] + 1) % 500] + d[81:]
             for d in long_docs[:10]
         ]
-        with AnyGram(order='inf', n_threads=4).fit(long_docs, vocab_size=500) as lm:
+        with AnyGram(n_threads=4).fit(long_docs, vocab_size=500) as lm:
             # Clean docs: loo=1 == loo=-1 (no 100% match); 0.5 untouched; 0 deducts closest.
             b_clean_std = lm.score(clean, order='inf', loo=-1)[0]
             self.assertAlmostEqual(lm.score(clean, order='inf', loo=1)[0], b_clean_std, places=12)
@@ -799,7 +1002,7 @@ class TestAnyGram(unittest.TestCase):
         # Long duplicate and empty documents exercise Kahn suffix-link tree aggregation.
         long_rep = rng.integers(0, 16, size=4500, dtype=np.uint32).tolist()
         rep_corpus = [long_rep, long_rep[:], long_rep[100:4300], []]
-        with AnyGram(order='inf', n_threads=4).fit(rep_corpus, vocab_size=16) as lm_long:
+        with AnyGram(n_threads=4).fit(rep_corpus, vocab_size=16) as lm_long:
             b_all = lm_long.score(rep_corpus, order='inf', loo=1.0)[0]
             b_rev = lm_long.score(rep_corpus[::-1], order='inf', loo=1.0)[0]
             self.assertAlmostEqual(b_all, b_rev, places=9)
@@ -809,24 +1012,31 @@ class TestAnyGram(unittest.TestCase):
         docs = [[4, 4, 2], [0, 1, 0, 1, 2], [2, 0, 2], [1, 4], []]
         opts = dict(vocab_size=7, m_prior=25.)
         for w, parts in [(4, (0, 1)), (4, (1, 1, 0)), (6, (0, 1))]:
-            edited = [[u for x in doc for u in (parts if x == w else (x,))] for doc in docs]
+            edited = [[u for x in doc for u in (parts if x == w else (x, ))] for doc in docs]
             with AnyGram(n_threads=1, m_prior=25.).fit(docs, 7) as old, \
                  AnyGram(n_threads=1, m_prior=25.).fit(edited, 7) as new:
                 for order in (1, 2, 3, 6, 'inf'):
                     for cache in (False, True):
                         for loo in (False, True):
-                            refs = reference_deletion(docs, order=order, split=(w, parts),
-                                                      cache=cache, loo=loo, **opts)
+                            refs = reference_deletion(docs,
+                                                      order=order,
+                                                      split=(w, parts),
+                                                      cache=cache,
+                                                      loo=loo,
+                                                      **opts)
                             query = dict(order=order, cache=cache, loo=1. if loo else -1.)
                             a, f = old.scores(docs, **query), new.scores(edited, **query)
                             for d, r, before, after in zip(docs, refs, a, f):
                                 np.testing.assert_allclose(r.before, before, rtol=0., atol=1e-11)
                                 np.testing.assert_allclose(r.after, after, rtol=0., atol=1e-11)
-                                offsets = np.r_[0, np.cumsum([len(parts) if x == w else 1 for x in d],
-                                                             dtype=np.int64)]
+                                offsets = np.r_[0,
+                                                np.cumsum([len(parts) if x == w else 1 for x in d],
+                                                          dtype=np.int64)]
                                 aligned = [sum(after[i:j]) for i, j in zip(offsets, offsets[1:])]
-                                np.testing.assert_allclose(r.fixed_gain + r.discount, before - aligned,
-                                                           rtol=0., atol=1e-11)
+                                np.testing.assert_allclose(r.fixed_gain + r.discount,
+                                                           before - aligned,
+                                                           rtol=0.,
+                                                           atol=1e-11)
                                 if w not in d:
                                     self.assertFalse(r.left.any() or r.history.any())
                                 if d:
@@ -1362,7 +1572,7 @@ class TestAnyGram(unittest.TestCase):
     def test_next_probs_and_generate(self):
         rng = np.random.default_rng(202612)
         V, docs = make_corpus(rng, 0)
-        lm = AnyGram(order='inf', m_prior=50.0, n_threads=4).fit(docs, vocab_size=V)
+        lm = AnyGram(m_prior=50.0, n_threads=4).fit(docs, vocab_size=V)
         prefixes = [[], [docs[0][0]], docs[0][:3], docs[0][:7], [V - 1, 0, 1]]
         with tempfile.TemporaryDirectory() as td:
             p = Path(td) / 'gen.agm'
@@ -1469,10 +1679,8 @@ class TestAnyGram(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as td:
             p = Path(td) / 'cache.agm'
-            lm = AnyGram(order='inf', m_prior=50.0, n_threads=4).fit(docs, vocab_size=V)
-            lm_raw = AnyGram(order='inf', m_prior=50.0, n_threads=1).fit(docs,
-                                                                         vocab_size=V,
-                                                                         compact=False)
+            lm = AnyGram(m_prior=50.0, n_threads=4).fit(docs, vocab_size=V)
+            lm_raw = AnyGram(m_prior=50.0, n_threads=1).fit(docs, vocab_size=V, compact=False)
             lm.save(p)
             models = [
                 lm,
@@ -1506,7 +1714,7 @@ class TestAnyGram(unittest.TestCase):
                 self.assertEqual(lm.score(probe), lm.score(probe, cache=False))
                 self.assertTrue(
                     np.array_equal(lm.next_probs(probe[2]), lm.next_probs(probe[2], cache=False)))
-                empty_lm = AnyGram(order='inf').fit([], vocab_size=8)
+                empty_lm = AnyGram().fit([], vocab_size=8)
                 e_probs = empty_lm.next_probs([2, 3, 2, 3, 2], cache=True)
                 self.assertAlmostEqual(float(e_probs.sum()), 1.0, places=12)
                 self.assertGreater(e_probs[3], e_probs[2])
@@ -1553,7 +1761,7 @@ class TestAnyGram(unittest.TestCase):
                         cur.append(w)
 
                 # 4. Exact LOO + cache parity (frozen global discount, m_prior=1e15).
-                with AnyGram(order='inf', m_prior=1e15, n_threads=4).fit(docs, vocab_size=V) as lml:
+                with AnyGram(m_prior=1e15, n_threads=4).fit(docs, vocab_size=V) as lml:
                     D_glob = lml.global_discount
                     refs = []
                     for i in range(len(docs)):
@@ -1625,9 +1833,8 @@ class TestAnyGram(unittest.TestCase):
                         seq[q0:q0 + 4] = seq[p0:p0 + 4]
                     b_docs.append(seq)
                 b_splits = [(w, (w % 15, (w * 3) % 15)) for w in range(20, 45)]
-                with AnyGram(order='inf', m_prior=1e15, n_threads=4).fit(b_docs,
-                                                                         vocab_size=Vb,
-                                                                         compact=False) as lmb:
+                with AnyGram(m_prior=1e15, n_threads=4).fit(b_docs, vocab_size=Vb,
+                                                            compact=False) as lmb:
                     base_bits, _ = lmb.score(b_docs, order='inf', loo=1.0, cache=True)
                     lg_b, rg_b, _ = lmb.score_delete_words(b_docs,
                                                            b_splits,
@@ -1640,9 +1847,8 @@ class TestAnyGram(unittest.TestCase):
                 true_loss = []
                 for w, seq in b_splits:
                     d2 = [[t for x in d for t in (seq if x == w else (x, ))] for d in b_docs]
-                    with AnyGram(order='inf', m_prior=1e15, n_threads=4).fit(d2,
-                                                                             vocab_size=Vb,
-                                                                             compact=False) as lm2:
+                    with AnyGram(m_prior=1e15, n_threads=4).fit(d2, vocab_size=Vb,
+                                                                compact=False) as lm2:
                         b2, _ = lm2.score(d2, order='inf', loo=1.0, cache=True)
                     true_loss.append(b2 - base_bits)
                 r_cache = float(np.corrcoef(pred_loss, true_loss)[0, 1])
@@ -1677,8 +1883,8 @@ class TestAnyGram(unittest.TestCase):
         lens = np.array([6, 6], dtype=np.int32)
         viewed = _to_u32(flat)
         assert viewed.dtype == np.uint32 and np.shares_memory(viewed, flat)
-        lm32 = AnyGram(order='inf', n_threads=2).fit((flat, lens), vocab_size=4)
-        lm64 = AnyGram(order='inf', n_threads=2).fit(docs.astype(np.uint32), vocab_size=4)
+        lm32 = AnyGram(n_threads=2).fit((flat, lens), vocab_size=4)
+        lm64 = AnyGram(n_threads=2).fit(docs.astype(np.uint32), vocab_size=4)
         for probe in (flat[::2], flat.astype(np.int64), docs):
             assert lm32.score(probe) == lm64.score(probe)
         neg = np.array([-1, 0], dtype=np.int32)
@@ -1708,7 +1914,7 @@ class TestAnyGram(unittest.TestCase):
         try:
             os.dup2(wfd, 2)
             docs = [[0, 1, 2, 0, 1, 2], [2, 1, 0]]
-            AnyGram(order='inf', n_threads=2, verbose=True).fit(docs, 3)
+            AnyGram(n_threads=2, verbose=True).fit(docs, 3)
         finally:
             os.dup2(saved, 2)
             os.close(saved)
@@ -1726,8 +1932,8 @@ class TestAnyGram(unittest.TestCase):
         V = 16
         block = rng.integers(0, V, size=270_000).tolist()
         docs = [block + [0] + block, block + [1] + block, [0, 1, 2, 3]]
-        m1 = AnyGram(order='inf', n_threads=1).fit(docs, V)
-        m8 = AnyGram(order='inf', n_threads=8).fit(docs, V)
+        m1 = AnyGram(n_threads=1).fit(docs, V)
+        m8 = AnyGram(n_threads=8).fit(docs, V)
         probes = [d[:300] for d in docs] + [rng.integers(0, V, size=200).tolist()]
         for n in (1, 2, 3, 6, 'inf'):
             a = np.concatenate(m1.scores(probes, order=n))
@@ -1741,8 +1947,8 @@ class TestAnyGram(unittest.TestCase):
         skew = (rng.random(350_000) > 0.85).astype(np.uint32) * rng.integers(
             1, V, size=350_000, dtype=np.uint32)
         sdocs = [skew[:175_000], skew[175_000:]]
-        s1 = AnyGram(order='inf', n_threads=1).fit(sdocs, V)
-        s8 = AnyGram(order='inf', n_threads=8).fit(sdocs, V)
+        s1 = AnyGram(n_threads=1).fit(sdocs, V)
+        s8 = AnyGram(n_threads=8).fit(sdocs, V)
         sp = [sdocs[0][:200], rng.integers(0, V, size=200, dtype=np.uint32)]
         assert np.array_equal(np.concatenate(s1.scores(sp, order='inf')),
                               np.concatenate(s8.scores(sp, order='inf')))
@@ -1769,12 +1975,12 @@ class TestAnyGram(unittest.TestCase):
             agm = Path(td) / 'model.agm'
             assert lib.ag_save(h64, str(agm).encode()) == 0
             raw = agm.read_bytes()
-            assert raw[:8] == b'ANYGRAM1'
+            assert raw[:8] == b'ANYGRAM2'
 
             lay = raw[72:80]
             assert lay[:4] == bytes([4, 4, 6, 2])
             blobs, pos = [], 64
-            for w in ag1_blob_widths(raw):
+            for w in blob_widths(raw):
                 n = struct.unpack_from('<Q', raw, pos)[0]
                 nbytes = n * w
                 blobs.append(raw[pos + 8:pos + 8 + nbytes])
@@ -1837,13 +2043,16 @@ class TestAnyGram(unittest.TestCase):
                 np.frombuffer(blobs[26], dtype='<f8')
             ]
             flat_bytes = 64 + sum(a.nbytes + 8 for a in flat_arrays)
-            assert agm.stat().st_size < 0.65 * flat_bytes
+            word_bytes = 64 + sum(8 + ((len(b) + 7) & ~7) for b in blobs[:27])
+            assert word_bytes < 0.65 * flat_bytes
+            assert agm.stat().st_size == word_bytes + sum(8 + ((len(b) + 7) & ~7)
+                                                          for b in blobs[27:])
 
             ref = AnyGram.load(agm, n_threads=4)
             unpacked = AnyGram.load(agm, n_threads=4, unpack=True)
             unpacked_resave = Path(td) / 'unpacked_resave.agm'
             unpacked.save(unpacked_resave)
-            mem = AnyGram(order='inf', m_prior=50.0, n_threads=4).fit(docs, V)
+            mem = AnyGram(m_prior=50.0, n_threads=4).fit(docs, V)
             models = [('in_memory', mem), ('unpacked', unpacked),
                       ('unpacked_resave', AnyGram.load(unpacked_resave, n_threads=4))]
             for name, m in models:
@@ -1854,20 +2063,20 @@ class TestAnyGram(unittest.TestCase):
             lib.ag_free(h64)
             ref.free()
 
-            uni = AnyGram(order=1, n_threads=2).fit(docs, V)
+            uni = AnyGram(n_threads=2).fit(docs, V)
             uni_path = Path(td) / 'uni.agm'
             uni.save(uni_path)
             for up in (False, True):
                 with AnyGram.load(uni_path, n_threads=2, unpack=up) as u2:
-                    assert np.array_equal(np.concatenate(uni.scores(test_docs)),
-                                          np.concatenate(u2.scores(test_docs)))
+                    assert np.array_equal(np.concatenate(uni.scores(test_docs, order=1)),
+                                          np.concatenate(u2.scores(test_docs, order=1)))
 
             # Large vocabulary (>= 65535) keeps 8-byte edges and 4-byte corpus, and a hub token
             # followed by 66k distinct tokens forces a heavy (> 65536-edge) 256-state CSR block.
             big_v = 70000
             hub_doc = [0] + list(range(1, 66000)) + [0, 1, 2, 3]
             big_docs = [hub_doc] + [rng.integers(0, big_v, size=300).tolist() for _ in range(4)]
-            big_lm = AnyGram(order='inf', m_prior=50.0, n_threads=4).fit(big_docs, big_v)
+            big_lm = AnyGram(m_prior=50.0, n_threads=4).fit(big_docs, big_v)
             big_path = Path(td) / 'big_v.agm'
             big_lm.save(big_path)
             assert big_path.read_bytes()[74:76] == bytes([8, 4])
@@ -1912,7 +2121,7 @@ class TestAnyGram(unittest.TestCase):
                 layout = list(raw[72:80])
                 assert layout[:2] == [4, 4]
                 pos, blobs = 64, []
-                for width in ag1_blob_widths(raw):
+                for width in blob_widths(raw):
                     n = struct.unpack_from('<Q', raw, pos)[0]
                     blobs.append((n, raw[pos + 8:pos + 8 + n * width]))
                     pos += 8 + ((n * width + 7) & ~7)
@@ -2005,9 +2214,8 @@ class TestAnyGram(unittest.TestCase):
             (30, (0, 1, 2)),
         ]
         for order in (1, 2, 3, 6, 'inf'):
-            with AnyGram(order='inf', m_prior=50.0, n_threads=4).fit(merged_docs,
-                                                                     vocab_size=32,
-                                                                     compact=False) as lm:
+            with AnyGram(m_prior=50.0, n_threads=4).fit(merged_docs, vocab_size=32,
+                                                        compact=False) as lm:
                 assert lm.vocab_size == 32
                 lg, rg, cc = lm.score_delete_words(merged_docs, splits, order=order)
                 assert lg.shape == (7, ) and rg.shape == (7, ) and cc.shape == (7, )
@@ -2019,8 +2227,7 @@ class TestAnyGram(unittest.TestCase):
 
                 # Compact model parity with unpacked fit(compact=False) view across loo=1.0, -1.0, 0.5.
                 near = [merged_docs[0][:-1] + [(merged_docs[0][-1] + 1) % 16]]
-                with AnyGram(order='inf', m_prior=50.0, n_threads=4).fit(merged_docs,
-                                                                         vocab_size=32) as lmc:
+                with AnyGram(m_prior=50.0, n_threads=4).fit(merged_docs, vocab_size=32) as lmc:
                     for test_d, l_thr in ((merged_docs, 1.0), (merged_docs, -1.0), (near, 0.5)):
                         la, ra, ca = lm.score_delete_words(test_d, splits, order=order, loo=l_thr)
                         lb, rb, cb = lmc.score_delete_words(test_d, splits, order=order, loo=l_thr)
@@ -2063,23 +2270,26 @@ class TestAnyGram(unittest.TestCase):
                 elg, erg, ecc = lm.score_delete_words([[], []], splits[:2], order=order)
                 assert np.all(elg == 0.0) and np.all(erg == 0.0) and np.all(ecc == 0)
 
-        # fit(compact=False) save() -> load() roundtrip parity and order=1 rejection.
+        # fit(compact=False) save() -> load() roundtrip parity and order=1 query.
         with tempfile.TemporaryDirectory() as td:
             p = Path(td) / 'unpacked.agm'
-            with AnyGram(order='inf', m_prior=50.0, n_threads=4).fit(merged_docs,
-                                                                     vocab_size=32,
-                                                                     compact=False) as lm_u:
+            with AnyGram(m_prior=50.0, n_threads=4).fit(merged_docs, vocab_size=32,
+                                                        compact=False) as lm_u:
                 b0, _ = lm_u.score(merged_docs, order='inf', loo=1.0)
                 lm_u.save(p)
             with AnyGram.load(p, n_threads=4) as lm_l:
                 b1, _ = lm_l.score(merged_docs, order='inf', loo=1.0)
                 assert abs(b0 - b1) <= 1e-11 * max(1.0, abs(b0))
-        with AnyGram(order=1, n_threads=4).fit(merged_docs, vocab_size=32) as lm1:
-            with self.assertRaises(ValueError):
-                lm1.score_delete_words(merged_docs, splits[:2], order=1)
+        with AnyGram(n_threads=4).fit(merged_docs, vocab_size=32) as lm1:
+            for cls in (False, True):
+                left, right, counts = lm1.score_delete_words(merged_docs,
+                                                             splits[:2],
+                                                             order=1,
+                                                             cls=cls)
+                assert np.isfinite(left + right).all() and len(counts) == 2
         for bad_docs in ([[1.5, 2.0]], [[True, False]], [[1 << 32]]):
             with self.assertRaises(ValueError):
-                AnyGram(order='inf', n_threads=2).fit(bad_docs, vocab_size=16)
+                AnyGram(n_threads=2).fit(bad_docs, vocab_size=16)
 
 
 def test_32_vs_64_bit_parity():
@@ -2115,7 +2325,7 @@ def test_32_vs_64_bit_parity():
             h64 = lib.ag_fit_64(flat, lens, len(lens), V, 0, 50.0, 1e-4, 4, 0)
             assert h64
             p32, p64 = Path(td) / f'm32_{trial}.agm', Path(td) / f'm64_{trial}.agm'
-            AnyGram(order='inf', m_prior=50.0, n_threads=4).fit(docs, V).save(p32)
+            AnyGram(m_prior=50.0, n_threads=4).fit(docs, V).save(p32)
             assert lib.ag_save(h64, str(p64).encode()) == 0
             lib.ag_free(h64)
             assert struct.unpack('<I', p32.read_bytes()[56:60])[0] == 0
@@ -2145,11 +2355,10 @@ def test_limit_convergence_and_nesting():
     rng = np.random.default_rng(777)
     V, docs = make_corpus(rng, 0)
     test_docs = [d[:10] for d in docs[:6]] + [rng.integers(0, V, size=9).tolist() for _ in range(4)]
-    p_inf = np.concatenate(
-        AnyGram(order='inf', m_prior=50.0, n_threads=4).fit(docs, V).scores(test_docs))
-    p_16 = np.concatenate(
-        AnyGram(order=16, m_prior=50.0, n_threads=4).fit(docs, V).scores(test_docs))
-    p_6 = np.concatenate(AnyGram(order=6, m_prior=50.0, n_threads=4).fit(docs, V).scores(test_docs))
+    with AnyGram(m_prior=50.0, n_threads=4).fit(docs, V) as lm:
+        p_inf = np.concatenate(lm.scores(test_docs))
+        p_16 = np.concatenate(lm.scores(test_docs, order=16))
+        p_6 = np.concatenate(lm.scores(test_docs, order=6))
     # All test prefixes have length <= 9 < 15, and longest match <= 9: order=16 must equal order=inf.
     assert np.allclose(2.0**(-p_inf), 2.0**(-p_16), rtol=1e-11, atol=1e-15)
     # Wherever the longest matched suffix is < 5, order=6 and order=inf share every level.
@@ -2161,7 +2370,7 @@ def test_long_match_over_hist_k():
     rng = np.random.default_rng(42)
     template = rng.integers(0, 20, size=140).tolist()
     docs = [[i] + template + [20 + i] for i in range(3)]
-    lm = AnyGram(order='inf', n_threads=2).fit(docs, vocab_size=32)
+    lm = AnyGram(n_threads=2).fit(docs, vocab_size=32)
     lp = lm.scores([template])[0]
     # Inside the verbatim template (after warm-up), continuation c* = 1 (single doc prefix) and
     # probability mass on the observed next token should be strictly positive and high relative to others.
@@ -2174,19 +2383,18 @@ def test_save_load_threads_and_metrics(tmp_path):
     V, docs = make_corpus(rng, 1)
     test_docs = [rng.integers(0, V, size=15).tolist() for _ in range(10)]
     for order in (3, 'inf'):
-        lm1 = AnyGram(order=order, n_threads=1).fit(docs, V)
-        lm8 = AnyGram(order=order, n_threads=8).fit(docs, V)
-        b1, n1 = lm1.score(test_docs)
-        b8, n8 = lm8.score(test_docs)
+        lm1 = AnyGram(n_threads=1).fit(docs, V)
+        lm8 = AnyGram(n_threads=8).fit(docs, V)
+        b1, n1 = lm1.score(test_docs, order=order)
+        b8, n8 = lm8.score(test_docs, order=order)
         assert abs(b1 - b8) < 1e-9 and n1 == n8 == 150
         path = tmp_path / f'model_{order}.agm'
         lm1.save(path)
         with AnyGram.load(path, n_threads=4) as loaded:
-            b_load, _ = loaded.score(test_docs)
+            b_load, _ = loaded.score(test_docs, order=order)
             assert abs(b1 - b_load) < 1e-12
-            assert loaded.order == order
-            ppl = loaded.ppl(test_docs)
-            bpb = loaded.bpb(test_docs, [45] * 10)
+            ppl = loaded.ppl(test_docs, order=order)
+            bpb = loaded.bpb(test_docs, [45] * 10, order=order)
             assert math.isclose(ppl, 2.0**(b1 / 150), rel_tol=1e-12)
             assert math.isclose(bpb, b1 / 450.0, rel_tol=1e-12)
         per_doc = lm1.scores(test_docs, order=order)
@@ -2195,23 +2403,23 @@ def test_save_load_threads_and_metrics(tmp_path):
 
 
 def test_edge_cases():
-    lm = AnyGram(order='inf').fit([[0, 1, 0, 1], []], vocab_size=4)
+    lm = AnyGram().fit([[0, 1, 0, 1], []], vocab_size=4)
     lps = lm.scores([[], [2, 3, 0]])
     assert len(lps[0]) == 0 and len(lps[1]) == 3
     assert np.all(np.isfinite(lps[1]))
-    uni = AnyGram(order=1).fit([[0, 0, 1]], vocab_size=4)
-    lps = uni.scores([[0, 0], [1, 0]])
+    uni = AnyGram().fit([[0, 0, 1]], vocab_size=4)
+    lps = uni.scores([[0, 0], [1, 0]], order=1)
     assert math.isclose(lps[0][1], lps[1][1], rel_tol=1e-12)  # order=1 is context-independent
 
     # Empty corpus with explicit vocab_size -> uniform distribution.
-    empty_lm = AnyGram(order='inf').fit([], vocab_size=8)
+    empty_lm = AnyGram().fit([], vocab_size=8)
     bits, nt = empty_lm.score([[0, 3, 7]])
     assert nt == 3 and math.isclose(bits, 9.0, rel_tol=1e-12)
 
     # Empty documents at the start / middle / end (consecutive SEPs in the streamed corpus).
     padded_docs = [[], [0, 1, 0, 2], [], [], [2, 1, 0], []]
     probe = [[0, 1, 2, 0], [2, 0, 1], [1, 1, 3]]
-    lm_pad = AnyGram(order='inf', n_threads=4).fit(padded_docs, vocab_size=4)
+    lm_pad = AnyGram(n_threads=4).fit(padded_docs, vocab_size=4)
     for n in (2, 4, 'inf'):
         ref = RefShrinkageMKN(padded_docs, 4, None if n == 'inf' else n)
         got = np.concatenate(lm_pad.scores(probe, order=n))
@@ -2227,28 +2435,22 @@ def test_edge_cases():
 
     # Negative token IDs must raise a clear error.
     try:
-        AnyGram(order=2).fit([[0, -1]], vocab_size=4)
+        AnyGram().fit([[0, -1]], vocab_size=4)
         raise AssertionError('expected ValueError for negative token ID')
     except ValueError:
         pass
 
-    # Default order='inf', compatibility aliases (math.inf / None), invalid orders, and finite->inf guard.
     for alias in ('inf', 'INF', 'infinity', math.inf, None):
-        assert AnyGram(order=alias).order == 'inf'
-    assert AnyGram().order == 'inf'
-    for bad_ord in ('abc', 0, -2, 2.5, True, False, -math.inf, math.nan):
-        try:
-            AnyGram(order=bad_ord)
-            raise AssertionError(f'expected ValueError for order={bad_ord!r}')
-        except ValueError:
-            pass
-    lm3 = AnyGram(order=3).fit([[0, 1, 2, 0, 1]], vocab_size=4)
-    for bad_q in ('inf', math.inf, 4):
-        try:
-            lm3.score([[0, 1, 2]], order=bad_q)
-            raise AssertionError(f'expected ValueError querying order={bad_q!r} on order=3 model')
-        except ValueError:
-            pass
+        assert lm.score(probe, order=alias) == lm.score(probe)
+    for bad_ord in ('abc', 0, -2, 2.5, True, False, -math.inf, math.nan, 2**32):
+        with np.testing.assert_raises(ValueError):
+            lm.score(probe, order=bad_ord)
+    for kw in ({'order': 3}, {'cls': True}, {'class_ids': []}):
+        with np.testing.assert_raises(TypeError):
+            AnyGram(**kw)
+    with np.testing.assert_raises(TypeError):
+        AnyGram(3)
+    assert not hasattr(lm, 'order')
 
     # Invalid hyperparameters and mismatched (flat, lens) buffers raise clear ValueErrors.
     for bad_kw in ({
@@ -2272,12 +2474,12 @@ def test_edge_cases():
     for bad_docs in ((np.array([0, 1, 2], dtype=np.uint32), np.array([2], dtype=np.uint32)),
                      (np.array([0, 1], dtype=np.uint32), np.array([-1, 3], dtype=np.int32))):
         try:
-            AnyGram(order=2).fit(bad_docs, vocab_size=4)
+            AnyGram().fit(bad_docs, vocab_size=4)
             raise AssertionError('expected ValueError for mismatched/negative (flat, lens)')
         except ValueError:
             pass
     try:
-        AnyGram(order=2).fit([[0, 1]], vocab_size=1 << 23)
+        AnyGram().fit([[0, 1]], vocab_size=1 << 23)
         raise AssertionError('expected ValueError for vocab_size >= 2^23')
     except ValueError:
         pass
@@ -2285,9 +2487,9 @@ def test_edge_cases():
     # save/load preserves metadata and supports context-manager cleanup.
     with tempfile.TemporaryDirectory() as td:
         p = Path(td) / 'meta.agm'
-        AnyGram(order=4, m_prior=123.0, eps=1e-3).fit([[0, 1, 2]], vocab_size=5).save(p)
+        AnyGram(m_prior=123.0, eps=1e-3).fit([[0, 1, 2]], vocab_size=5).save(p)
         with AnyGram.load(p) as loaded:
-            assert loaded.order == 4 and loaded.vocab_size == 5
+            assert loaded.vocab_size == 5
             assert loaded.m_prior == 123.0 and math.isclose(loaded.eps, 1e-3)
         assert loaded._handle is None
 

@@ -14,7 +14,11 @@
 
 ### 单文件阅读路线
 
-在 `_core.cpp` 中搜索 `// [章号]` 或 `// [章号.节号]`。首次阅读概率模型，建议先看 `[3.2]` 的 `CountRow → MknRow → Affine → Prediction`，再读 `[7.2]` 的 `score_step`。研究删词微扰，从 `[8.7]` 的 `DeletionScan::run` 开始。
+在 `_core.cpp` 中搜索 `// [章号]` 或 `// [章号.节号]`，可以沿三条路线阅读：
+
+- **一行概率怎样变成一次预测？** 从 `[3.2]` 的 `CountRow → MknRow → Affine → Prediction` 读到 `[7.2]` 的 `score_step`。打分与生成共用 `walk_rows`。
+- **一张类别票怎样参与预测？** `[5.7]` 的 `partition` 给词分组，`[5.8]` 的 `ClassIndex` 保存票数。留一时 `[6.6]` 的 `ClassFold` 扣票，预测时 `[7.2]` 的 `ClassRows` 分配概率。可对照[词类公式](algorithm.md#8-词类共享cls)。
+- **拆词怎样改变损失？** 从 `[8.7]` 的 `DeletionScan::run` 看扫描顺序，再比较 `WordEdits` 和 `ClassEdits` 如何修正基底。
 
 | 源码章节 | 主要问题 | 入口 |
 | :--- | :--- | :--- |
@@ -26,7 +30,7 @@
 | `[6]` 统计与留一 | 当前上下文和当前折的计数是多少？ | `Statistics`、`Cursor`、`ExclTable` |
 | `[7]` 预测 | 打分和采样如何共用一条回退链？ | `WordRows`、`walk_rows`、`score_step`、`sample_impl` |
 | `[8]` 删词微扰 | 拆词如何改变源位置和后文的损失？ | `WordEdits`、`del_score_step`、`del_score_restored`、`DeletionScan` |
-| `[9]` 对外接口 | 如何选择位宽并调用引擎？ | `fit_dispatch`、`ag_fit`、`ag_score` |
+| `[9]` 对外接口 | 如何选择位宽并调用引擎？ | `fit_dispatch`、`ag_fit`、`ag_score_ex` |
 
 ### 通用组件
 
@@ -39,7 +43,7 @@
 | `RankBits` | Poppy 两级秩位图：1 bit/元素存 `bits` + 每 8 个 64-bit 字（512 位）存一个 24 字节 `RankBlock{uint64_t base; uint16_t sub[8];}`，实现 $`O(1)`$ `contains(i)` 与 `rank(i)`，空间仅约 1.375 bit/元素。 |
 | `SparseU8<WideT>` | 窄主表 + 有序溢出表：值小于 $`255`$（`OV = 255`）直接存 1 字节 `main[i]`；极少数 $`\ge 255`$ 的项标为 `255` 并按下标升序存入 `(ov_idx, ov_val)`，查询时二分查找。 |
 | `CompactCSR` | 每 256 个状态存 1 个 64 位基址 `blk_off`，块内每状态存 `uint16_t` 偏移 `local[v]`（约 2.03 B/状态）；极少数跨度 $`\ge 65536`$ 条边的重块在位图 `heavy_blk` 中标 1，其 257 个精确 64 位偏移存入 `heavy_off`。 |
-| `FlatNode<IdxT>` | `unpack=True` 专用缓存行对齐 AoS 结构体：`alignas(32/64)`，打包 `edge_begin / link / len / occ / tot_cs / cstar / gamma`，`static_assert` 锁死 32 位索引恰好 32 B、64 位恰好 64 B，将后缀跳转由 5～7 次随机数组访存压成 1 次缓存行命中。 |
+| `FlatNode<IdxT>` | `compact=False` 构建或 `unpack=True` 加载时使用的缓存行对齐 AoS 结构体：`alignas(32/64)`，打包 `edge_begin / link / len / occ / tot_cs / cstar / gamma`，`static_assert` 锁死 32 位索引恰好 32 B、64 位恰好 64 B，将后缀跳转由 5～7 次随机数组访存压成 1 次缓存行命中。 |
 
 ## 2. 索引结构与内存布局
 
@@ -56,7 +60,7 @@
 | 2 | $`S_{\mathrm{rep}} \lt 2^{32}-1`$ | 64 | 40 | 32 | 40 | 39.7 |
 | 3 | 其余 | 64 | 40 | 40 | 40 | 41.6 |
 
-如果第 0 档的边偏移溢出，构建器会自动升档。30 GB 语料在第 2、3 档的峰值分别为 38.5 和 40.3 B/token。`compact_from` 从构建数组直接生成 `ANYGRAM1`，文件头 `flags` 的最低位标记 `IdxT` 位宽。
+如果第 0 档的边偏移溢出，构建器会自动升档。30 GB 语料在第 2、3 档的峰值分别为 38.5 和 40.3 B/token。`compact_from` 从构建数组直接生成 `ANYGRAM2`，文件头 `flags` 的最低位标记 `IdxT` 位宽。
 
 ### 2.2 状态与转移
 
@@ -77,7 +81,7 @@
 
 打分时，各线程共享训练好的索引。开启[在线文档缓存](#44-在线文档缓存)后，各线程独立复用自己的 `PrefixCache`，在每篇文档开始时清空计数。
 
-`Documents` 统一表示训练和查询批次。`offsets[d]` 是文档在输入数组中的起点；训练流在开头和每篇文末插入 `SEP`，对应的 `corpus_begin(d)` 为 `offsets[d] + d + 1`。`fit_impl` 并行校验全部 `tokens[i] < vocab_size`。若 `order == 1` 或 `N + n_docs == 0`，直接建立单根模型并调用 `compact_from`。一般情形分五步：
+`Documents` 统一表示训练和查询批次。`offsets[d]` 是文档在输入数组中的起点；训练流在开头和每篇文末插入 `SEP`，对应的 `corpus_begin(d)` 为 `offsets[d] + d + 1`。`fit_impl` 并行校验全部 `tokens[i] < vocab_size`。若 `N + n_docs == 0`，直接建立单根模型并调用 `compact_from`。一般情形分六步：
 
 ### 3.1 反转流与并行后缀数组 + Kasai LCP（`parallel_sa_lcp`）
 
@@ -104,13 +108,17 @@
 ### 3.5 原地紧凑化（`compact()`）
 
 - 并行构建 `gamma_idx / gamma_vals`、`link32` / `root32`（`build_slim32` 检查最大值是否落入 32 位）、4 张 `SparseU8`、`CompactCSR`；若满足 $`V \lt 65535`$ 且 $`S_{\mathrm{rep}} + M \le 2^{32}`$，`pack_edges6` 在原 8 字节 `edge_td` 缓冲区内顺序前向压成 6 字节边（Linux 下对尾部空闲页调用 `madvise(MADV_DONTNEED)` 及时归还物理页），最后释放全部构建期宽数组。
+### 3.6 词类与续接列（`ClassIndex`）
+
+后缀数组释放前，`ClassEvidence` 按桶收集唯一后缀的位置和后缀链接的代表位置。词索引建好后，`partition` 学习词类。`collect_class_rows` 在每个有效状态按类别和后继词归并不同左邻的票，`ClassWork::select` 计算逐类型留一收益。只在收益超过 $`\ln(32M)`$ 纳特时保留该行，$`M`$ 为含分隔符的训练流长度。此处的 32 是筛选预算的固定系数；类别掩码使用 64 位。各线程按固定次序合并结果。
+
 
 ## 4. 流式打分、下一词分布与自回归采样
 
 ### 4.1 状态推进与批量打分
 
 - **回退顺序 `Cursor::pop`**：`trim` 先按查询阶数截断历史。对游标的副本反复调用 `pop`，先访问唯一后缀，再沿后缀链接访问重复状态。每个 `Span` 描述一段深度：最高一层可能用原始计数（`Raw`）或续接计数（`Continuation`），其余层合成一个均匀区间。`Uniform` 表示整段均匀。`walk_rows` 统一选取每段的计数来源、折扣和回退权重。`score_step` 在这一行点查目标词，`fill_next_probs` 则把上层权重先除以行总量，再遍历非 `SEP` 出边分配概率。两者使用同一条回退链，浮点乘除顺序各自固定。
-- **批量打分（`ag_score` → `score_impl`）**：`Documents::schedule` 将非空文档按长度降序排列。每个线程通过 `consume` 每次领取 8 篇（LOO 为 4 篇），跨批次复用工作区，最终按输入顺序归约。`score_step` 每个祖先只查一次 `trans`，用 `Hit` 记下最长命中和最长重复命中。`apply_hits` 据此推进游标；只需推进而无需打分时用 `advance`。
+- **批量打分（`ag_score_ex` → `score_impl`）**：`Documents::schedule` 将非空文档按长度降序排列。每个线程通过 `consume` 每次领取 8 篇（LOO 为 4 篇），跨批次复用工作区，最终按输入顺序归约。`score_step` 每个祖先只查一次 `trans`，用 `Hit` 记下最长命中和最长重复命中。`apply_hits` 据此推进游标；只需推进而无需打分时用 `advance`。
 - **有限阶按需准备（`prepare_top_impl`）**：`resolve_query_order` 统一检查查询阶合法性并触发 `prepare_top(order)`。该函数仅扫 `S_rep` 统计覆盖长度 `order` 的频次直方图，用精确恒等式 $`n_1^{\mathrm{raw}}(n) = (M - n + 1) - \sum \mathrm{occ}[v]`$ 恢复单例数得到 `D_top`，再用 `RankBits top_idx` 稀疏构建覆盖长度 `order - 1` 的状态顶层回退权重 `top_vals`。
 
 **扩展一行的概率。** `[7.2]` 的 `WordRows` 给出默认规则。对一个固定前缀，`direct` 在显式续接行的有效出边间重新分配直接质量，各项之和须为 $`1-\gamma`$；`finish` 用归一化的基底算完回退链。两者共用词模型的回退系数，因此 Cache 门控只依赖历史。一阶和文首直接使用经验分布。可选的 `lookup` 和 `weights` 用于加速查边和读取预计算权重；文档留一始终从当前折的统计量取得权重。
@@ -124,6 +132,8 @@
 3. **查询统计量**。`Statistics<Compact, LOO>` 绑定索引视图与排除表。`Compact` 选择存储布局，`LOO` 选择全语料或扣除一篇文档后的统计量。`occ` 查询原始次数，`cstar` 查询不同左邻数，`node_raw` 和 `node_cont` 查询整行。`FoldTotals` 分别保存词频总数与续接总数。打分期间排除计数只读，`context` 按需准备派生统计，折扣桶变化缓存在当前线程的排除表中。
 
 例如，`[0,1,2]` 出现一次，`[3,1,2]` 出现两次。扣掉第一篇后，`1,2` 的原始次数从 3 降到 2，不同左邻数从 2 降到 1。`check_statistics` 同时检查了这两条路径。
+
+**怎样知道该撤回哪个类别的票？** 对后缀链接 $`xh\to h`$，若 $`xh`$ 在被排除文档中结束于位置 $`i`$，则左邻 $`x`$ 就在 $`i-\lvert h\rvert`$。`build_excl_table` 为直接命中的状态记下一个结束位置，沿链接补入父状态时沿用子状态的结束位置。唯一类型则在同一次扫描中记录左邻与后继。`ClassFold` 从排除表读出这些信息，仅当搭配的最后一次出现消失时才撤票。覆盖率匹配时，位置以被扣除的训练文档为准。有限阶 $`n`$ 只需要 $`\lvert h\rvert\le n-2`$ 的类别行，因此二阶只扣类别基底。
 
 ### 4.3 下一词分布与采样
 
@@ -141,19 +151,19 @@
 | 分布与生成 | `mix_probs` | 逆向合并各层缩放系数，将局部计数加到全词表分布上。 |
 | 删词微扰 | `query_only` / `update_only` | 分开查询与更新，让各候选词共享同一份前文。 |
 
-C 接口分别为 `ag_score_cache`、`ag_next_probs_cache`、`ag_generate_cache` 和 `ag_score_delete_words_cache`。参见[算法原理 §7](algorithm.md#7-在线文档缓存cache)和[微扰实现清单](perturbation.md#7-给新特性实现微扰)。
+`ag_score_ex`、`ag_sample_ex` 和 `ag_score_delete_words_ex` 共用查询标志；早期的 `ag_score_cache` 等入口作为兼容包装。参见[算法原理 §7](algorithm.md#7-在线文档缓存cache)和[微扰实现清单](perturbation.md#7-给新特性实现微扰)。
 
-## 5. 二进制单文件格式（`ANYGRAM1`）与零拷贝 `mmap`
+## 5. 二进制单文件格式（`ANYGRAM2`）与零拷贝 `mmap`
 
-`.agm` 文件由 **64 字节固定头部** + **27 个带 `uint64_t` 元素计数前缀且按 8 字节零填充对齐的连续数组块**组成。
+当前 `.agm` 文件由 **64 字节固定头部和 39 个连续数组块**组成。每块以 `uint64_t` 元素计数开头，末尾用零填充到 8 字节边界。块 0～26 存词模型，27～35 存类别统计，36～38 是类别查询目录。
 
 ### 5.1 64 字节头部布局（小端序）
 
 | 字节偏移 | 类型 | 字段 | 说明 |
 | ---: | :--- | :--- | :--- |
-| `0..7` | `char[8]` | `MAGIC` | 固定魔数 `ANYGRAM1` |
+| `0..7` | `char[8]` | `MAGIC` | 固定魔数 `ANYGRAM2` |
 | `8..11` | `uint32_t` | `V` | 词表大小（$`1 \le V \lt 2^{23}`$） |
-| `12..15` | `int32_t` | `order` | 训练阶数（`0` 表示 `'inf'`，$`\ge 1`$ 表示有限阶） |
+| `12..15` | `uint32_t` | `groups` | 实际类别数，范围 1～64 |
 | `16..23` | `double` | `m_prior` | 经验贝叶斯先验强度 |
 | `24..31` | `double` | `eps` | 1 阶基分布平滑系数 |
 | `32..55` | `double[3]` | `D_glob` | 全局共享先验折扣 $`(\bar{D}_1, \bar{D}_2, \bar{D}_3)`$ |
@@ -164,7 +174,7 @@ C 接口分别为 `ag_score_cache`、`ag_next_probs_cache`、`ag_generate_cache`
 
 | 序号 | 块名 | 元素宽度 | 说明 |
 | ---: | :--- | :--- | :--- |
-| 0 | `layout` | `uint8_t[8]` | 4 个自适应宽度字节：`[link_w, root_w, edge_w, corpus_w, 0, 0, 0, 0]`（取值为 `4/8`, `4/8`, `6/8`, `2/4`） |
+| 0 | `layout` | `uint8_t[8]` | `[link_w, root_w, edge_w, corpus_w, 1, 0, 0, 0]`。前四项取值为 `4/8`, `4/8`, `6/8`, `2/4`，第五项固定为 `1`，表示包含查询目录 |
 | 1 | `link` | `link_w` | `link_w == 4` 时存 `uint32_t(link[v] + 1)`，否则存 `LinkT`（长度 $`S_{\mathrm{rep}}`$） |
 | 2～4 | `len_c.{main, ov_idx, ov_val}` | `1 / 8 / sizeof(LinkT)` | `SparseU8` 编码的状态长度 |
 | 5 | `root_trans` | `root_w` | 根转移表（长度 $`V + 1`$） |
@@ -178,12 +188,20 @@ C 接口分别为 `ag_score_cache`、`ag_next_probs_cache`、`ag_generate_cache`
 | 24 | `p_emp` | `8` (`double`) | 经验 1 阶分布（长度 $`V`$） |
 | 25 | `p1` | `8` (`double`) | KN 续接 1 阶分布（长度 $`V`$） |
 | 26 | `D_cont` | `24` (`double[3]`) | 裁剪后的变长连续折扣表，末行必须等于头部 `D_glob` |
+| 27 | `labels` | `1` | 按 token ID 排列的类别编号 |
+| 28～29 | `bottom` | `1 / 4` | 类别基底计数及溢出值 |
+| 30～32 | `ids, states, rows` | `W / (8+2W) / 2W` | 有效状态、类别掩码与偏移、每行票数与后继种数；`W = sizeof(IdxT)` |
+| 33～35 | `slots, pool` | `1 / W / 4` | 复用词索引的出边位置；边码、溢出值与多类别计数池 |
+| 36 | `ranges` | `2W` | 每个有效状态在词索引中不含 `SEP` 的出边区间，左闭右开 |
+| 37 | `hints` | `2W + 8` | 按词 ID 保存的类别行目录下标、续接总数与回退权重；类别不参与预测时此块为空 |
+| 38 | `members` | `4` | 64 个计数，每类有文档内后继的词数 |
 
 ### 5.3 落盘流水线、加载校验与 `unpack`
 
 - **写盘（`write_blobs_parallel`）**：POSIX 下先 `ftruncate` 预置文件大小，将全部块切为 32 MiB 分片，最多 16 线程并行 `pwrite`；Linux 下每 128 MiB 双窗口流水线调用 `sync_file_range` + `posix_fadvise(POSIX_FADV_DONTNEED)` 及时异步刷盘并回收脏页，防止百 GB 写盘触发内核脏页比例卡顿。
-- **加载校验（`load()`）**：严格检查魔数 `ANYGRAM1`、参数范围、每块长度一致性、文件末尾无多余字节、每一行 `D_cont` 处于合法区间且末行精确等于 `D_glob`，任何损坏或非本格式文件立即拒绝返回。
-- **`unpack=True`、`fit(..., compact=False)` 与再保存**：`unpack()` 并行把紧凑结构展开为缓存行对齐的 `FlatNode` 数组 + 8 字节边表 + 拥有内存的 `corpus / p_emp / p1 / D_cont`，随即释放全部紧凑数组并关闭 `mmap`；`fit(..., compact=False)`（C API `ag_fit_trainer`）则在回退权重计算同一趟内直接融合写入 `FlatNode` 并立即释放构建期宽数组，省去 `tot_cs / gamma_cont` 中间数组与紧凑/解包往返。若对平铺句柄调用 `save()`，`save()` 自动从 `FlatNode` 原地重新 `compact()` 后写出标准 `ANYGRAM1`，零多余整表拷贝。
+- **映射与校验**：`ag_load_threads` 使用调用方指定的线程数；旧 C 入口 `ag_load` 默认使用 8 线程。加载时核对文件头、块长、折扣表末行、类别标签、行掩码及文件末尾。`valid_columns` 按连续状态分段校验边码，在各段内部顺序读取溢出值，最后核对各段占用的计数池区间恰好首尾相接。有效状态按每 256 个状态一页建立两级位图，只为非空页分配第二级。查询目录将边界与词根信息集中存放，避免校验时随机读取整个词索引。
+- **格式边界**：加载器只接受完整的 39 块 `ANYGRAM2`，缺少查询目录的早期 36 块文件会被拒绝。独立的[转换工具](../tools/convert_v1.py) 只读映射 `ANYGRAM1`，从第 23 号块按 `SEP` 恢复 token ID 和文档长度。相邻两个 `SEP` 表示一篇空文档。工具沿用文件头中的词表大小、`m_prior` 和 `eps`，调用 `fit()` 重建全部索引。
+- **`unpack=True`、`fit(..., compact=False)` 与再保存**：`unpack()` 并行把紧凑结构展开为缓存行对齐的 `FlatNode` 数组 + 8 字节边表 + 拥有内存的 `corpus / p_emp / p1 / D_cont / ClassIndex`，随即释放全部紧凑数组并关闭 `mmap`；`fit(..., compact=False)`（C API `ag_fit_trainer`）则在回退权重计算同一趟内直接融合写入 `FlatNode` 并立即释放构建期宽数组，省去 `tot_cs / gamma_cont` 中间数组与紧凑/解包往返。若对平铺句柄调用 `save()`，`save()` 自动从 `FlatNode` 原地重新 `compact()` 后写出标准 `ANYGRAM2`，零多余整表拷贝。
 - **候选索引（`CandidateIndex`）**：按源词组织拆分，`count_pieces` 在每个拆分内分别统计子词总重数和此前重数，`for_distinct` 按首次出现的顺序枚举，供普通一阶与文档缓存共用。高阶的 `prepare_contexts` 按候选并行预查相邻词对、真后缀和首步桥接交集。这里使用全语料计数，各折在读取时修正。
 - **删词微扰（`score_delete_words_impl`）**：和打分共用文档级 LOO。普通一阶的 `UnigramDeletion` 按扣除次数汇总各折。平滑量极小、概率可能触及下限时，折内未见词另按扣除长度分组。只对查询文档或排除文档中出现源词的折做稀疏修正。其余路径由 `DeletionScan::run` 按目标位置扫描。`PrefixReplay::score_prefix` 读取更新前的前缀，`score_right` 结算旧窗口，`score_left` 登记新窗口并用 `del_score_step` 逐子词预测，最后 `commit` 用原词更新一次文档缓存。
 - **精确续接与回退**：拆词后的片段必须完整命中。`Statistics::walk` 从给定状态逐词调用 `next`，一旦失配立即停止；`edge` 在同一次查找中给出目标状态和续接计数。两者要分开判断：语料边界上有边也可能没有左邻。桥游标从 `Cursor::exact` 起步，按 `extend_exact` 续接；普通预测的 `advance` 则允许失配后退到短后缀。
@@ -193,12 +211,12 @@ C 接口分别为 `ag_score_cache`、`ag_next_probs_cache`、`ag_generate_cache`
 
 - `_normalize_order` 接受正整数 `n >= 1` 及 `'inf'`（不区分大小写，亦兼容 `'infinity'`、`math.inf`、`None`），拒绝 `bool`、非整浮点与非法字符串。
 - `__init__` 立即校验 `m_prior` / `eps`（正有限数）与 `n_threads >= 1`；`fit()` 校验 `1 <= vocab_size < 2^23` 及所有 token ID 越界；`_pack_docs` 支持 Python 嵌套列表、二维 NumPy 数组及零拷贝 `(flat, lens)` 对，并对 `(flat, lens)` 严格校验非负且 `lens.sum() == len(flat)`，杜绝向 C++ 传入越界切片。
-- `_resolve_query_order` 拦截对有限阶模型显式查询更高阶或 `'inf'` 的调用，而 `order=None` 默认沿用模型训练阶数；`_normalize_loo` 校验 `loo` 为有限实数且 $`\le 1`$（负数关闭、`[0, 1]` 为阈值），拒绝 `bool`、非数值、`> 1`、非有限数以及在 `order=1` 模型上开启 LOO；`_normalize_cache` 严格校验 `cache` 为 `bool`。
+- `_query` 将查询阶数和两个布尔开关统一传入 C 接口。`options` 位 0 表示 `cache`，位 1 表示 `cls`。`_normalize_loo` 校验留一阈值；负数关闭，`[0, 1]` 启用。
 - 支持上下文管理器 `__enter__ / __exit__`，配合 `with AnyGram.load(...) as lm:` 确定性释放 `mmap` 句柄。
 
 ## 7. 四维理论极限核算与瓶颈剖析
 
-为了量化当前实现距离物理与信息论天花板还有多远，我们在 Xeon Platinum 8575C（48 线程构建 / 32 线程打分）上对四个维度做了逐项拆解：
+本节拆解 `ANYGRAM1` 词索引的存储、内存、打分和构建成本。实验使用 Xeon Platinum 8575C，构建时开 48 线程，打分时开 32 线程。估算统一模型的开销时，还需计入第 5 节中编号 27～38 的类别数据块。
 
 ### 7.1 存盘体积：经验香农熵下界核算（300M / 50k，59.4M tokens）
 

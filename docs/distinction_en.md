@@ -14,7 +14,9 @@ KenLM (Heafield, 2011/2013) and any-gram both provide smoothed scores. Official 
 
 ## 2. Setup & Metrics
 
-We use the three open corpora, hardware, and BPB definition in [Benchmarks](benchmarks_en.md#1-setup--metrics). Each corpus uses two BytePiece 0.9.3 (L2R) vocabularies. Within each setting all engines receive identical token streams and score documents independently.
+We use the three corpus sizes, hardware and BPB definition in [Benchmarks](benchmarks_en.md#1-setup--metrics). Each size uses two BytePiece 0.9.3 (L2R) vocabularies. Within each setting all engines receive identical token streams and score documents independently.
+
+Sections 3 and 4 compare the `ANYGRAM1` word model with the other engines. For the effects of `cls` and `cache`, see the [four settings on a single model](benchmarks_en.md#word-classes-and-cache). Section 5 covers the current API.
 
 - **Baselines**: **KenLM 0.3.0** (`lmplz` + `build_binary`, Modified Kneser-Ney with `--discount_fallback`, default `KENLM_MAX_ORDER=6`; both **probing** hash-table and **8-bit quantized array-trie** formats) and **official infini-gram** (unsmoothed suffix-array index).
 
@@ -215,13 +217,13 @@ Single-thread throughput at unbounded order was 81–113% of KenLM-6 `probing`. 
 
 | Dimension | any-gram | KenLM 0.3.0 | Official infini-gram |
 | :--- | :--- | :--- | :--- |
-| Dependencies & install | `pip install any-gram` (`numpy` + C++17 only) | CMake + Boost + Eigen + zlib/lzma | Rust (`cargo`) indexer + C++ engine + pybind11 |
+| Dependencies & install | [Installation](guide_en.md#installation) · NumPy at runtime, C++17 for source builds | CMake + Boost + Eigen + zlib/lzma | Rust (`cargo`) indexer + C++ engine + pybind11 |
 | Training interface | One-line Python `AnyGram().fit(docs)` | CLI `lmplz` → text ARPA → `build_binary` (Python API is read-only) | Rust CLI indexer → C++ query engine |
 | Data input | In-memory `int32` / `uint32` / NumPy / `memmap` (zero-copy) | Space-delimited text file on disk + large ARPA temp files | Raw binary token file + suffix array on disk |
 | Multi-order support | **Fit once, query any $`1 \le n \le \infty`$** | Retrain per order; recompile to exceed order 6 | Unbounded raw counts only |
 | Smoothed PPL / BPB | Built-in `ppl()` / `bpb()` (exact $`\log_2`$) | Returns $`\log_{10}`$ with `</s>` charged by default | Not provided ($`P=0`$ on 56–59% of tokens) |
 | LOO & anti-contamination | Built-in `loo` parameter (zero-retrain document-level LOO under fixed global discounts + automatic near-duplicate deduction) | Requires $`D`$ separate refits; no built-in anti-contamination scoring | No smoothed scoring |
-| Model loading | `AnyGram.load()` (`mmap`, milliseconds) | `kenlm.Model()` (default `POPULATE_OR_READ` into RAM; C++ supports `LAZY` `mmap`) | Memory-mapped suffix array |
+| Model loading | `AnyGram.load()` maps the file read-only by default and validates class data in parallel. | `kenlm.Model()` (default `POPULATE_OR_READ` into RAM; C++ supports `LAZY` `mmap`) | Memory-mapped suffix array |
 
 ## 6. Related tools
 

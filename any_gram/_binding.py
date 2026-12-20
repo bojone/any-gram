@@ -100,10 +100,10 @@ def load_lib() -> ctypes.CDLL:
     lib.ag_save.restype = ctypes.c_int
     lib.ag_load.argtypes = [ctypes.c_char_p]
     lib.ag_load.restype = ctypes.c_void_p
+    lib.ag_load_threads.argtypes = [ctypes.c_char_p, ctypes.c_int]
+    lib.ag_load_threads.restype = ctypes.c_void_p
     lib.ag_unpack.argtypes = [ctypes.c_void_p, ctypes.c_int]
     lib.ag_unpack.restype = None
-    lib.ag_get_order.argtypes = [ctypes.c_void_p]
-    lib.ag_get_order.restype = ctypes.c_int
     lib.ag_get_vocab_size.argtypes = [ctypes.c_void_p]
     lib.ag_get_vocab_size.restype = ctypes.c_uint32
     lib.ag_get_m_prior.argtypes = [ctypes.c_void_p]
@@ -135,6 +135,14 @@ def load_lib() -> ctypes.CDLL:
     lib.ag_generate.restype = ctypes.c_int64
     lib.ag_generate_cache.argtypes = lib.ag_generate.argtypes
     lib.ag_generate_cache.restype = ctypes.c_int64
+    lib.ag_score_ex.argtypes = [*lib.ag_score_loo.argtypes, ctypes.c_int]
+    lib.ag_score_ex.restype = ctypes.c_double
+    lib.ag_score_delete_words_ex.argtypes = [*lib.ag_score_delete_words.argtypes, ctypes.c_int]
+    lib.ag_score_delete_words_ex.restype = ctypes.c_int
+    lib.ag_sample_ex.argtypes = [
+        *lib.ag_generate.argtypes[:-1], ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int
+    ]
+    lib.ag_sample_ex.restype = ctypes.c_int64
     return lib
 
 

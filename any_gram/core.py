@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import ctypes
 import math
+import os
 import secrets
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
 import numpy as np
 
@@ -27,7 +29,7 @@ def _normalize_order(order) -> int:
         if not order.is_integer():
             raise ValueError(f"order must be a positive integer or 'inf', got {order!r}")
     order = int(order)
-    if order < 1:
+    if not 1 <= order <= 0x7fffffff:
         raise ValueError(f"order must be a positive integer or 'inf', got {order}")
     return order
 
@@ -73,13 +75,12 @@ def _pack_docs(docs) -> tuple[np.ndarray, np.ndarray]:
 class AnyGram:
     """Any-order interpolated Modified Kneser-Ney LM over uint32 token IDs.
 
+    Fit once to build all orders and the class index. On each query, ``order``
+    selects the order (default ``'inf'``), ``cls`` enables class-conditioned
+    predictions and ``cache`` adapts them to the current document prefix.
+
     Parameters
     ----------
-    order : int | str | float | None
-        N-gram order ``n >= 1``. Use ``'inf'`` (default; also accepts ``math.inf`` or ``None``) for
-        the exact unbounded limit. Finite ``n`` and ``'inf'`` share the same shrinkage-MKN
-        definition; ``AnyGram(n)`` converges exactly to ``AnyGram('inf')`` once ``n - 1`` exceeds
-        the longest matched history.
     m_prior : float
         Empirical-Bayes prior strength for shrinking per-order Chen & Goodman discounts toward
         the corpus-wide pooled prior (default ``1e5``).
@@ -92,12 +93,11 @@ class AnyGram:
     """
 
     def __init__(self,
-                 order='inf',
+                 *,
                  m_prior: float = 1e5,
                  eps: float = 1e-4,
                  n_threads: int = 32,
                  verbose: bool = False):
-        self._order_code = _normalize_order(order)
         self.m_prior = float(m_prior)
         self.eps = float(eps)
         self.n_threads = int(n_threads)
@@ -111,10 +111,6 @@ class AnyGram:
         self.vocab_size: int | None = None
         self._lib = get_lib()
         self._handle = None
-
-    @property
-    def order(self) -> int | str:
-        return 'inf' if self._order_code == 0 else self._order_code
 
     @property
     def global_discount(self) -> tuple[float, float, float]:
@@ -139,8 +135,8 @@ class AnyGram:
             raise ValueError('token ID exceeds vocab_size - 1')
         self.free()
         fn = self._fit_function(compact)
-        self._handle = fn(flat, lens, len(lens), vocab_size, self._order_code, self.m_prior,
-                          self.eps, self.n_threads, int(self.verbose))
+        self._handle = fn(flat, lens, len(lens), vocab_size, 0, self.m_prior, self.eps,
+                          self.n_threads, int(self.verbose))
         if not self._handle:
             raise RuntimeError('ag_fit failed (invalid arguments or token IDs out of range).')
         self.vocab_size = vocab_size
@@ -149,15 +145,13 @@ class AnyGram:
     def _fit_function(self, compact):
         return self._lib.ag_fit if compact else self._lib.ag_fit_trainer
 
-    def _resolve_query_order(self, order) -> int:
+    def _query(self, order, cache, cls):
         self._check_fitted()
-        q_order = _normalize_order(order)
-        if self._order_code >= 1 and ((order is not None and q_order == 0)
-                                      or q_order > self._order_code):
-            q_label = "'inf'" if q_order == 0 else q_order
-            raise ValueError(f"cannot query order={q_label} from a model fitted with "
-                             f"order={self.order}; fit with order='inf' to query any order.")
-        return q_order
+        if not isinstance(cls, bool):
+            raise ValueError(f'cls must be a bool, got {cls!r}')
+        if not isinstance(cache, bool):
+            raise ValueError(f'cache must be a bool, got {cache!r}')
+        return _normalize_order(order), int(cache) | (int(cls) << 1)
 
     @staticmethod
     def _normalize_loo(loo: float) -> float:
@@ -168,36 +162,14 @@ class AnyGram:
                 f'got {loo!r}')
         return float(loo)
 
-    @staticmethod
-    def _normalize_cache(cache: bool) -> bool:
-        if not isinstance(cache, bool):
-            raise ValueError(f'cache must be a bool, got {cache!r}')
-        return cache
-
-    def _score_bits(self,
-                    flat: np.ndarray,
-                    lens: np.ndarray,
-                    order,
-                    out: np.ndarray | None,
-                    loo: float = -1.0,
-                    cache: bool = False) -> float:
-        q_order = self._resolve_query_order(order)
-        loo_thr = self._normalize_loo(loo)
-        use_cache = self._normalize_cache(cache)
-        if loo_thr >= 0.0 and self._order_code == 1:
-            raise ValueError("loo requires a model fitted with order >= 2 or 'inf'.")
-        if len(flat) == 0:
+    def _score_bits(self, flat, lens, order, out, loo, cache, cls) -> float:
+        n, options = self._query(order, cache, cls)
+        threshold = self._normalize_loo(loo)
+        if not len(flat):
             return 0.0
-        out_ptr = out.ctypes.data if out is not None else None
-        if use_cache:
-            bits = self._lib.ag_score_cache(self._handle, flat, lens, len(lens), q_order, loo_thr,
-                                            self.n_threads, out_ptr)
-        elif loo_thr < 0.0:
-            bits = self._lib.ag_score(self._handle, flat, lens, len(lens), q_order, self.n_threads,
-                                      out_ptr)
-        else:
-            bits = self._lib.ag_score_loo(self._handle, flat, lens, len(lens), q_order, loo_thr,
-                                          self.n_threads, out_ptr)
+        bits = self._lib.ag_score_ex(self._handle, flat, lens, len(lens), n, threshold,
+                                     self.n_threads, None if out is None else out.ctypes.data,
+                                     options)
         if bits < 0:
             raise ValueError('invalid query order or token ID out of vocabulary range.')
         return float(bits)
@@ -208,14 +180,17 @@ class AnyGram:
             raise ValueError('prefix token ID exceeds vocab_size - 1')
         return pref
 
-    def next_probs(self, prefix=(), order=None, cache: bool = False) -> np.ndarray:
+    def next_probs(self,
+                   prefix=(),
+                   order='inf',
+                   cache: bool = False,
+                   cls: bool = False) -> np.ndarray:
         """Return the exact next-token probability distribution P(. | prefix) as float64[V]."""
-        q_order = self._resolve_query_order(order)
-        use_cache = self._normalize_cache(cache)
+        q_order, options = self._query(order, cache, cls)
         pref = self._pack_prefix(prefix)
         out = np.empty(self.vocab_size, dtype=np.float64)
-        fn = self._lib.ag_next_probs_cache if use_cache else self._lib.ag_next_probs
-        rc = fn(self._handle, pref, len(pref), q_order, self.n_threads, out.ctypes.data)
+        rc = self._lib.ag_sample_ex(self._handle, pref, len(pref), 0, q_order, 1., -1, 0,
+                                    self.n_threads, out.ctypes.data, None, options)
         if rc != 0:
             raise ValueError('invalid query order or prefix token ID out of vocabulary range.')
         return out
@@ -223,18 +198,18 @@ class AnyGram:
     def generate(self,
                  prefix=(),
                  max_tokens: int = 64,
-                 order=None,
+                 order='inf',
                  temperature: float = 1.0,
                  eos_token: int | None = None,
                  seed: int | None = None,
-                 cache: bool = False) -> list[int]:
+                 cache: bool = False,
+                 cls: bool = False) -> list[int]:
         """Autoregressively sample up to ``max_tokens`` new token IDs given an optional ``prefix``.
 
         ``temperature=0.0`` selects greedy decoding; returns only the newly generated token IDs
         (including ``eos_token`` if encountered).
         """
-        q_order = self._resolve_query_order(order)
-        use_cache = self._normalize_cache(cache)
+        q_order, options = self._query(order, cache, cls)
         max_tokens = int(max_tokens)
         if max_tokens < 0:
             raise ValueError(f'max_tokens must be >= 0, got {max_tokens}')
@@ -249,14 +224,18 @@ class AnyGram:
             return []
         seed_u64 = secrets.randbits(64) if seed is None else (int(seed) & ((1 << 64) - 1))
         out = np.empty(max_tokens, dtype=np.uint32)
-        fn = self._lib.ag_generate_cache if use_cache else self._lib.ag_generate
-        n = fn(self._handle, pref, len(pref), max_tokens, q_order, temperature, eos, seed_u64,
-               self.n_threads, out)
+        n = self._lib.ag_sample_ex(self._handle, pref, len(pref), max_tokens, q_order, temperature,
+                                   eos, seed_u64, self.n_threads, None, out.ctypes.data, options)
         if n < 0:
             raise RuntimeError('ag_generate failed (invalid arguments or token ID out of range).')
         return out[:n].tolist()
 
-    def scores(self, docs, order=None, loo: float = -1.0, cache: bool = False) -> list[np.ndarray]:
+    def scores(self,
+               docs,
+               order='inf',
+               loo: float = -1.0,
+               cache: bool = False,
+               cls: bool = False) -> list[np.ndarray]:
         """Return per-token bits (-log2 P) as float64 arrays, one per document (sums to score()[0]).
 
         Negative ``loo`` (default ``-1.0``) disables LOO. A threshold in ``[0, 1]`` enables
@@ -267,26 +246,49 @@ class AnyGram:
         """
         flat, lens = _pack_docs(docs)
         out = np.zeros(len(flat), dtype=np.float64)
-        self._score_bits(flat, lens, order, out, loo=loo, cache=cache)
+        self._score_bits(flat, lens, order, out, loo=loo, cache=cache, cls=cls)
         offsets = np.concatenate([[0], np.cumsum(lens, dtype=np.int64)])
         return [out[offsets[i]:offsets[i + 1]] for i in range(len(lens))]
 
-    def score(self, docs, order=None, loo: float = -1.0, cache: bool = False) -> tuple[float, int]:
+    def score(self,
+              docs,
+              order='inf',
+              loo: float = -1.0,
+              cache: bool = False,
+              cls: bool = False) -> tuple[float, int]:
         """Return (total_bits, total_tokens) = (-sum log2 p, N_tokens)."""
         flat, lens = _pack_docs(docs)
-        return self._score_bits(flat, lens, order, None, loo=loo, cache=cache), int(len(flat))
+        return self._score_bits(flat, lens, order, None, loo=loo, cache=cache,
+                                cls=cls), int(len(flat))
 
-    def ppl(self, docs, order=None, loo: float = -1.0, cache: bool = False) -> float:
+    def ppl(self,
+            docs,
+            order='inf',
+            loo: float = -1.0,
+            cache: bool = False,
+            cls: bool = False) -> float:
         """Perplexity per token: 2 ** (total_bits / total_tokens)."""
-        bits, n_tokens = self.score(docs, order=order, loo=loo, cache=cache)
+        bits, n_tokens = self.score(docs, order=order, loo=loo, cache=cache, cls=cls)
         return float(2.0**(bits / max(n_tokens, 1)))
 
-    def bpb(self, docs, byte_lens, order=None, loo: float = -1.0, cache: bool = False) -> float:
+    def bpb(self,
+            docs,
+            byte_lens,
+            order='inf',
+            loo: float = -1.0,
+            cache: bool = False,
+            cls: bool = False) -> float:
         """Bits per byte: total_bits / sum(byte_lens), where byte_lens[i] is doc i's UTF-8 byte length."""
-        bits, _ = self.score(docs, order=order, loo=loo, cache=cache)
+        bits, _ = self.score(docs, order=order, loo=loo, cache=cache, cls=cls)
         return float(bits / max(float(np.sum(byte_lens)), 1.0))
 
-    def score_delete_words(self, docs, splits, order=None, loo: float = 1.0, cache: bool = False):
+    def score_delete_words(self,
+                           docs,
+                           splits,
+                           order='inf',
+                           loo: float = 1.0,
+                           cache: bool = False,
+                           cls: bool = False):
         """First-order perturbation of LOO n-gram NLL when replacing w -> (a_0, ..., a_{k-1}).
 
         ``splits`` is either an (M, 3) array of ``(w, u, v)`` triples or a sequence of
@@ -299,15 +301,14 @@ class AnyGram:
         including those in documents without w. With cache at order=1 the left gain is exact.
         At all cached orders, the right gain includes an isolated hit term and first-order
         estimates for prefix length and distinct token count (docs/perturbation_en.md, Section 6).
+        With ``cls=True``, class labels and higher-order allocation stay fixed while
+        the continuation base and local cache pairs are perturbed.
         Higher-order context bridges cover at most the next eight positions and stop before
         the next occurrence of the same source. Each candidate is evaluated independently.
         """
         flat, lens = _pack_docs(docs)
-        q_order = self._resolve_query_order(order)
+        q_order, options = self._query(order, cache, cls)
         loo_thr = self._normalize_loo(loo)
-        use_cache = self._normalize_cache(cache)
-        if self._order_code == 1:
-            raise ValueError("score_delete_words requires a model fitted with order >= 2 or 'inf'.")
         if isinstance(splits, np.ndarray):
             if splits.ndim != 2 or splits.shape[1] != 3:
                 raise ValueError('2D array splits must have shape (M, 3) of (w, u, v) token IDs.')
@@ -353,37 +354,44 @@ class AnyGram:
         cc = np.zeros(n, dtype=np.uint64)
         if n == 0:
             return lg, rg, cc
-        fn = self._lib.ag_score_delete_words_cache if use_cache else self._lib.ag_score_delete_words
-        rc = fn(self._handle, flat, lens, len(lens), cw, stoks, soffs, n, q_order, loo_thr,
-                self.n_threads, lg, rg, cc)
+        rc = self._lib.ag_score_delete_words_ex(self._handle, flat, lens, len(lens), cw, stoks,
+                                                soffs, n, q_order, loo_thr, self.n_threads, lg, rg,
+                                                cc, options)
         if rc != 0:
             raise ValueError('ag_score_delete_words failed.')
         return lg, rg, cc
 
     def save(self, path: str | Path):
         self._check_fitted()
-        Path(path).parent.mkdir(parents=True, exist_ok=True)
-        if self._lib.ag_save(self._handle, str(path).encode('utf-8')) != 0:
-            raise IOError(f'failed to save model to {path}')
+        path = Path(path)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        # A mapped model may be saved over its own path.
+        with TemporaryDirectory(dir=path.parent) as tmp:
+            target = Path(tmp) / 'model.agm'
+            if self._lib.ag_save(self._handle, os.fsencode(target)) != 0:
+                raise IOError(f'failed to save model to {path}')
+            target.replace(path)
 
     @classmethod
     def load(cls, path: str | Path, n_threads: int = 32, unpack: bool = False) -> 'AnyGram':
         """Load an .agm model.
 
-        By default the succinct arrays are mapped read-only via zero-copy ``mmap`` (instant load,
-        works even when the model exceeds RAM). Pass ``unpack=True`` to expand them into flat
-        arrays in memory for maximum scoring throughput when RAM is ample.
+        The word and class tables are mapped read-only by default. ``unpack=True``
+        expands the word index and moves all data into memory. The file must
+        use the complete ANYGRAM2 format, including the class directory.
         """
+        n_threads = int(n_threads)
+        if n_threads < 1:
+            raise ValueError(f'n_threads must be >= 1, got {n_threads}')
         lib = get_lib()
-        handle = lib.ag_load(str(path).encode('utf-8'))
+        handle = lib.ag_load_threads(os.fsencode(path), n_threads)
         if not handle:
-            raise IOError(f'failed to load any-gram model from {path}')
+            raise IOError(f'failed to load {path}: expected a complete ANYGRAM2 model')
         if unpack:
             lib.ag_unpack(handle, int(n_threads))
         obj = cls.__new__(cls)
         obj._lib = lib
         obj._handle = handle
-        obj._order_code = int(lib.ag_get_order(handle))
         obj.vocab_size = int(lib.ag_get_vocab_size(handle))
         obj.m_prior = float(lib.ag_get_m_prior(handle))
         obj.eps = float(lib.ag_get_eps(handle))
@@ -406,6 +414,5 @@ class AnyGram:
         self.free()
 
     def __repr__(self):
-        ord_s = "'inf'" if self._order_code == 0 else str(self._order_code)
         state = f'vocab_size={self.vocab_size}' if self._handle else 'unfitted'
-        return f'AnyGram(order={ord_s}, {state})'
+        return f'AnyGram({state})'

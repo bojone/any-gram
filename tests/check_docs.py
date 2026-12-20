@@ -15,6 +15,7 @@ Enforces GitHub Flavored Markdown + MathJax safety rules:
   6. Bilingual symmetry: every doc file has a matching ``*_en.md`` pair.
   7. Single underscores in display math must not pair as CommonMark emphasis.
   8. The C++ contents list matches the chapter headings and both reading guides reference valid sections.
+  9. No unescaped subscripts or superscripts in MathJax text arguments.
 """
 
 from __future__ import annotations
@@ -78,6 +79,10 @@ def check_file(path: Path, anchor_cache: dict[Path, set[str]]) -> list[str]:
     no_code = re.sub(r'```.*?```', lambda m: '\n' * m.group(0).count('\n'), txt, flags=re.S)
 
     for m in re.finditer(r'\$\$(.*?)\$\$|\$`(.*?)`\$', no_code, flags=re.S):
+        for arg in re.finditer(r'\\(?:text[a-z]*|mbox|hbox)\s*\{[^{}$]*?(?<!\\)([_^])', m[0]):
+            ln = no_code[:m.start() + arg.start(1)].count('\n') + 1
+            errs.append(f'{rel}:{ln}: {arg[1]!r} allowed only in math mode; '
+                        'move the subscript or superscript outside the text argument')
         for macro, hint in ((r'\thickspace', r'\thinspace or \quad'), (r'\operatorname', r'\mathrm')):
             if macro in m[0]:
                 ln = no_code[:m.start()].count('\n') + 1

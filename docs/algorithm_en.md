@@ -2,13 +2,15 @@
 
 # Algorithm & Mathematical Principles of any-gram
 
-**Does unlimited context require an unlimited model?** Starting from smoothed probabilities, we derive how one finite index can answer queries at different orders.
+Suppose the next word after “I took the” is hard to predict. Which evidence should we use from “took the” or just “the”? What if the same phrase has already appeared in this document?
+
+Start with **one row of follower counts**. Assign some probability to observed followers and pass the rest to a shorter history. Dropping the leftmost word at each step gives a chain of suffixes. We first derive the probabilities along this chain, then show how one finite index supports every order. The remaining sections ask what changes when we exclude a document, split a token, or adapt to the current prefix, and how a word class can preserve information about a dropped neighbor.
 
 | Reading path | Sections |
 | :--- | :--- |
 | Probability model | [1. From language models to MKN](#1-from-language-models-to-mkn) · [2. Shrinkage-MKN](#2-shrinkage-mkn) |
 | Index and inference | [3. Linear-space index](#3-linear-space-index) · [4. Queries and sampling](#4-queries-and-sampling) |
-| Evaluation and adaptation | [5. Document-level leave-one-out scoring](#5-document-level-leave-one-out-scoring) · [6. Deletion perturbation](#6-deletion-perturbation) · [7. Online Document Cache](#7-online-document-cache-cache) |
+| Evaluation and adaptation | [5. Document-level leave-one-out scoring](#5-document-level-leave-one-out-scoring) · [6. Deletion perturbation](#6-deletion-perturbation) · [7. Online Document Cache](#7-online-document-cache-cache) · [8. Word classes](#8-word-classes-cls) |
 
 ## 1. From language models to MKN
 
@@ -523,3 +525,47 @@ Before half-count discounting, replacing and refitting separately for 30 candida
 | Pearson *r* | 0.998 | 0.970 | 0.984 | 0.983 |
 
 Spearman rank correlation at unbounded order was **0.981**.
+
+## 8. Word classes (`cls`)
+
+Suppose the corpus contains “Beijing's subway” and “Shanghai's subway”. When predicting the word after “Shenzhen's”, backing off to the possessive marker alone loses the fact that it follows a city name. Can we retain that clue?
+
+**Which words should we group?** Let $`g(w)`$ be the class of word $`w`$. [Brown et al. (1992)](https://aclanthology.org/J92-4003.pdf#page=5) first predict a class from the preceding classes, then choose a word from that class. For a bigram model,
+
+$$
+P_{\mathrm{B}}(y\mid x)=P(g(y)\mid g(x))\thinspace P(y\mid g(y)).
+$$
+
+If “subway” and “bus” share a class, changing the history can change the probability of that class, but the odds of “subway” versus “bus” stay fixed. `any-gram` uses the class of the word about to drop out of the history. When backing off from “Shenzhen's” to the possessive marker, the information that Shenzhen is a city can still help distinguish individual followers.
+
+**Learn from bigram types.** Let $`X,Y`$ be adjacent words. Brown et al. count occurrences and show that in the long-text limit the maximum-likelihood bigram class partition maximizes $`I(g(X);g(Y))`$ ([Eq. (9)](https://aclanthology.org/J92-4003.pdf#page=5)). Following the continuation counting rule, `any-gram` gives each distinct within-document bigram one vote and seeks to maximize $`I(g(X);Y)`$. For a common distribution and partition, the chain rule gives
+
+$$
+I(g(X);Y)=I(g(X);g(Y))+I(g(X);Y\mid g(Y)).
+$$
+
+The second term measures how much the preceding class tells us about **which word within the next class** to choose. We equivalently minimize $`H(Y\mid g(X))`$. Sort by decreasing number of distinct followers, breaking ties by token ID. Seed up to 64 classes, assign the remaining words greedily, then remove and reassign each word once. Words without followers start in class zero. All orders share the partition.
+
+**Partition the left extensions.** When backing off from $`xh`$ to $`h`$, keep the words in $`h`$ and pool evidence by $`a=g(x)`$. If the three cities share a class, Beijing and Shanghai each cast one vote for “subway” after the possessive marker. In general,
+
+$$
+C(y)=\left|\lbrace x':g(x')=a,\quad c(x'hy)\gt 0\rbrace\right|,\qquad Z=\sum_y C(y),\qquad U=\left|\lbrace y:C(y)\gt0\rbrace\right|.
+$$
+
+Count only within-document types. Even if “Beijing's subway” occurs ten times, Beijing still casts just one vote for this follower.
+
+**How much weight should the class receive?** In [Brown et al.'s trigram experiment](https://aclanthology.org/J92-4003.pdf#page=10), the word and class models had perplexities of 244 and 271 on the Brown corpus. Interpolating them brought perplexity down to 236. `any-gram` weights the class evidence separately for each row. The first vote discovers a follower. The remaining $`Z-U`$ votes confirm previous discoveries. Keep the word model when $`Z=U`$. Otherwise the repeated votes determine the class weight, and a half-count discount determines the distribution over followers:
+
+$$
+\lambda=\frac{Z-U}{Z},\qquad Q(y)=\frac{\max(C(y)-1/2,0)}{Z-U/2}.
+$$
+
+For empty $`h`$, refine the continuation base to $`(1-\lambda)P_1+\lambda Q`$. For nonempty $`h`$, let $`R(y)`$ and $`\gamma`$ denote the direct mass and backoff weight of its continuation row. Replace only the direct term:
+
+$$
+R'(y)=(1-\lambda)R(y)+\lambda(1-\gamma)Q(y).
+$$
+
+Both distributions allocate mass $`1-\gamma`$, preserving normalization and the backoff mass used by the cache. Keep higher-order rows only when their leave-one-type-out gain pays for the coding budget. Document starts and unigram queries use the empirical base. Document exclusion freezes labels, row selection and discounts, removing a vote when the last occurrence of its type disappears.
+
+> Reference: Peter F. Brown, Vincent J. Della Pietra, Peter V. deSouza, Jenifer C. Lai, and Robert L. Mercer. [*Class-Based n-gram Models of Natural Language*](https://aclanthology.org/J92-4003/). Computational Linguistics 18(4), 1992, pp. 467–480. See [§3, Eq. (9)](https://aclanthology.org/J92-4003.pdf#page=5) and the [interpolation experiment on p. 476](https://aclanthology.org/J92-4003.pdf#page=10).

@@ -6,7 +6,7 @@
 
 <p align="center">
   <a href="https://pypi.org/project/any-gram/"><img src="https://img.shields.io/badge/PyPI-v0.1.3-6D28D9?style=flat-square&labelColor=334155" alt="PyPI v0.1.3"/></a>
-  <a href="https://www.python.org/"><img src="https://img.shields.io/badge/Python-3.8%2B-D97706?style=flat-square&labelColor=334155" alt="Python 3.8+"/></a>
+  <a href="https://www.python.org/"><img src="https://img.shields.io/badge/Python-3.10%2B-D97706?style=flat-square&labelColor=334155" alt="Python 3.10+"/></a>
   <a href="https://github.com/bojone/any-gram/blob/main/LICENSE"><img src="https://img.shields.io/badge/License-Apache_2.0-64748B?style=flat-square&labelColor=334155" alt="Apache-2.0"/></a>
 </p>
 
@@ -24,12 +24,14 @@
 
 </div>
 
-**any-gram** is a Modified Kneser-Ney (MKN) language model for orders from 1 to infinity. **Fit once per tokenizer** to compare predictions across context lengths, from no context to the entire prefix.
+**any-gram** is a Modified Kneser–Ney (MKN) language model for orders from 1 to infinity. **Fit once per tokenizer** to compare context lengths, word classes and document caching on the same model.
 
 ## Quickstart
 
+Install the stable release with `pip install any-gram`. This page covers **0.1.4 in development** on `main`, including `cls` and `cache`. To run all examples, use Python 3.10+, Git and a C++17 compiler:
+
 ```bash
-pip install any-gram
+python -m pip install --upgrade git+https://github.com/bojone/any-gram.git
 ```
 
 Pass one sequence of token IDs per document. Here each UTF-8 byte is a token. We score the same text at several orders in bits per byte (BPB; lower is better).
@@ -52,12 +54,22 @@ With a tokenizer, `byte_lens` still counts bytes in the original text. See the [
 
 ## Key features
 
-- **Query any order.** `order='inf'` sets no fixed limit on context length. A finite-order query on that index gives the same result as fitting that order separately.
+- **Query any order.** `AnyGram().fit(docs)` builds one complete index. Select `order=1`, `order=6` or any other finite order at query time, or use the default `order='inf'`.
+- **Word classes.** `cls=True` pools evidence from history tokens with similar followers. Each model learns up to 64 classes. Compare both modes on the same file.
 - **Document-level leave-one-out.** `loo=1` subtracts a matching training document during scoring so that memorized text does not artificially lower BPB. Lower the threshold to catch near duplicates.
 - **Online document cache.** `cache=True` uses words and phrases already seen in the current document to predict the next token. Counts reset at each document boundary and work alongside leave-one-out scoring.
-- **Compact storage.** A C++17 core builds the index in parallel. NumPy is the only runtime dependency. Load a single `.agm` file on demand with `mmap`, or set `unpack=True` for higher scoring throughput.
+- **Single-file storage.** `ANYGRAM2` stores the word index and class statistics in one `.agm` file. Load it on demand with `mmap` or use `unpack=True` for higher scoring throughput. See the [migration guide](https://github.com/bojone/any-gram/blob/main/docs/guide_en.md#3-save--load) for older files.
 
-> The online document cache is part of **0.1.4** (in development). To try it before release, [install from source](https://github.com/bojone/any-gram/blob/main/docs/guide_en.md#installation). [Changelog](https://github.com/bojone/any-gram/blob/main/docs/CHANGELOG_en.md)
+### What do word classes and the cache learn from?
+
+Suppose the training data contains “Beijing's subway” and “Shanghai's subway”. What comes after “Shenzhen's”? If the model groups the three cities together, `cls=True` can draw on both examples when backing off to the possessive marker. `cache=True` draws on the current document, for example if “Shenzhen's subway” appeared earlier in the article.
+
+```python
+print(lm.bpb(test, sizes, cls=True))
+print(lm.bpb(test, sizes, cls=True, cache=True))
+```
+
+The tiny byte example illustrates the API. On a model trained on about 10 GB and evaluated on 24 MB of Chinese, English and code, word classes reduced unbounded BPB from **1.1535 to 1.1321**. With the cache enabled, classes reduced it from **0.9939 to 0.9808**. See the [four-way comparison](https://github.com/bojone/any-gram/blob/main/docs/benchmarks_en.md#word-classes-and-cache) and [how classes work](https://github.com/bojone/any-gram/blob/main/docs/algorithm_en.md#8-word-classes-cls).
 
 ## Algorithm
 
@@ -69,7 +81,7 @@ Suffix-tree and suffix-automaton duality lets the model index only repeated stat
 
 ### Building and scoring
 
-On 900 MB of Chinese, English, and code tokenized with BytePiece 100k, fitting and saving took **7.2 seconds** and peaked at **6.69 GB** of RAM. On the same index, BPB fell from 1.7238 at order 6 to **1.7110** at unbounded order.
+These measurements use the earlier `ANYGRAM1` word model. On 900 MB of Chinese, English and code tokenized with BytePiece 100k, fitting and saving took **7.2 seconds** and peaked at **6.69 GB** of RAM. On the same index, BPB fell from 1.7238 at order 6 to **1.7110** at unbounded order.
 
 ![Build time, model size, and scoring throughput on 900 MB](https://raw.githubusercontent.com/bojone/any-gram/main/docs/assets/engine_comparison.svg)
 

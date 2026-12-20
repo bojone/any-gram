@@ -99,7 +99,7 @@ def worker_anygram(args):
     lens = np.asarray(flat[1:1 + n_docs])
     toks = np.asarray(flat[1 + n_docs:])
     t0 = time.perf_counter()
-    lm = AnyGram(order='inf', n_threads=args.threads).fit((toks, lens), vocab_size=V)
+    lm = AnyGram(n_threads=args.threads).fit((toks, lens), vocab_size=V)
     fit_only_s = time.perf_counter() - t0
     lm.save(args.model_out)
     fit_s = time.perf_counter() - t0
@@ -107,7 +107,7 @@ def worker_anygram(args):
     if args.res_out is None:
         return
     res = {
-        'model_format': 'ANYGRAM1',
+        'model_format': 'ANYGRAM2',
         'rss_unit': 'GB',
         'fit_s': round(fit_s, 2),
         'fit_only_s': round(fit_only_s, 2),

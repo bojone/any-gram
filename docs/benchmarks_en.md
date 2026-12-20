@@ -2,14 +2,17 @@
 
 # Benchmarks
 
-Estimate [resource requirements](#2-building-and-scoring), compare [tokenizers and orders](#3-tokenizers-and-orders), or inspect the trade-off of the [online document cache](#online-document-cache).
+- **Compare predictions:** [BPB by tokenizer and order](#3-tokenizers-and-orders) · [Document cache on 900 MB](#online-document-cache) · [Classes and cache on 10 GB](#word-classes-and-cache)
+- **Estimate resources:** [Building and scoring](#2-building-and-scoring) · [Large corpora](#4-large-corpora) · [Reproduction](#5-reproduction)
+
+**Versions.** Build, storage and load measurements refer to the `ANYGRAM1` word model. `ANYGRAM2` also builds and stores a class index, even when queries use `cls=False`. Section 4 reports a separate comparison from the development of the unified model.
 
 ## 1. Setup & Metrics
 
 The experiments in Sections 2 and 3 use **publicly available open corpora** (Chinese Wikipedia, English Wikipedia, and permissively licensed GitHub code), mixed 1:1:1 by bytes at **96 MB / 300 MB / 900 MB**. Heldout test sets have **zero document-level SHA256 overlap** with training and match the training size per domain (32 / 100 / 300 MB each).
 
 - **Hardware**: Intel Xeon Platinum 8575C (192 vCPU), Python 3.12, Linux x86_64.
-- **Model**: `any-gram` uses the Shrinkage-MKN model with the `ANYGRAM1` succinct index format. Memory is reported in decimal GB (kernel KiB converted using 1024 bytes per KiB).
+- **Model and units**: `any-gram` uses Shrinkage-MKN. Memory is reported in decimal GB, converting kernel measurements at 1024 bytes per KiB.
 - **Protocol**: Training runs in an isolated subprocess with kernel-tracked peak RSS. All engines consume the **exact same tokenized stream** (one document per line, `<s>` at start, `</s>` never charged during scoring).
 - **BPB (bits per byte, lower is better)**: $`-\frac{1}{N_{\mathrm{bytes}}} \sum_i \log_2 P(w_i \mid w_{ \lt i })`$, where $`w_i`$ is the $`i`$-th test token, $`w_{ \lt i }`$ its within-document prefix, and $`N_{\mathrm{bytes}}`$ the total UTF-8 byte length of the test set.
 
@@ -153,6 +156,23 @@ Each cell shows mixed BPB (cache off → on). Bold marks the lowest cached BPB i
 Both large-scale runs are end-to-end 64-thread measurements with `mmap` input (the table reports pure fit time; saving to disk takes 28.6 s for 10 GB and 254.3 s for 30 GB, with peak build memory holding flat at **37.0–38.5 B/token**). The 10 GB result uses the original 8 MB/domain slices immediately before training; nearby GitHub files share boilerplate and Wikipedia shards cluster topics. The 30 GB WuDao result uses 206 MB of disjoint held-out articles. WuDao is private and serves only as a scaling test, not an openly reproducible cross-engine benchmark.
 
 On post-train 16 MB SHA256-disjoint slices, the 10 GB model has BPB-3/6/inf of **1.1762 / 0.8087 / 0.7506** on code and **1.6903 / 1.6008 / 1.5971** on English. Chinese retains the original held-out slice because the full Chinese Wikipedia pool was used.
+
+### Word classes and cache
+
+We used the same 9.92 GB training corpus and BytePiece 50k vocabulary as above. We fitted the unified development model once (64 classes) and varied `cls` and `cache` with tokenization and document boundaries fixed. The main test set contains about 8 MB each of Chinese, English and code, totaling **24,014,456 bytes**. We divide total bits across domains by total bytes to obtain mixed BPB.
+
+| Order | Word model | `cls` only | `cache` only | `cls` + `cache` |
+| :--- | ---: | ---: | ---: | ---: |
+| 1 | 2.8657 | 2.8657 | 2.4135 | 2.4135 |
+| 2 | 1.9092 | 1.8977 | 1.5640 | 1.5573 |
+| 3 | 1.4084 | 1.3878 | 1.2046 | 1.1920 |
+| 6 | 1.1820 | 1.1605 | 1.0287 | 1.0155 |
+| 12 | 1.1675 | 1.1461 | 1.0162 | 1.0030 |
+| Unbounded | 1.1535 | 1.1321 | 0.9939 | **0.9808** |
+
+Compare the first two scores or the last two scores in each row to isolate the effect of word classes. At order one there is no predecessor to group, so the scores match. At unbounded order, classes reduce BPB with either cache setting.
+
+The **additional test set** consists of English and code sampled after the training slice, totaling **32,015,047 bytes**. In the same column order, unbounded BPB was **1.1739, 1.1482, 0.9850 and 0.9700**. For both sets we checked that no document SHA256 hash occurred in training. See the [guide](guide_en.md#word-classes-cls) to run all four settings.
 
 ## 5. Reproduction
 

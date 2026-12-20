@@ -54,6 +54,39 @@ void check_owned_unpack(uint32_t V) {
     delete m;
 }
 
+template <typename IdxT>
+void check_class_columns() {
+    using Index = typename AnyGramModel<IdxT>::ClassIndex;
+    Index index;
+    constexpr size_t n = 97, width = 2049;
+    constexpr uint64_t mask = 1ULL | (1ULL << 63);
+    std::vector<IdxT> codes(n * width);
+    for (size_t v = 0; v < n; ++v) {
+        const auto begin = IdxT(v * (width + 1));
+        index.states.storage.push_back({mask, IdxT(2 * v), IdxT(0 - v)});
+        index.ranges.storage.push_back({begin, IdxT(begin + width)});
+        codes[v * width] = 1;
+    }
+    // A run with no multi-class edges separates the first two pool records.
+    codes[2] = Index::multi;
+    codes[65 * width + 1] = Index::multi | Index::wide | 3;
+    codes.back() = Index::multi | 7;
+    index.pool.storage = {1, 1u << 31, 0x0201, 1, 1u << 31, 300, 7, 1, 1u << 31, 0x0304};
+    index.slots.pack(codes, 3);
+    for (int nt : {1, 4}) {
+        assert(index.valid_columns(4096, nt));
+        index.slots.large.mut(2) = Index::multi | 3;  // Valid mask, overlapping pool span.
+        assert(!index.valid_columns(4096, nt));
+        index.slots.large.mut(2) = Index::multi | 7;
+        index.pool.storage.pop_back();
+        assert(!index.valid_columns(4096, nt));
+        index.pool.storage.push_back(0x0304);
+        index.slots.small.mut(33 * width) = 2;
+        assert(!index.valid_columns(4096, nt));
+        index.slots.small.mut(33 * width) = 1;
+    }
+}
+
 void check_mkn_rows() {
     const double D[] = {.25, .75, 1.25};
     Counts1to4 exact;
@@ -864,6 +897,9 @@ int main() {
     check_suffix_order<U40, uint32_t>();
     std::puts("Suffix array and LCP versus lexicographic ordering: passed");
     check_mkn_rows();
+    check_class_columns<uint32_t>();
+    check_class_columns<uint64_t>();
+    std::puts("Class column and count-pool boundaries across parallel slices: passed");
     check_interval_products();
     check_statistics();
     check_fold_selection();

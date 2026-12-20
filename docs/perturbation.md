@@ -56,7 +56,7 @@ with AnyGram(eps=0.5).fit(docs, 3) as old, AnyGram(eps=0.5).fit(edited, 3) as ne
 
 两项相加得到 1.959358 bit，其中 1.596788 bit 来自第二篇文档。“右端”按原位置划分，也包括其他文档和同篇较早位置的统计影响。
 
-> **对拍前先固定参数。** `score_delete_words()` 默认 `loo=1.0`，`score()` 和 `scores()` 默认 `loo=-1.0`。上例若只给两次 `score()` 省略 `loo`，重训收益会变为 0.587668 bit。两侧都显式传入 `order`、`loo`、`cache`，并固定 `vocab_size`、`eps`、`m_prior`。即使查询一阶，微扰和留一也要用至少二阶或无穷阶模型建索引。
+> **对拍前先固定参数。** `score_delete_words()` 默认 `loo=1.0`，`score()` 和 `scores()` 默认 `loo=-1.0`。上例若只给两次 `score()` 省略 `loo`，重训收益会变为 0.587668 bit。两侧都显式传入 `order`、`loo`、`cls`、`cache`，并固定 `vocab_size`、`eps`、`m_prior`。
 
 ## 2. 逐位置重训基准
 
@@ -479,9 +479,18 @@ $$
 | 其他位置 | `StepOut`、`del_score_restored`、`del_bridge_layer` | 二段拆分的 `Up1Slot` 快速路径和通用路径遵守同一行公式 |
 | 词频层微扰 | `CacheScore`、`CacheMix::hit_gain`、`prefix_gradient` | 在同一条原路径上，对命中做有限差，对长度和种类数分别用中心差分检查导数 |
 | 文档状态 | `PrefixCache::query_only`、`bridge`、`PrefixCut`、`update_only` | 查询原路径、重放候选、结算区间和更新原词的顺序 |
-| 对外返回 | `score_delete_words_impl`、`ag_score_delete_words`、`ag_score_delete_words_cache` | 每个候选独立返回两项总收益和出现次数，保证调用方的符号与单位 |
+| 词类 | `ClassFold`、`ClassEdits::base`、`ClassEdits::pair` | 检查每个截点的前词、扣票与新增票，以及相邻词对的重放 |
+| 对外返回 | `score_delete_words_impl`、`ag_score_delete_words_ex` | 每个候选独立返回两项总收益和出现次数，保证调用方的符号与单位 |
 
-**扩展的适用范围。** `WordRows` 定义给定前缀时如何预测，`WordEdits` 定义拆词后哪些量需要重算。`score_delete_words_impl` 只在原训练语料的文档留一、二阶及以上（含无穷阶）路径启用自定义编辑规则。目前可替换依赖前词的基底和文档缓存中的词对统计。若新特性还改变高阶行、回退系数或跨文档统计，须按 §7.1 另行推导这些变化的传播，并检查下文的跳过条件。
+#### 词类微扰：哪些量随拆分改变？
+
+从二阶到无穷阶，`cls=True` 都使用当前折的[类别基底](algorithm.md#8-词类共享cls)。以 $`x\thinspace w\thinspace y`$ 中的 $`w\to(a,b)`$ 为例，原词和首子词的前词都是 $`x`$，而 $`b`$ 的前词是 $`a`$，后继 $`y`$ 的前词从 $`w`$ 变成了 $`b`$。
+
+- **更新基底。** `ClassEdits` 合并源词与首子词的票，并估计两者的重叠。内部子词只在引入新词对时加票。
+- **重放缓存。** 开启缓存时，重复子词对应的相邻词对直接重放。新首词对与原有后继的竞争按超额频次估计。
+- **固定分组与已选行。** 高阶桥沿用词模型的近似，省略高阶类别行的质量重分配。与完整重训对比时，还要考虑重新分组与重新选行的影响。
+
+#### 扫描顺序
 
 `DeletionScan::run` 按下列顺序扫描。`Target::ct` 保存读入当前词之前的游标，`score_step` 推进原游标。`PrefixReplay::before` 是 $`S_v(i)`$，`score_prefix` 算出的 `Target::through` 是 $`S_v(i+1)`$。`score_right` 和 `score_left` 可以读取两者；两端结算后才由 `commit` 更新前缀。
 
