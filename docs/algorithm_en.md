@@ -10,7 +10,7 @@ Start with **one row of follower counts**. Assign some probability to observed f
 | :--- | :--- |
 | Probability model | [1. From language models to MKN](#1-from-language-models-to-mkn) · [2. Shrinkage-MKN](#2-shrinkage-mkn) |
 | Index and inference | [3. Linear-space index](#3-linear-space-index) · [4. Queries and sampling](#4-queries-and-sampling) |
-| Evaluation and adaptation | [5. Document-level leave-one-out scoring](#5-document-level-leave-one-out-scoring) · [6. Deletion perturbation](#6-deletion-perturbation) · [7. Online Document Cache](#7-online-document-cache-cache) · [8. Word classes](#8-word-classes-cls) |
+| Evaluation and adaptation | [5. Document-level leave-one-out scoring](#5-document-level-leave-one-out-scoring) · [6. Deletion perturbation](#6-deletion-perturbation) · [7. Online Document Cache](#7-online-document-cache-cache) · [8. Word class learning](#8-word-class-learning-cls) |
 
 ## 1. From language models to MKN
 
@@ -526,7 +526,7 @@ Before half-count discounting, replacing and refitting separately for 30 candida
 
 Spearman rank correlation at unbounded order was **0.981**.
 
-## 8. Word classes (`cls`)
+## 8. Word class learning (`cls`)
 
 Suppose the corpus contains “Beijing's subway” and “Shanghai's subway”. When predicting the word after “Shenzhen's”, backing off to the possessive marker alone loses the fact that it follows a city name. Can we retain that clue?
 

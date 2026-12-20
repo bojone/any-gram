@@ -2,16 +2,16 @@
 
 # Changelog
 
-## [0.1.4] - In Development
+## [0.2.0] - In Development
 
 **Upgrading** · A single `fit()` builds the word index for all orders and the class statistics. Both live in one `.agm` file.
 
 - **API:** Pass constructor arguments by keyword. Replace `AnyGram(order=6).fit(docs).score(test)` with `AnyGram().fit(docs).score(test, order=6)`. Queries default to unbounded context.
 - **Existing models:** `load()` requires a complete `ANYGRAM2` file with its lookup directory. From the repository root, run `python tools/convert_v1.py old.agm new.agm` to rebuild from the stored token stream. Legacy unigram-only files require the original corpus. See [Save & Load](guide_en.md#3-save--load).
 
-**Word classes** · The model learns up to 64 classes from distinct bigrams. Scoring, next-token prediction, generation and deletion perturbations accept `cls=True` alongside `cache=True`. Leave-one-out keeps the partition and selected rows fixed and subtracts votes lost with the document at the requested order.
+**Word class learning** · The model learns up to 64 classes from distinct bigrams. Scoring, next-token prediction, generation and deletion perturbations accept `cls=True` alongside `cache=True`. Leave-one-out keeps the partition and selected rows fixed and subtracts votes lost with the document at the requested order.
 
-[Examples](guide_en.md#word-classes-cls) · [Derivation](algorithm_en.md#8-word-classes-cls) · [Classes and cache](benchmarks_en.md#word-classes-and-cache)
+[Examples](guide_en.md#word-class-learning-cls) · [Derivation](algorithm_en.md#8-word-class-learning-cls) · [Classes and cache](benchmarks_en.md#word-class-learning-and-document-caching)
 
 **Online document cache** · Predict the next token using words and phrases already seen in the current document.
 

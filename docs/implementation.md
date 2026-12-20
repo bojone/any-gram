@@ -17,7 +17,7 @@
 在 `_core.cpp` 中搜索 `// [章号]` 或 `// [章号.节号]`，可以沿三条路线阅读：
 
 - **一行概率怎样变成一次预测？** 从 `[3.2]` 的 `CountRow → MknRow → Affine → Prediction` 读到 `[7.2]` 的 `score_step`。打分与生成共用 `walk_rows`。
-- **一张类别票怎样参与预测？** `[5.7]` 的 `partition` 给词分组，`[5.8]` 的 `ClassIndex` 保存票数。留一时 `[6.6]` 的 `ClassFold` 扣票，预测时 `[7.2]` 的 `ClassRows` 分配概率。可对照[词类公式](algorithm.md#8-词类共享cls)。
+- **一张类别票怎样参与预测？** `[5.7]` 的 `partition` 给词分组，`[5.8]` 的 `ClassIndex` 保存票数。留一时 `[6.6]` 的 `ClassFold` 扣票，预测时 `[7.2]` 的 `ClassRows` 分配概率。可对照[词类公式](algorithm.md#8-词类学习cls)。
 - **拆词怎样改变损失？** 从 `[8.7]` 的 `DeletionScan::run` 看扫描顺序，再比较 `WordEdits` 和 `ClassEdits` 如何修正基底。
 
 | 源码章节 | 主要问题 | 入口 |

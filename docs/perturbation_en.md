@@ -484,7 +484,7 @@ Follow the [Python API](../any_gram/core.py) into the [C++ core](../any_gram/_co
 
 #### Word classes: what changes after a split?
 
-From order two to infinity, `cls=True` uses the current fold's [class base](algorithm_en.md#8-word-classes-cls). Consider splitting $`w\to(a,b)`$ in $`x\thinspace w\thinspace y`$. Both the original token and the first piece follow $`x`$. The second piece $`b`$ follows $`a`$, and the predecessor of $`y`$ changes from $`w`$ to $`b`$.
+From order two to infinity, `cls=True` uses the current fold's [class base](algorithm_en.md#8-word-class-learning-cls). Consider splitting $`w\to(a,b)`$ in $`x\thinspace w\thinspace y`$. Both the original token and the first piece follow $`x`$. The second piece $`b`$ follows $`a`$, and the predecessor of $`y`$ changes from $`w`$ to $`b`$.
 
 - **Adjust the base.** `ClassEdits` merges votes for the source and first piece, estimating their overlap. Internal pieces add votes only for new pairs.
 - **Replay the cache.** With caching enabled, replay pairs involving repeated pieces directly. Estimate competition between the first new pair and existing followers using excess frequency.

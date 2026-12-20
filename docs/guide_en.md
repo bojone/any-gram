@@ -6,7 +6,7 @@ Start with [fitting and scoring](#2-fit--score), or [load an existing model](#3-
 
 ### Installation
 
-This guide covers 0.1.4 in development on `main`. It requires Python 3.10+ and NumPy. For word classes, document caching and `ANYGRAM2`, install from source with Git and a C++17 compiler:
+This guide covers 0.2.0 in development on `main`. It requires Python 3.10+ and NumPy. For word classes, document caching and `ANYGRAM2`, install from source with Git and a C++17 compiler:
 
 ```bash
 python -m pip install --upgrade git+https://github.com/bojone/any-gram.git
@@ -136,7 +136,7 @@ On a 300 MB corpus (32 threads, flat view `compact=False`), `loo=1` reaches **21
 
 </details>
 
-### Word classes (`cls`)
+### Word class learning (`cls`)
 
 `fit()` learns up to 64 classes from each token's set of followers. Set `cls=True` to share evidence among members of a class during backoff. The model stores the partition and the selected rows for all orders. Document starts and unigram queries have no predecessor to group, so toggling `cls` gives identical scores there.
 
@@ -149,7 +149,7 @@ for cache in (False, True):
         print(f'{cache=}, {cls=}: {bpb:.4f} BPB')
 ```
 
-On tiny corpora, similar tokens may each get their own class, so some scores can coincide. See [class induction and backoff](algorithm_en.md#8-word-classes-cls) and [results on 10 GB](benchmarks_en.md#word-classes-and-cache).
+On tiny corpora, similar tokens may each get their own class, so some scores can coincide. See [class induction and backoff](algorithm_en.md#8-word-class-learning-cls) and results on [900 MB](benchmarks_en.md#word-class-learning-and-document-caching) and [10 GB](benchmarks_en.md#word-classes-and-cache).
 
 ### Online Document Cache (`cache`)
 

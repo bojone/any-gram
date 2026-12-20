@@ -28,7 +28,7 @@
 
 ## Quickstart
 
-Install the stable release with `pip install any-gram`. This page covers **0.1.4 in development** on `main`, including `cls` and `cache`. To run all examples, use Python 3.10+, Git and a C++17 compiler:
+Install the stable release with `pip install any-gram`. This page covers **0.2.0 in development** on `main`, including `cls` and `cache`. To run all examples, use Python 3.10+, Git and a C++17 compiler:
 
 ```bash
 python -m pip install --upgrade git+https://github.com/bojone/any-gram.git
@@ -55,7 +55,7 @@ With a tokenizer, `byte_lens` still counts bytes in the original text. See the [
 ## Key features
 
 - **Query any order.** `AnyGram().fit(docs)` builds one complete index. Select `order=1`, `order=6` or any other finite order at query time, or use the default `order='inf'`.
-- **Word classes.** `cls=True` pools evidence from history tokens with similar followers. Each model learns up to 64 classes. Compare both modes on the same file.
+- **Word class learning.** The model learns up to 64 classes from the sets of tokens that follow each word. Set `cls=True` to share evidence among words in the same class during backoff.
 - **Document-level leave-one-out.** `loo=1` subtracts a matching training document during scoring so that memorized text does not artificially lower BPB. Lower the threshold to catch near duplicates.
 - **Online document cache.** `cache=True` uses words and phrases already seen in the current document to predict the next token. Counts reset at each document boundary and work alongside leave-one-out scoring.
 - **Single-file storage.** `ANYGRAM2` stores the word index and class statistics in one `.agm` file. Load it on demand with `mmap` or use `unpack=True` for higher scoring throughput. See the [migration guide](https://github.com/bojone/any-gram/blob/main/docs/guide_en.md#3-save--load) for older files.
@@ -65,11 +65,13 @@ With a tokenizer, `byte_lens` still counts bytes in the original text. See the [
 Suppose the training data contains “Beijing's subway” and “Shanghai's subway”. What comes after “Shenzhen's”? If the model groups the three cities together, `cls=True` can draw on both examples when backing off to the possessive marker. `cache=True` draws on the current document, for example if “Shenzhen's subway” appeared earlier in the article.
 
 ```python
-print(lm.bpb(test, sizes, cls=True))
-print(lm.bpb(test, sizes, cls=True, cache=True))
+for cache in (False, True):
+    for cls in (False, True):
+        bpb = lm.bpb(test, sizes, cache=cache, cls=cls)
+        print(f'{cache=}, {cls=}: {bpb:.4f} BPB')
 ```
 
-The tiny byte example illustrates the API. On a model trained on about 10 GB and evaluated on 24 MB of Chinese, English and code, word classes reduced unbounded BPB from **1.1535 to 1.1321**. With the cache enabled, classes reduced it from **0.9939 to 0.9808**. See the [four-way comparison](https://github.com/bojone/any-gram/blob/main/docs/benchmarks_en.md#word-classes-and-cache) and [how classes work](https://github.com/bojone/any-gram/blob/main/docs/algorithm_en.md#8-word-classes-cls).
+The tiny byte example illustrates the API. The [four-way comparison](#word-class-learning-and-document-caching) below measures the two features separately and together. See how [word class learning](https://github.com/bojone/any-gram/blob/main/docs/algorithm_en.md#8-word-class-learning-cls) and [document caching](https://github.com/bojone/any-gram/blob/main/docs/algorithm_en.md#7-online-document-cache-cache) work.
 
 ## Algorithm
 
@@ -87,11 +89,13 @@ These measurements use the earlier `ANYGRAM1` word model. On 900 MB of Chinese, 
 
 The benchmark used 48 threads for building and 32 for scoring. The infini-gram entry measures index construction only, not a smoothed language model. See the [engine comparison](https://github.com/bojone/any-gram/blob/main/docs/distinction_en.md) for differences in memory and disk use.
 
-### Online document cache
+### Word class learning and document caching
 
-On the full **900 MB held-out set**, enabling the half-count cache for the 100k model above reduced unbounded BPB from 1.7110 to **1.3519** (down 21.0%). The figure below shows the earlier cache (`b95fbe2`) before half-count discounting.
+We fitted the new `AnyGram` model once on the same 900 MB training set with BytePiece 100k and evaluated all four settings on the full **900 MB held-out set**. The left panel shows unbounded BPB (lower is better). The bars show the reduction relative to the word model.
 
-![Effect of the online document cache on Chinese, English, and code BPB](https://raw.githubusercontent.com/bojone/any-gram/main/docs/assets/document_cache.svg)
+![Mixed BPB at unbounded order: 1.7110 for the word model, 1.6357 with classes, 1.3519 with caching and 1.3106 with both](https://raw.githubusercontent.com/bojone/any-gram/main/docs/assets/class_cache.svg)
+
+Classes alone reduced mixed BPB by **4.4%**, caching alone by **21.0%**, and the two together by **23.4%**. With caching already enabled, adding classes reduced BPB by a further **3.1%**.
 
 See [benchmarks](https://github.com/bojone/any-gram/blob/main/docs/benchmarks_en.md) for BPB by order and tokenizer, plus memory and timing results on 10 GB and 30 GB corpora.
 

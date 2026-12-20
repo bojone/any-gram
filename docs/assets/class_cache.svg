@@ -1,0 +1,93 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="860" height="356" viewBox="0 0 860 356" role="img" aria-labelledby="title desc">
+  <title id="title">Word class learning and document caching · BPB at unbounded order</title>
+  <desc id="desc">BytePiece 100k, 900 MB each for training and evaluation. Mixed BPB is 1.7110 for the word model, 1.6357 with classes only, 1.3519 with caching only and 1.3106 with both. The bars show reductions from the word model in that order: 4.4%, 21.0% and 23.4%.</desc>
+  <style>
+    svg { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; font-size: 16px; font-variant-numeric: tabular-nums; fill: #303e55; }
+    .paper { fill: #fafbfe; stroke: #dfe4ef; }
+    .grid { fill: none; stroke: #dce2ee; }
+    .highlight { fill: #edf2fa; }
+    .muted { fill: #586983; font-size: 14px; }
+    .heading { font-size: 15px; font-weight: 600; }
+    .strong { font-weight: 700; }
+    .cls { fill: #ad5709; }
+    .cache { fill: #6946b6; }
+    .both { fill: #08766c; }
+    .bars { font-size: 13px; font-weight: 600; }
+    .bars rect { fill-opacity: .90; }
+    @media (prefers-color-scheme: dark) {
+      svg { fill: #e4e8f1; }
+      .paper { fill: #171c27; stroke: #333c51; }
+      .grid { stroke: #394257; }
+      .highlight { fill: #232e42; }
+      .muted { fill: #b5c1d4; }
+      .cls { fill: #ffb769; }
+      .cache { fill: #bca4ff; }
+      .both { fill: #65d9c5; }
+    }
+  </style>
+  <rect class="paper" x=".5" y=".5" width="859" height="355" rx="12"/>
+  <text class="strong" x="24" y="34" font-size="19">BPB-∞</text>
+  <text class="muted" x="108" y="33">Lower is better</text>
+  <text class="muted" x="836" y="33" text-anchor="end">BytePiece 100k  ·  900 MB train  /  900 MB held out</text>
+  <rect class="highlight" x="12" y="266" width="836" height="56" rx="8"/>
+  <path class="grid" d="M24 51H836 M24 89H836 M515 95V322 M580 95V322 M645 95V322 M710 95V322 M775 95V322"/>
+  <g class="heading" text-anchor="middle">
+    <text x="24" y="76" text-anchor="start">Domain</text>
+    <text x="159" y="76">Word</text>
+    <text class="cls" x="247" y="76">cls only</text>
+    <text class="cache" x="351" y="76">cache only</text>
+    <text class="both" x="450" y="76">Both</text>
+    <text x="515" y="76" text-anchor="start">BPB reduction vs. word model</text>
+  </g>
+  <g class="muted" text-anchor="middle">
+    <text x="515" y="342">0%</text><text x="580" y="342">10%</text><text x="645" y="342">20%</text><text x="710" y="342">30%</text><text x="775" y="342">40%</text>
+  </g>
+  <g transform="translate(0 120)">
+    <text x="24" y="6">Chinese</text>
+    <g text-anchor="middle">
+      <text x="159" y="6">2.1126</text><text class="cls" x="247" y="6">2.0267</text>
+      <text class="cache" x="351" y="6">1.7610</text><text class="both strong" x="450" y="6">1.7104</text>
+    </g>
+    <g class="bars">
+      <g class="cls"><rect x="515" y="-19" width="26.45" height="9" rx="3"/><text x="549.45" y="-10">4.1%</text></g>
+      <g class="cache"><rect x="515" y="-5" width="108.19" height="9" rx="3"/><text x="631.19" y="4">16.6%</text></g>
+      <g class="both"><rect x="515" y="9" width="123.76" height="9" rx="3"/><text x="646.76" y="18">19.0%</text></g>
+    </g>
+  </g>
+  <g transform="translate(0 178)">
+    <text x="24" y="6">English</text>
+    <g text-anchor="middle">
+      <text x="159" y="6">1.7210</text><text class="cls" x="247" y="6">1.6475</text>
+      <text class="cache" x="351" y="6">1.5088</text><text class="both strong" x="450" y="6">1.4570</text>
+    </g>
+    <g class="bars">
+      <g class="cls"><rect x="515" y="-19" width="27.78" height="9" rx="3"/><text x="550.78" y="-10">4.3%</text></g>
+      <g class="cache"><rect x="515" y="-5" width="80.16" height="9" rx="3"/><text x="603.16" y="4">12.3%</text></g>
+      <g class="both"><rect x="515" y="9" width="99.74" height="9" rx="3"/><text x="622.74" y="18">15.3%</text></g>
+    </g>
+  </g>
+  <g transform="translate(0 236)">
+    <text x="24" y="6">Code</text>
+    <g text-anchor="middle">
+      <text x="159" y="6">1.2995</text><text class="cls" x="247" y="6">1.2329</text>
+      <text class="cache" x="351" y="6">0.7859</text><text class="both strong" x="450" y="6">0.7645</text>
+    </g>
+    <g class="bars">
+      <g class="cls"><rect x="515" y="-19" width="33.29" height="9" rx="3"/><text x="556.29" y="-10">5.1%</text></g>
+      <g class="cache"><rect x="515" y="-5" width="256.91" height="9" rx="3"/><text x="779.91" y="4">39.5%</text></g>
+      <g class="both"><rect x="515" y="9" width="267.60" height="9" rx="3"/><text x="790.60" y="18">41.2%</text></g>
+    </g>
+  </g>
+  <g transform="translate(0 294)">
+    <text class="strong" x="24" y="6">Mixed</text>
+    <g class="strong" text-anchor="middle">
+      <text x="159" y="6">1.7110</text><text class="cls" x="247" y="6">1.6357</text>
+      <text class="cache" x="351" y="6">1.3519</text><text class="both" x="450" y="6">1.3106</text>
+    </g>
+    <g class="bars">
+      <g class="cls"><rect x="515" y="-19" width="28.63" height="9" rx="3"/><text x="551.63" y="-10">4.4%</text></g>
+      <g class="cache"><rect x="515" y="-5" width="136.45" height="9" rx="3"/><text x="659.45" y="4">21.0%</text></g>
+      <g class="both"><rect x="515" y="9" width="152.12" height="9" rx="3"/><text x="675.12" y="18">23.4%</text></g>
+    </g>
+  </g>
+</svg>

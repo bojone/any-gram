@@ -2,10 +2,10 @@
 
 # Benchmarks
 
-- **Compare predictions:** [BPB by tokenizer and order](#3-tokenizers-and-orders) · [Document cache on 900 MB](#online-document-cache) · [Classes and cache on 10 GB](#word-classes-and-cache)
+- **Compare predictions:** [BPB by tokenizer and order](#3-tokenizers-and-orders) · [Classes and cache on 900 MB](#word-class-learning-and-document-caching) · [Cache versions](#online-document-cache) · [Classes and cache on 10 GB](#word-classes-and-cache)
 - **Estimate resources:** [Building and scoring](#2-building-and-scoring) · [Large corpora](#4-large-corpora) · [Reproduction](#5-reproduction)
 
-**Versions.** Build, storage and load measurements refer to the `ANYGRAM1` word model. `ANYGRAM2` also builds and stores a class index, even when queries use `cls=False`. Section 4 reports a separate comparison from the development of the unified model.
+**Versions.** Build, storage and load measurements refer to the `ANYGRAM1` word model. `ANYGRAM2` also builds and stores a class index, even when queries use `cls=False`. Sections 3 and 4 compare classes and caching on models trained on 900 MB and 10 GB respectively.
 
 ## 1. Setup & Metrics
 
@@ -101,6 +101,16 @@ Column headings give the tokenizer and vocabulary size. BytePiece uses 0.9.3 (L2
 
 </details>
 
+### Word class learning and document caching
+
+We used the same 900 MB training set, BytePiece 0.9.3 L2R 100k vocabulary and full held-out set (338,385 documents, 900,037,372 bytes). We fitted one model at `256b2e4`, loaded the resulting `ANYGRAM2` file and varied only `cls` and `cache` with `order='inf'` and `loo=-1`.
+
+![Mixed unbounded BPB: word model 1.7110, classes only 1.6357, cache only 1.3519, both 1.3106](assets/class_cache.svg)
+
+The four columns show unbounded BPB. The three bars show the reduction from the word model for classes alone, cache alone and both together. Mixed BPB is total bits divided by total bytes across domains. With caching already enabled, adding classes reduced BPB by a further **2.9% for Chinese, 3.4% for English and 2.7% for code**.
+
+[Domain results (CSV)](../benchmarks/class_cache_900m.csv) · [Scoring example](guide_en.md#word-class-learning-cls) · [Comparison on 10 GB](#word-classes-and-cache)
+
 ### Online document cache
 
 **Half-count cache:** On the same 900 MB training set and full independent holdout, `cache=True` reduced mixed BPB in all 27 comparisons with the previous cache. At unbounded order, 100k, 16k and 8k score **1.3519, 1.3037 and 1.3021**, respectively. The tables, figure and CSV below retain the previous cache measurements (`b95fbe2`) for comparison.
@@ -172,7 +182,7 @@ We used the same 9.92 GB training corpus and BytePiece 50k vocabulary as above. 
 
 Compare the first two scores or the last two scores in each row to isolate the effect of word classes. At order one there is no predecessor to group, so the scores match. At unbounded order, classes reduce BPB with either cache setting.
 
-The **additional test set** consists of English and code sampled after the training slice, totaling **32,015,047 bytes**. In the same column order, unbounded BPB was **1.1739, 1.1482, 0.9850 and 0.9700**. For both sets we checked that no document SHA256 hash occurred in training. See the [guide](guide_en.md#word-classes-cls) to run all four settings.
+The **additional test set** consists of English and code sampled after the training slice, totaling **32,015,047 bytes**. In the same column order, unbounded BPB was **1.1739, 1.1482, 0.9850 and 0.9700**. For both sets we checked that no document SHA256 hash occurred in training. See the [guide](guide_en.md#word-class-learning-cls) to run all four settings.
 
 ## 5. Reproduction
 

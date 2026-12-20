@@ -17,7 +17,7 @@ A call to `fit()` or `score()` passes through the Python API, the C bindings, an
 Search `_core.cpp` for `// [N]` or `// [N.M]` to jump to a chapter or section. Here are three routes through the engine:
 
 - **How does a row become a prediction?** Follow `CountRow → MknRow → Affine → Prediction` in `[3.2]` to `score_step` in `[7.2]`. Scoring and generation share `walk_rows`.
-- **How does a class vote affect a prediction?** `partition` in `[5.7]` groups tokens. `ClassIndex` in `[5.8]` stores the votes. `ClassFold` in `[6.6]` adjusts them during exclusion, and `ClassRows` in `[7.2]` allocates probability. See the [class equations](algorithm_en.md#8-word-classes-cls).
+- **How does a class vote affect a prediction?** `partition` in `[5.7]` groups tokens. `ClassIndex` in `[5.8]` stores the votes. `ClassFold` in `[6.6]` adjusts them during exclusion, and `ClassRows` in `[7.2]` allocates probability. See the [class equations](algorithm_en.md#8-word-class-learning-cls).
 - **How does a split change loss?** Start with the scan order in `DeletionScan::run` in `[8.7]`, then compare how `WordEdits` and `ClassEdits` adjust the base.
 
 | Source chapter | Question | Entry points |

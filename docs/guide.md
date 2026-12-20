@@ -6,7 +6,7 @@
 
 ### 安装
 
-本指南对应 `main` 分支的 0.1.4 开发版，运行环境为 Python 3.10+ 和 NumPy。要使用词类、文档缓存和 `ANYGRAM2`，请用 Git 和 C++17 编译器从源码安装：
+本指南对应 `main` 分支的 0.2.0 开发版，运行环境为 Python 3.10+ 和 NumPy。要使用词类、文档缓存和 `ANYGRAM2`，请用 Git 和 C++17 编译器从源码安装：
 
 ```bash
 python -m pip install --upgrade git+https://github.com/bojone/any-gram.git
@@ -136,7 +136,7 @@ eval_bpb = lm.bpb(test_docs, test_byte_lens, loo=0.5)
 
 </details>
 
-### 词类共享（`cls`）
+### 词类学习（`cls`）
 
 `fit()` 根据每个词后面接过哪些词，自动学出最多 64 个词类。打分时，`cls=True` 让同类词在回退时共享后继统计。分组和各阶筛选出的统计量随模型保存。文首和一阶查询没有可用的左邻，因此开关 `cls` 得到的分数相同。
 
@@ -149,7 +149,7 @@ for cache in (False, True):
         print(f'{cache=}, {cls=}: {bpb:.4f} BPB')
 ```
 
-小样本中相似词可能各自成类，四组分数不一定都不同。参见[词类学习与回退](algorithm.md#8-词类共享cls)及[10 GB 实测](benchmarks.md#词类与缓存)。
+小样本中相似词可能各自成类，四组分数不一定都不同。参见[词类学习与回退](algorithm.md#8-词类学习cls)、[900 MB 实测](benchmarks.md#词类学习与文档缓存)及[10 GB 实测](benchmarks.md#词类与缓存)。
 
 ### 在线文档缓存（`cache`）
 
