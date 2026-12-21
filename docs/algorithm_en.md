@@ -214,9 +214,9 @@ $$
 
 **Key properties**:
 
-1. **Exact unification of finite $`n`$ and $`\infty`$**: $`\bar{D}`$ and every $`\hat{D}_k`$ depend **only on the corpus, never on $`n`$**. Hence a separately fitted $`n`$-gram model and an $`\infty`$-gram model share bit-identical backoff distributions at all orders $`k \lt n`$, and agree bit-for-bit once $`n \gt l + 1`$.
-2. **Classic MKN at low orders**: At orders 2–4, $`n_{k,r+1} \gg m`$ and most bins lie below the prior ceiling, preserving standard MKN accuracy.
-3. **Insensitive to $`m`$**: With the prior cap in place, sweeping $`m`$ across four orders of magnitude ($`10^2 \dots 10^5`$) shifts 300 MB BPB-inf by only `0.00005` (`0.00012` on 96 MB); only $`m \to 0`$ exposes small-sample downward spikes (`+0.0012` on 96 MB).
+1. **One index for all orders**: Given the training corpus and shrinkage strength, the pooled prior and continuation discounts are independent of the query order. The order selects which row uses raw counts.
+2. **Local evidence**: When $`n_{k,r+1} \gg m`$, the local estimate dominates the weighted average. The monotonicity and prior constraints still apply.
+3. **Shrinkage strength**: The local estimate and the prior receive equal weight when the evidence count is $`m`$. As the count falls toward zero, the prior dominates.
 
 ### 2.3 Equivalent regularization view
 
@@ -226,7 +226,7 @@ $$
 D_{k,r}^{\mathrm{shr}} = \arg\min_{0 \le d \le r} \left[ s(d - x)^2 + m(d - \mu)^2 \right]
 $$
 
-The first term fits local evidence; the second penalizes deviation from the prior (returning $`\mu`$ when $`s = 0`$). The prior $`\mu`$ is fixed via Section 2.1 before solving for $`D_{k,r}^{\mathrm{shr}}`$ and taking the suffix minimum; jointly optimizing $`\mu`$ is a different model that empirically raises $`\bar{D}_1`$ and worsens BPB-inf.
+The first term fits local evidence; the second penalizes deviation from the prior (returning $`\mu`$ when $`s = 0`$). Section 2.1 fixes the prior before solving for $`D_{k,r}^{\mathrm{shr}}`$. The suffix minimum then enforces the cross-order constraint. The shrinkage strength $`m`$ acts on the discount estimates; the backoff weight of a particular row depends on that row’s counts.
 
 ## 3. Linear-space index
 
@@ -258,7 +258,7 @@ Intuitively, sharing an ending position in $`T`$ and stripping tokens from the l
 
 Let $`\mathrm{SA}_R`$ and $`\mathrm{ISA}_R`$ be the suffix array and inverse suffix array of $`T^R`$. Rather than building two serial SAMs, `any-gram` reads all repeat-state quantities directly off $`\mathrm{ST}(T^R)`$:
 
-- **Repeated states $`S_{\mathrm{rep}}`$ ($`\mathrm{occ} \ge 2`$) $`\Longleftrightarrow`$ internal nodes of $`\mathrm{ST}(T^R)`$** (~23–27% of full SAM states):
+- **Repeated states $`S_{\mathrm{rep}}`$ ($`\mathrm{occ} \ge 2`$) $`\Longleftrightarrow`$ internal nodes of $`\mathrm{ST}(T^R)`$**:
   - Each internal node $`v`$ corresponds to a maximal LCP interval $`[l..r]`$ of depth $`d`$ in $`\mathrm{SA}_R`$;
   - Forward suffix link `link[v]` = parent in $`\mathrm{ST}(T^R)`$; `len[v]` = depth $`d`$; raw count `occ[v]` = $`r - l + 1`$;
   - **Left-continuation count $`c^\ast`$ comes for free**: distinct *left* neighbors of $`s = s_{L_{\max}}(v)`$ in $`T`$ are distinct *right* neighbors of $`s^R`$ in $`T^R`$, i.e. the branching degree of $`v`$ in $`\mathrm{ST}(T^R)`$ minus at most one direct leaf reaching the end of $`T^R`$ (index $`0`$ of $`T`$, which has no left neighbor):
@@ -267,7 +267,7 @@ $$
 c^\ast\big(s_{L_{\max}}(v)\big) = \deg_{\mathrm{ST}(T^R)}(v) - \mathbb{1}\big[\text{a direct leaf } i \text{ of } v \text{ satisfies } M - \mathrm{SA}_R[i] = \mathrm{len}[v]\big]
 $$
 
-- **Unique corpus prefixes ($`\mathrm{occ} = 1`$) $`\Longleftrightarrow`$ leaves of $`\mathrm{ST}(T^R)`$**: Any substring appearing once belongs to an `endpos` class whose longest string is a full stream prefix $`T[0..p]`$ ($`p = \mathrm{len}[v] - 1`$). Its sole next token is $`T[p+1]`$, and its suffix link lies inside $`S_{\mathrm{rep}}`$. Thus the ~77% unique-prefix states are **never materialized**—we store only $`S_{\mathrm{rep}}`$ and the raw stream $`T`$, encoding any transition to a unique prefix as target ID $`S_{\mathrm{rep}} + p`$.
+- **Unique corpus prefixes ($`\mathrm{occ} = 1`$) $`\Longleftrightarrow`$ leaves of $`\mathrm{ST}(T^R)`$**: Any substring appearing once belongs to an `endpos` class whose longest string is a full stream prefix $`T[0..p]`$ ($`p = \mathrm{len}[v] - 1`$). Its sole next token is $`T[p+1]`$, and its suffix link lies inside $`S_{\mathrm{rep}}`$. These unique-prefix states are **never materialized**—we store only $`S_{\mathrm{rep}}`$ and the raw stream $`T`$, encoding any transition to a unique prefix as target ID $`S_{\mathrm{rep}} + p`$.
 
 Below, $`\mathrm{trans}_F(v, w)`$ denotes the forward transition from $`v`$ on $`w`$ ($`0`$ if absent), and $`\deg_F(v)`$ denotes the number of **non-$`\mathrm{SEP}`$** outgoing edges from $`v`$. Because the final token of $`T`$ is always $`\mathrm{SEP}`$, no within-document context can end at the very end of $`T`$, so subtracting document-final occurrences gives the exact within-document continuation sum:
 
@@ -359,12 +359,12 @@ extending linearly with slope $`\log \bar{D}_1`$ beyond $`J`$.
 
 ### 4.1 Complexity of building and scoring
 
-- **Build**: Parallel suffix-array sorting and Kasai LCP take $`O(M \log M)`$ worst-case time and $`O(M)`$ peak space (~37–42 B/token); building $`\mathrm{ST}(T^R)`$ in parallel across `lcp == 0` boundaries takes $`O(M)`$; per-token parallel virtual-tree Weiner links use zero-memory direct-climb LCA (falling back to HLD on pathological deep trees) in $`O(E_{\mathrm{rep}} \log S_{\mathrm{rep}})`$ worst-case time. Full-order discount estimation takes $`O(M + J)`$.
-- **Scoring**: Amortized $`O(1)`$ state updates per token, at most one edge lookup per suffix-link ancestor, and $`O(1)`$ interval jumps—reaching tens to nearly a hundred million tokens/s at 32 threads.
+- **Build**: Parallel suffix-array sorting and Kasai LCP take $`O(M \log M)`$ worst-case time and $`O(M)`$ peak space. Building $`\mathrm{ST}(T^R)`$ across `lcp == 0` boundaries takes $`O(M)`$ time. Virtual-tree Weiner links use direct-climb LCA with an HLD fallback for deep trees. Full-order discount estimation takes $`O(M + J)`$ time. See [measured memory use](guide_en.md#memory-footprint--large-corpora).
+- **Scoring**: Cursor updates take amortized $`O(1)`$ time per token. Backoff visits suffix-link ancestors and evaluates each telescoping interval in $`O(1)`$ time.
 
 ### 4.2 Fit once, query multiple orders
 
-The global prior, backoff discounts, and repeated-state index do not depend on the query order. A finite-order query on an unbounded model needs just two additional top-level statistics to match a separately fitted model bit for bit.
+The global prior, backoff discounts and repeated-state index do not depend on the query order. A finite-order query needs two additional top-level statistics from the same index.
 
 1. Order-$`n`$ raw-count histogram and $`\hat{D}_n^{\mathrm{raw}}`$: counts $`\ge 2`$ live entirely in $`S_{\mathrm{rep}}`$, while the exact number of length-$`n`$ raw singletons $`n_1^{\mathrm{raw}}(n)`$ follows from subtracting repeated-window occurrences from the $`M - n + 1`$ total length-$`n`$ windows in $`T`$:
 
@@ -437,7 +437,7 @@ $$
 - **Non-maximal telescoping intervals**: Subtract vanished edges in `next_e[v]` from $`\deg_F(v)`$ to get $`\deg'_F(v)`$; surviving edges still satisfy $`c^\ast = 1`$, so the interval product $`P = \prod_{j=a}^{b} \hat{D}_{j+1,1}`$ remains exact in $`O(1)`$;
 - **1st-order base**: $`P'_{\mathrm{emp}}(w) = \frac{c(w) - c_e(w) + \varepsilon}{(N - L_e) + \varepsilon V}`$, and $`P'_1(w)`$ updates similarly via single-token $`\delta_e`$.
 
-The sole difference versus refitting on $`D - 1`$ documents is the $`O(L_e / N)`$ shift in global discounts $`\hat{D}_k`$: under fixed $`\hat{D}_k`$, per-token error is $`\lt 3 \times 10^{-14}`$ in the unit tests and $`\lt 4 \times 10^{-13}`$ across 20,000 randomized small corpora (744k document–order pairs); with refitted discounts, BPB-inf on the first 80 documents (21,784 tokens) of the open ZH/EN/code mixed corpus differs from 80× brute-force retraining by only $`3.5 \times 10^{-5}`$ (`3.29728` vs `3.29732`).
+To check the counts, fix the discount tables, class partition and selected rows. Recount the remaining documents explicitly and compare the token probabilities with those from exclusion. A complete refit may also change the discounts and class assignments. See the [test protocol](../tests/README_en.md) for the two comparisons.
 
 ### 5.4 Selecting the document to exclude
 
@@ -455,11 +455,12 @@ $$
 
 Because every suffix-automaton step increases match length by at most 1 ($`l_i \le l_{i-1} + 1`$), both interval endpoints $`i - l_i + 1`$ and $`i`$ are **monotonically non-decreasing**, so a single `last_end` integer per candidate document computes the exact union size in $`O(1)`$ per step. Taking $`d^\ast = \arg\max_{d'} \mathrm{overlap}(d, d')`$, we deduct $`e = d^\ast`$ iff $`\mathrm{overlap}(d, d^\ast) \gt 0`$ and $`\mathrm{overlap}(d, d^\ast) \ge \tau`$.
 
-Both endpoints are clean and continuous:
-- **`loo < 0`** (default `-1.0`): Disables LOO (native streaming scoring);
-- **`loo=0`**: **Always** deducts the closest matching training document $`d^\ast`$ whenever any unique match exists;
-- **`loo=0.5`** (or any $`0 \lt \tau \lt 1`$): Deducts $`d^\ast`$ once coverage reaches $`\tau`$, catching 90%–100% near-duplicates while leaving clean test documents virtually untouched;
-- **`loo=1`**: Deducts iff 100% matched (a verbatim training document or 100% verbatim excerpt); implements exact document-level LOO **under fixed global discounts** on training sets (to machine precision; differing from discount-refit LOO only by $`O(L_e / N)`$), and automatically equals `loo < 0` on clean test documents with no 100% match.
+The threshold has four useful regimes:
+
+- **`loo < 0`** (default `-1.0` for scoring): use the entire training corpus.
+- **`loo=0`**: after the exact-match check, any positive coverage suffices to exclude the best match.
+- **`loo=0.5`** (or any $`0 \lt \tau \lt 1`$): exclude $`d^\ast`$ when its unique spans cover at least the fraction $`\tau`$ of the query.
+- **`loo=1`**: exclude one exact match or a document covering the entire query. A short excerpt can have full coverage. If multiple training documents are identical, at most one copy is removed.
 
 ## 6. Deletion perturbation
 
@@ -518,13 +519,7 @@ This identity explains the gate: each distinct token loses half a count exactly 
 
 A split changes both global probability and the backoff mass used for gating. Replay the edited suffix path with the new pair, then account for changes in document hits, prefix length and distinct token count. For finite differences, interval sums of prefix gradients and interaction checks, see [Deletion perturbations §6](perturbation_en.md#6-online-document-cache).
 
-Before half-count discounting, replacing and refitting separately for 30 candidates on 1,500 mixed-domain documents gave the following Pearson correlations. They measure agreement with refitting, not exact equality.
-
-| `order` | 1 | 2 | 4 | `inf` |
-| :--- | ---: | ---: | ---: | ---: |
-| Pearson *r* | 0.998 | 0.970 | 0.984 | 0.983 |
-
-Spearman rank correlation at unbounded order was **0.981**.
+Check each candidate by replacing its occurrences and refitting separately. Compare the change in loss, the rank of the candidate and the final decision to keep or delete it. A small error can reverse the decision when the estimated gain is close to zero. See the [test protocol](../tests/README_en.md).
 
 ## 8. Word class learning (`cls`)
 

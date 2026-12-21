@@ -5,7 +5,7 @@
 </p>
 
 <p align="center">
-  <a href="https://pypi.org/project/any-gram/"><img src="https://img.shields.io/badge/PyPI-v0.1.3-6D28D9?style=flat-square&labelColor=334155" alt="PyPI v0.1.3"/></a>
+  <a href="https://pypi.org/project/any-gram/"><img src="https://img.shields.io/badge/any--gram-0.2.0-6D28D9?style=flat-square&labelColor=334155" alt="any-gram 0.2.0"/></a>
   <a href="https://www.python.org/"><img src="https://img.shields.io/badge/Python-3.10%2B-D97706?style=flat-square&labelColor=334155" alt="Python 3.10+"/></a>
   <a href="https://github.com/bojone/any-gram/blob/main/LICENSE"><img src="https://img.shields.io/badge/License-Apache_2.0-64748B?style=flat-square&labelColor=334155" alt="Apache-2.0"/></a>
 </p>
@@ -28,10 +28,10 @@
 
 ## Quickstart
 
-Install the stable release with `pip install any-gram`. This page covers **0.2.0 in development** on `main`, including `cls` and `cache`. To run all examples, use Python 3.10+, Git and a C++17 compiler:
+Install **any-gram 0.2.0** with Python 3.10 or later:
 
 ```bash
-python -m pip install --upgrade git+https://github.com/bojone/any-gram.git
+python -m pip install --upgrade any-gram==0.2.0
 ```
 
 Pass one sequence of token IDs per document. Here each UTF-8 byte is a token. We score the same text at several orders in bits per byte (BPB; lower is better).
@@ -83,15 +83,15 @@ Suffix-tree and suffix-automaton duality lets the model index only repeated stat
 
 ### Building and scoring
 
-These measurements use the earlier `ANYGRAM1` word model. On 900 MB of Chinese, English and code tokenized with BytePiece 100k, fitting and saving took **7.2 seconds** and peaked at **6.69 GB** of RAM. On the same index, BPB fell from 1.7238 at order 6 to **1.7110** at unbounded order.
+BytePiece 100k produced about 167 million tokens from 900 MB of Chinese, English and code. **any-gram 0.2.0** fitted and saved the model in **10.52 seconds** on 48 threads, using **5.80 GB** of peak RAM. The **2.89 GB** `ANYGRAM2` file includes the full word class index.
 
-![Build time, model size, and scoring throughput on 900 MB](https://raw.githubusercontent.com/bojone/any-gram/main/docs/assets/engine_comparison.svg)
+![BPB by order and tokenizer on an independent 900 MB held-out set](https://raw.githubusercontent.com/bojone/any-gram/main/docs/assets/bpb_order_curves.svg)
 
-The benchmark used 48 threads for building and 32 for scoring. The infini-gram entry measures index construction only, not a smoothed language model. See the [engine comparison](https://github.com/bojone/any-gram/blob/main/docs/distinction_en.md) for differences in memory and disk use.
+First compare tokenizers with `cls=False, cache=False`. BytePiece 100k has the lowest BPB at orders 1–3, 16k at orders 4–5 and 8k from order 6 onward. See [tokenizers and orders](https://github.com/bojone/any-gram/blob/main/docs/benchmarks_en.md#3-tokenizers-and-orders) and the [engine comparison](https://github.com/bojone/any-gram/blob/main/docs/distinction_en.md).
 
 ### Word class learning and document caching
 
-We fitted the new `AnyGram` model once on the same 900 MB training set with BytePiece 100k and evaluated all four settings on the full **900 MB held-out set**. The left panel shows unbounded BPB (lower is better). The bars show the reduction relative to the word model.
+Now hold BytePiece 100k tokenization fixed. Switch `cls` and `cache` on the same model and score the full **900 MB held-out set**. The left panel shows unbounded BPB (lower is better). The bars show the reduction relative to the word model.
 
 ![Mixed BPB at unbounded order: 1.7110 for the word model, 1.6357 with classes, 1.3519 with caching and 1.3106 with both](https://raw.githubusercontent.com/bojone/any-gram/main/docs/assets/class_cache.svg)
 

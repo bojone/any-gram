@@ -6,13 +6,13 @@ Start with [fitting and scoring](#2-fit--score), or [load an existing model](#3-
 
 ### Installation
 
-This guide covers 0.2.0 in development on `main`. It requires Python 3.10+ and NumPy. For word classes, document caching and `ANYGRAM2`, install from source with Git and a C++17 compiler:
+**any-gram 0.2.0** requires Python 3.10 or later. Pip installs NumPy. Building from source also requires a C++17 compiler.
 
 ```bash
-python -m pip install --upgrade git+https://github.com/bojone/any-gram.git
+python -m pip install --upgrade any-gram==0.2.0
 ```
 
-Install the stable release with `python -m pip install any-gram`. When upgrading, move `order` to the query methods and [convert existing files](#3-save--load).
+When upgrading from 0.1.x, move `order` from the constructor to the query methods and [convert existing `.agm` files](#3-save--load). Run the following Python examples in sequence.
 
 ## 1. `AnyGram`
 
@@ -26,7 +26,7 @@ lm = AnyGram(m_prior=1e5, eps=1e-4, n_threads=32, verbose=False)
 | :--- | :--- | :--- |
 | `m_prior` | `1e5` | Empirical-Bayes prior strength shrinking per-order Chen & Goodman discounts toward the corpus-wide pooled prior $`\bar{D}`$. |
 | `eps` | `1e-4` | Additive smoothing mass for unseen tokens at the 1st-order base level. |
-| `n_threads` | `32` | Number of C++ worker threads for fitting and scoring (results are bit-identical across thread counts). |
+| `n_threads` | `32` | Worker threads for fitting and queries. Summing deletion gains across workers can change the last few floating-point digits. |
 | `verbose` | `False` | Print per-stage fit timings to stderr. |
 
 ### API Quick Reference
@@ -129,12 +129,7 @@ With exclusion enabled, the model first looks for an exact document match. Other
 
 Exclusion updates frequencies, continuation counts and backoff weights while keeping full-corpus discounts fixed. With word classes enabled, labels and selected rows stay fixed and votes lost with the document are removed. See [Algorithm §5](algorithm_en.md#5-document-level-leave-one-out-scoring).
 
-<details>
-<summary>Throughput and contamination checks on 300 MB</summary>
-
-On a 300 MB corpus (32 threads, flat view `compact=False`), `loo=1` reaches **218 MB/s** on training documents (1.38 s for a full 300 MB LOO pass; **407 MB/s** at 64 threads) and **580 MB/s** on clean held-out sets (matching non-LOO, with `+0.0000` shift on clean ZH/EN); `loo=0.5` reaches **498 MB/s** on clean eval, recovering held-out BPB across 90%–100% near-duplicates (`0.3631 → 1.6229` at 98% overlap) while shifting clean ZH/EN BPB by only `+0.002`–`+0.005`.
-
-</details>
+For example, an excerpt can be a small part of a training document yet have 100% coverage if unique spans from that document cover every query position. For independent evaluation, deduplicate the splits when preparing the corpus. See the [WuDao evaluation split](benchmarks_en.md#word-classes-and-cache).
 
 ### Word class learning (`cls`)
 
@@ -149,7 +144,7 @@ for cache in (False, True):
         print(f'{cache=}, {cls=}: {bpb:.4f} BPB')
 ```
 
-On tiny corpora, similar tokens may each get their own class, so some scores can coincide. See [class induction and backoff](algorithm_en.md#8-word-class-learning-cls) and results on [900 MB](benchmarks_en.md#word-class-learning-and-document-caching) and [10 GB](benchmarks_en.md#word-classes-and-cache).
+On this byte example, 0.2.0 scores 0.9383 BPB without caching and 1.0562 with it. Toggling word classes gives the same score in each case. A tiny corpus may provide little evidence for shared followers, and a short prefix can lead the cache to favor the wrong token. See [class induction and backoff](algorithm_en.md#8-word-class-learning-cls) and results on [900 MB](benchmarks_en.md#word-class-learning-and-document-caching) and [10 GB](benchmarks_en.md#word-classes-and-cache).
 
 ### Online Document Cache (`cache`)
 
@@ -222,30 +217,23 @@ python tools/convert_v1.py old.agm new.agm
 
 The tool recovers the token stream, document boundaries, vocabulary size, `m_prior` and `eps` from `ANYGRAM1` and calls `fit()` once. Allow time and memory for a full training run. To reproduce old finite-order scores, specify the original order at query time, e.g. `lm.score(docs, order=6)`. Legacy unigram-only files contain only frequencies and require refitting from the original corpus.
 
-Both loading modes give identical scores. The following speeds refer to the earlier word model:
-
-| Loading mode | Best for | Chinese | English | Code |
-| :--- | :--- | ---: | ---: | ---: |
-| `load(path)` | On-demand mapping, less RAM | 151 | 132 | 145 |
-| `load(path, unpack=True)` | Repeated scoring with ample RAM | 299 | 255 | 323 |
-
-Values are scoring throughput on a 900 MB model (MB/s, 32 threads, `order='inf'`).
+**Choosing a loading mode.** `AnyGram.load(path)` retains the compact layout and lets the OS fetch pages on demand. Use it when RAM is limited or several processes share the same file. `AnyGram.load(path, unpack=True)` expands the word index at load time for repeated queries with ample RAM. Both use the same probabilities and class statistics.
 
 ### Memory Footprint & Large Corpora
 
-The `ANYGRAM1` word model below used **37–42 B/token** at peak and **12–17 B/token** on disk. When planning for `ANYGRAM2`, also allow for working memory during class induction and storage for the [class index](implementation_en.md#36-class-conditioned-columns-classindex).
+Estimate the token count with your tokenizer, then choose a comparable corpus and vocabulary below. The **0.2.0** measurements include class induction and the [class index](implementation_en.md#36-class-conditioned-columns-classindex). Both sizes are in decimal GB. Peak RSS covers fitting and saving, including the input arrays.
 
-| Corpus | Tokens | Peak RSS | Model Size | Time |
+| Training set | Vocabulary | Training tokens | Peak RSS | Model size |
 | :--- | ---: | ---: | ---: | ---: |
-| 96 MB (ZH/EN/code, 50k vocab) | 19.6M | 0.82 GB | 0.24 GB | 0.9 s |
-| 300 MB (ZH/EN/code, 50k vocab) | 59.4M | 2.43 GB | 0.75 GB | 2.5 s |
-| 900 MB (ZH/EN/code, 100k vocab) | 166.7M | 6.69 GB | 2.81 GB | 7.2 s |
-| 10 GB (ZH/EN/code, 50k vocab) | 2.06B | 76.2 GB | 28.4 GB | 1.4 min (fit) |
-| 30 GB (WuDao ZH, 20k vocab) | 6.94B | 267.3 GB | 109.8 GB | 5.3 min (fit) |
+| 96 MB mixed | 50,000 | 19,592,818 | 0.81 | 0.25 |
+| 300 MB mixed | 50,000 | 59,438,271 | 2.32 | 0.77 |
+| 900 MB mixed | 100,000 | 166,655,405 | 5.80 | 2.89 |
+| 9.92 GB mixed | 49,895 | 2,064,022,931 | 81.44 | 28.35 |
+| 30 GB WuDao | 20,000 | 6,935,053,091 | 267.38 | 110.78 |
 
-The 96–900 MB runs used 48 threads and include saving. The 10 GB and 30 GB rows report fit time on 64 threads; saving took another 28.6 s and 254.3 s respectively. Memory uses decimal GB. See [Benchmarks](benchmarks_en.md).
+For example, peak RSS per training token was 39.5 bytes on the 9.92 GB mixture and 38.6 bytes on WuDao. Vocabulary size, corpus repetition and index widths all affect this ratio. See [fitting and saving times](benchmarks_en.md#2-building-and-scoring).
 
-For multi-GB corpora, pass zero-copy `(flat, lens)` via `numpy.memmap` (`flat` as contiguous `uint32` or `int32`, `lens` as `uint32`) to avoid Python list overhead, and set `AnyGram(..., verbose=True)` to monitor stage progress. Saved `.agm` models are scored via zero-copy `mmap`, so the OS page cache handles models larger than available RAM.
+For large corpora, read `(flat, lens)` through `numpy.memmap` to avoid one Python object per token. Set `AnyGram(verbose=True)` to track progress.
 
 ## 4. Notes
 

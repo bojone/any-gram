@@ -102,6 +102,8 @@ This telescopes at each position. Changing the prefix first assigns its interact
 
 The [dictionary reference](../tests/test_any_gram.py) `reference_deletion` enumerates the five paths. Write $`G_{\rm fix}=\sum_i(A_i-C_i)`$ for fixed-discount gain and $`G_{\rm local}`$ for an explicit evaluation of the local formulas. Report the three differences separately to expose cancellation:
 
+First take `cls=False`. With `cls=True` we also need to distinguish a frozen class partition from one learned after the edit, as described below.
+
 $$
 \begin{aligned}
 G_{\rm refit}-\widehat G_w
@@ -112,6 +114,8 @@ G_{\rm refit}-\widehat G_w
 $$
 
 The first term is due to re-estimating discounts, the second to local approximation, and the third to differences between native code and the local formulas. The same decomposition applies separately to source and non-source positions.
+
+**An extra term for class induction.** With `cls=True`, define $`G_{\rm fix}`$ with discounts, class labels and row selection fixed. Let $`G_{\rm disc}`$ re-estimate discounts while retaining the original partition and row selection. The first term then splits into $`(G_{\rm refit}-G_{\rm disc})+(G_{\rm disc}-G_{\rm fix})`$. The former includes regrouping and row selection, the latter discount re-estimation. The full refits in §8.3 include both effects.
 
 ## 3. What to keep from the forward pass
 
@@ -305,7 +309,7 @@ $$
 
 Empty rows return $`p`$. Use $`f=b`$ at the frequency layer, $`f=b^{1/4}`$ for ordinary suffixes and $`f=1`$ at the finite top. Order one has only the frequency layer. LOO deducts global training counts while the prefix of the current document stays visible. The suffix trie creates at most one node at the first missing edge and starts counting there. Refitting must replay this process on the edited stream; full suffix histograms would include earlier events the node never saw.
 
-**Underflow counterexample.** `test_cache_subnormal_backoff` trains on three documents: 1,536 zeros, seven zeros followed by `3`, and a single `1`. Use $`V=11`$, unbounded order, LOO off, the query $`0^{893}\,1\,0^{894}\,1`$ and the split `1 → 1 1`. At the second `1` the global probability falls below the probability floor used for scoring. With binary64 subnormals, multiplying backoff factors in the original order can yield $`b=2^{-1074}`$. Multiplying a reused product by one more factor can instead round to zero. The former suffix gate, $`2^{-268.5}`$, gives weight to evidence from the first `1` in the document; the latter gate is zero. We measured cached losses of 260.70 and 996.58 bits respectively. Changing the association only on the split path shifts the left gain by 735.88 bits. Validate reuse by comparing post-mix losses and scoring the same candidate alone and in a batch.
+**Underflow counterexample.** `test_cache_subnormal_backoff` trains on three documents: 1,536 zeros, seven zeros followed by `3`, and a single `1`. Use $`V=11`$, unbounded order, LOO off, the query $`0^{893}\,1\,0^{894}\,1`$ and the split `1 → 1 1`. At the second `1` the global probability falls below the probability floor used for scoring. With binary64 subnormals, multiplying backoff factors in the original order can yield $`b=2^{-1074}`$. Multiplying a reused product by one more factor can instead round to zero. The former suffix gate, $`2^{-268.5}`$, gives weight to evidence from the first `1` in the document; the latter gate is zero. Version 0.2.0 gives 260.70 bits in the original order. A zero gate would give the floor loss of 996.58 bits. Changing the association only on the split path shifts the left gain by 735.88 bits. Validate reuse by comparing post-mix losses and scoring the same candidate alone and in a batch.
 
 ### 6.2 Left counts and exact unigram decomposition
 
@@ -446,7 +450,7 @@ $$
 
 This single-term bound depends on the relative change in distinct count. When all three quantities change, check their interaction too. For example, take a unigram with $`p=1/4`$ and predict `x` after `[w]`. Split `w → x y` with three distinct tokens. The frequency-layer output goes from $`1/6`$ to $`1/3`$. Here $`(\xi,\eta,\zeta)=(2,1,1)`$ and the first-order length and distinct-count terms cancel. The fast estimate is $`\log_2 3`$ bits and the exact gain is 1 bit. `test_cache_prefix_remainder` reproduces the difference through the scoring and split APIs.
 
-**Correcting only piece hits.** `active_pool` already enumerates events with $`\Delta a\gt0`$ while the pre-prediction `delta` is available. Updating length and distinct count before scoring a hit replaces the isolated hit term with $`\log_2(1+\xi/(1+\eta))`$. Keeping both original first-order terms simplifies the remainder to $`[\phi(\zeta)-\phi(\eta)]/\ln 2`$. Alternatively, use the exact prefix gain at that position and subtract $`-g_i\Delta Z+u_i d`$ to cancel the contribution that the interval sum will add. Both experiments add constant work per hit; see §8.3 for results.
+**Correcting only piece hits.** `active_pool` already enumerates events with $`\Delta a\gt0`$ while the pre-prediction `delta` is available. Updating length and distinct count before scoring a hit replaces the isolated hit term with $`\log_2(1+\xi/(1+\eta))`$. Keeping both original first-order terms simplifies the remainder to $`[\phi(\zeta)-\phi(\eta)]/\ln 2`$. Alternatively, use the exact prefix gain at that position and subtract $`-g_i\Delta Z+u_i d`$ to cancel the contribution that the interval sum will add. These are possible refinements. Version 0.2.0 uses the isolated hit term and prefix gradients in §6.4.
 
 ## 7. Implementing a perturbation for a new feature
 
@@ -528,7 +532,7 @@ for each document d:
 
 For each new feature, record at least:
 
-- **Reproduction settings:** documents, split, $`V`$, order, smoothing, discounts, LOO, cache and threads. Include a case that would fail under the old formula.
+- **Reproduction settings:** documents, split, $`V`$, order, smoothing, discounts, LOO, `cache`, `cls` and threads. Include a case that would fail under the old formula.
 - **Component checks:** locate the first difference by document, original position, sub-step and depth. Compare row totals, discount sums and backoff mass before target probability and left/right gains. Compute expectations with an independent reference.
 - **Boundaries and cost:** cover empty folds, repeated sources, shared followers, the finite top and unbounded order. Identify new state lifetimes and overhead. For pure speedups, compare candidate counts, quantized decisions and final model fingerprints too.
 
@@ -536,14 +540,14 @@ For each new feature, record at least:
 
 ```bash
 python3 tests/test_any_gram.py TestAnyGram.test_deletion_reference TestAnyGram.test_cache_right_terms
-python3 tests/eval_deletion.py snapshot.json --order inf --sample 32 --seed 42 --cache --details
+python3 tests/eval_deletion.py snapshot.json --order inf --sample 32 --seed 42 --cache --cls --details
 ```
 
 See the [test suite](../tests/README_en.md#acceptance-criteria-for-deletion-perturbations) for a snapshot example and full regression commands.
 
-**Level 3: What actually changed in a pruning round?** BytePiece runs `anygram_prune` for up to two rounds. Each round encodes the documents and runs `alt_viterbi_split` on each source's own bytes using current frequencies with that source disabled. Freeze the round's token stream, splits and internal $`V`$, then query the requested order with `loo=1`. The default model is uncached. Cache experiments use the same setting for the pruning callback and the LOO stopping probe when active.
+**Level 3: What changes in a pruning round?** BytePiece 1.1.0 in development runs `anygram_prune` for up to two rounds. Each round re-encodes the documents with the current vocabulary and finds alternative splits with `alt_viterbi_split`, excluding the source itself. Freeze the token stream, splits and internal vocabulary size $`V`$ and query with `loo=1`. The growth probe `ag_score_ex` and the deletion callback `ag_score_delete_words_ex` share `order`, `cache` and `cls`.
 
-`solve_prune` receives `dnll` $`=-\widehat G_w`$ and `dtok` $`=s\cdot\mathrm{counts}`$. The initial criterion is $`\mathrm{round}(10^6(\mathrm{dnll}+\lambda\thinspace\mathrm{dtok}))\lt0`$, rounding halves away from zero. At $`\lambda=0`$ this is the direction tested by the evaluation tool. A vocabulary cap can force additional deletions. A compression constraint also adjusts $`\lambda`$ and re-estimates nested split lengths with all selected tokens disabled.
+`solve_prune` receives `loss` $`=-\widehat G_w`$ and `extra_tokens` $`=s\cdot\mathrm{counts}`$. The initial criterion is $`\mathrm{round}(10^6(\mathrm{dnll}+\lambda\thinspace\mathrm{dtok}))\lt0`$, rounding halves away from zero. At $`\lambda=0`$ this is the direction tested by the evaluation tool. A vocabulary cap can force additional deletions. A compression constraint also adjusts $`\lambda`$ and re-estimates nested split lengths with all selected tokens disabled.
 
 ### 8.1 Five sources of error in a pruning round
 
@@ -567,49 +571,34 @@ G_R-\sum_{w\in D}\widehat G_w
 \end{aligned}
 $$
 
-In order: single-split estimation error, within-batch interaction, nested expansion, resegmentation and vocabulary change. With only batch measurements, the first two terms together equal $`G_B-\sum_{w\in D}\widehat G_w`$. Separating them requires individual refits. Record token counts and total bits at every step. Track zero-frequency removals, internal ID remapping and export cleanup separately. Finally evaluate both uncached and cached BPB on the same independent held-out set.
+In order: single-split estimation error, within-batch interaction, nested expansion, resegmentation and vocabulary change. With only batch measurements, the first two terms together equal $`G_B-\sum_{w\in D}\widehat G_w`$. Separating them requires individual refits. Record token counts and total bits at every step. Track zero-frequency removals, internal ID remapping and export cleanup separately. Finally compare all four scoring modes on the same independent held-out set.
 
 ### 8.2 A 900 MB acceptance run
 
-The [public mixed corpus](benchmarks_en.md#1-setup--metrics) contains 439,889 training documents (900,019,660 bytes) and 338,385 independent held-out documents (900,037,372 bytes), about 300 MB each of Chinese, English and code per split. BytePiece `64882db` used `order='inf'`, `max_vocab_size=64000`, 32 workers and otherwise default training settings. Training used `loo=1`. Cache experiments replaced the `ag_score_delete_words` and `ag_score_loo` callbacks with `ag_score_delete_words_cache` and `ag_score_cache`. For each exported tokenizer, re-encode training data, fit an unbounded AnyGram model and evaluate both scoring modes on held-out data with `loo=-1`. Mixed BPB divides total bits by total bytes.
+Use the [900 MB mixture](benchmarks_en.md#1-setup--metrics), BytePiece `1.1.0.dev0`, any-gram `0.2.0`, `order='inf'`, a 64,000 vocabulary cap and 32 threads. Training covers 439,889 documents and evaluation 338,385. The BytePiece evaluation script uses 900,037,370 NFC-normalized held-out bytes, two fewer than the original UTF-8 byte count.
 
-The [cross-check example](../tests/README_en.md#cross-checking-bytepiece-pruning-and-scoring) shows both training configurations, the four BPB calculations and tokenizer fingerprints.
+Each row represents an independently trained vocabulary. Re-tokenize the training set, fit one model, then switch the scoring options on the complete held-out set with `loo=-1`. The last four columns report BPB-inf. Bold marks the minimum in each column.
 
-**First-round length check.** Both runs started with the same 162,615,111 tokens and 96,890 candidates. The first two numeric columns count types. A nested split contains another selected type. The last three columns show additional tokens relative to the original stream. Actual changes use the next round's input.
+| Pruning | Vocab | B/Tok | Words | `cls` | `cache` | `cache` + `cls` |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Words | 31,287 | 3.3287 | **1.610862** | **1.592747** | 1.274192 | 1.265698 |
+| `cls` | 59,997 | 4.4833 | 1.658025 | 1.609073 | 1.305560 | 1.281125 |
+| `cache` | 38,118 | 3.4357 | 1.615638 | 1.592991 | **1.271219** | **1.261159** |
+| `cache` + `cls` | 53,380 | 4.0139 | 1.636885 | 1.599638 | 1.284538 | 1.266355 |
 
-| Pruning | Selected | Of which nested | One pass | Recursive | Re-encoded |
-|---|---:|---:|---:|---:|---:|
-| Uncached | 56,315 | 26,157 | 56,999,778 | 87,222,683 | 78,117,535 |
-| Cached | 48,701 | 19,268 | 46,638,087 | 67,926,934 | 60,859,668 |
+Read across a row to compare predictors and down a column to compare vocabularies. With both options enabled for scoring, cache-only pruning yields 1.261159 versus 1.266355 for joint pruning. The latter produces fewer tokens, as its higher B/Tok indicates. See the [test suite](../tests/README_en.md#cross-checking-bytepiece-pruning-and-scoring) for commands and model fingerprints.
 
-Both runs also removed 395 unused multi-byte types. For cached pruning, the next round's internal vocabulary therefore had $`97{,}541-48{,}701-395=48{,}445`$ entries. The deepest chain of selected splits in each run had nine levels.
+### 8.3 Single-candidate estimates versus full refits
 
-**End-to-end results.** The baseline is AnyGram `4cf9643`. Perturbation time sums both callbacks and is included in training time. Wall times are single runs excluding diagnostic snapshot collection. Memory is peak training-process RSS in GiB. Vocabulary size is the final exported size.
+For a separate small experiment, use the first 1,500 training documents above and `Trainer(5000, order='inf')` with eight workers. The first deletion callback receives 869,375 tokens, 8,141 internal vocabulary slots and 7,821 candidates. With `seed=42`, sample 32 observed candidates uniformly without replacement. All four runs use this same snapshot and the same 32 splits.
 
-| Pruning | Vocab | Perturbation / training (s) | Peak GiB | Bytes/token | Uncached BPB | Cached BPB |
-|---|---:|---:|---:|---:|---:|---:|
-| Uncached, baseline | 31,287 | 62.66 / 96.20 | 10.75 | 3.329 | 1.610862 | 1.274192 |
-| Uncached, this method | 31,287 | 47.50 / 80.73 | 10.74 | 3.329 | 1.610862 | 1.274192 |
-| Cached, baseline | 40,009 | 73.85 / 106.53 | 10.07 | 3.461 | 1.616251 | 1.271493 |
-| Cached, this method | 38,118 | 58.88 / 91.46 | 10.16 | 3.436 | 1.615638 | 1.271219 |
+For each candidate, expand every original occurrence at once. Retain the vocabulary size and document boundaries, fit 0.2.0 again and score with document-level LOO. Divide the absolute difference in total gain by the occurrence count, then report the mean and median across candidates in bits per occurrence. Decision counts use the unconstrained test in §8. Times cover one perturbation call on all 7,821 candidates.
 
-Uncached pruning matched the baseline decisions for all 137,352 candidates across both rounds and produced the same tokenizer SHA-256. With cached pruning, adding the distinct-count term in §6.4 changed 3,070 first-round decisions to delete and 162 to retain. Held-out cached BPB fell by 0.000274 relative to the cached baseline. Changes by domain were −0.000091 for Chinese, −0.000733 for English and +0.000002 for code. Paired resampling of 64-document contiguous blocks within each domain, recomputing total bits and bytes for each of 3,000 draws, gave a 95% percentile interval of [−0.000297, −0.000253] for the mixed difference. This interval measures held-out sampling variation for fixed models.
+| Query | Mean absolute error | Median absolute error | False deletions | Missed deletions | Time (s) |
+| :--- | ---: | ---: | ---: | ---: | ---: |
+| Words | 0.3339 | 0.2656 | 1 | 9 | 0.163 |
+| `cls` | 14.7052 | 10.8188 | 1 | 14 | 0.178 |
+| `cache` | 0.4667 | 0.2356 | 3 | 3 | 0.243 |
+| `cache` + `cls` | 6.1658 | 4.7148 | 1 | 12 | 0.278 |
 
-### 8.3 Experimental trade-offs
-
-The following ablations used the same cached pruning setup. The implementation above uses the eight-position window and scores candidates independently. The additional variants were research prototypes.
-
-| Variant | Cached BPB | Training (s) | Peak GiB |
-|---|---:|---:|---:|
-| Eight positions, prefix gradients from §6.4 | 1.271219 | 91.46 | 10.16 |
-| Extend only the window to 16 | 1.271173 | 96.90 | 10.20 |
-| Update additional document token-pair counts | 1.272086 | 101.49 | 9.99 |
-| Add global base and one-token context feedback | 1.273357 | 121.59 | 18.15 |
-| Combine the two count corrections | 1.269537 | 134.55 | 17.40 |
-| Combine them and attenuate global feedback by batch inflow | 1.269008 | 127.23 | 16.89 |
-
-**How much do hit interactions matter?** Both hit corrections at the end of §6.5 recovered the example's exact 1 bit. In the first round on 900 MB, each changed 15 of 96,890 decisions from deletion to retention. The two corrections agreed on all 144,961 decisions over two rounds and exported the same 38,129-token vocabulary. The change in cached BPB relative to the implementation in §6.4 was −0.00000064, with a 95% paired interval of [−0.00000288, +0.00000151] using §8.2. In 12 interleaved runs on a fixed sample of 16,384 first-round documents with 16 workers, median paired time increased by 2.0% for updating length and distinct count before the hit and 1.7% for computing the joint gain at the hit. The fast path therefore retains the calculation in §6.4.
-
-The window extension gained 0.000046 BPB for about 6% more training time. Each count correction alone raised BPB, while their combination lowered it. Evaluate the joint edit as well as the individual terms. The global prototype aggregated sensitivities from §3 over the training corpus at unbounded order; it required visiting positions outside the local windows.
-
-For the last row, form a provisional deletion set using the combined gains. Let $`n_w`$ be the current count and $`M_w`$ the number of copies of $`w`$ introduced by a single expansion of that set, including multiplicities. Multiply the global correction by $`n_w/(n_w+M_w)`$ before selecting again. This couples the score to the other candidates in the batch, so it belongs in the trainer. With uncached pruning the analogous adjustment gave uncached BPB 1.613581 versus 1.610862 for the local method.
+**Why are the errors larger with classes?** The perturbation freezes labels and row selection, whereas full refits relearn them. In 31 of 32 splits, at least one pair of surviving words changed its class relationship. We count unordered pairs of tokens observed before and after the edit that switched between sharing a class and belonging to different classes. Renumbering classes does not affect this count. Regrouping can change predictions far from the source, affecting the right side in particular. The table includes discount re-estimation, row selection and local approximation as well. See the [per-candidate results](../benchmarks/deletion.csv).

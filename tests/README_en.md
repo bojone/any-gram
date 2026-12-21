@@ -48,73 +48,32 @@ Save one round's token stream, internal vocabulary size (including unused IDs) a
 
 ```bash
 python3 tests/eval_deletion.py snapshot.json --order inf --sample 32 --seed 42 --details
+python3 tests/eval_deletion.py snapshot.json --order inf --sample 32 --seed 42 --cls
 python3 tests/eval_deletion.py snapshot.json --order inf --sample 32 --seed 42 --cache
+python3 tests/eval_deletion.py snapshot.json --order inf --sample 32 --seed 42 --cache --cls
 ```
 
 `perturbation_seconds` times one perturbation call on all candidates. `rows` gives total gains in bits by input index, with `refit_left` and `refit_right` aligned to original positions. `mae_bits_per_occurrence` divides each absolute error by the source count before averaging uniformly over sampled candidates. `false_deletes` and `missed_deletes` use BytePiece's unconstrained test: total gain times $`10^6`$ must reach $`0.5`$. Keep input order and seed fixed for paired comparisons.
 
+`--cls` enables word classes for both the estimate and the refit. `test_class_refit_evaluation` compares position-aligned refit gains with the difference between two complete `score()` calls. Regrouping and row selection contribute to the difference between the estimate and the refit.
+
 ### Cross-checking BytePiece pruning and scoring
 
-[Perturbation §8.2](../docs/perturbation_en.md#82-a-900-mb-acceptance-run) uses BytePiece `64882db`. This experimental adapter relies on the private five-element `_build_anygram_config` tuple in that revision. `plain` and `cache` select the training objective. Each run evaluates both scoring modes. A vocabulary cap uses the pruning callback. A tier with only `min_compression` also calls the growth-stage LOO stopping probe once it reaches the compression target, so switch both callbacks together.
-
-Save the following as `compare.py`. Each JSON line contains one document in `text`. Preserve document order and boundaries. Use the same training file and three independent held-out files for both runs.
-
-```python
-import ctypes
-import hashlib
-import json
-import sys
-
-import numpy as np
-from any_gram import AnyGram
-from any_gram._binding import get_lib
-from bytepiece import Trainer
-
-
-class CacheTrainer(Trainer):
-    def _build_anygram_config(self):
-        fit, _, free, order, _ = super()._build_anygram_config()
-        lib = get_lib()
-        prune = ctypes.cast(lib.ag_score_delete_words_cache, ctypes.c_void_p).value
-        probe = ctypes.cast(lib.ag_score_cache, ctypes.c_void_p).value
-        return fit, prune, free, order, probe
-
-
-def read(path):
-    with open(path, encoding='utf-8') as f:
-        return [json.loads(line)['text'] for line in f]
-
-
-def encode(tok, texts):
-    ids, offsets = tok.encode_batch_flat(texts, num_threads=32)
-    return ids, np.diff(offsets)
-
-
-mode, source, zh, en, code = sys.argv[1:]
-trainer = {'plain': Trainer, 'cache': CacheTrainer}[mode]
-train = read(source)
-tok = trainer(order='inf', max_vocab_size=64000).train(train, workers=32, verbose=False)
-print(mode, tok.vocab_size, hashlib.sha256(tok.to_bytes()).hexdigest())
-bits = [0., 0.]
-nbytes = 0
-with AnyGram(n_threads=32).fit(encode(tok, train), tok.vocab_size, compact=False) as lm:
-    del train
-    for path in (zh, en, code):
-        docs = read(path)
-        nbytes += sum(len(doc.encode('utf-8')) for doc in docs)
-        batch = encode(tok, docs)
-        for i, cache in enumerate((False, True)):
-            bits[i] += lm.score(batch, order='inf', loo=-1., cache=cache)[0]
-        del docs, batch
-print(nbytes, 'plain BPB', bits[0] / nbytes, 'cache BPB', bits[1] / nbytes)
-```
+[Perturbation §8.2](../docs/perturbation_en.md#82-a-900-mb-acceptance-run) uses BytePiece `1.1.0.dev0` and any-gram `0.2.0`. Install both and run the command below from the BytePiece repository root. `heldout/` contains `eval_zh.jsonl`, `eval_en.jsonl` and `eval_code.jsonl`, with one document per `text` field.
 
 ```bash
-python3 compare.py plain train_mix.jsonl eval_zh.jsonl eval_en.jsonl eval_code.jsonl
-python3 compare.py cache train_mix.jsonl eval_zh.jsonl eval_en.jsonl eval_code.jsonl
+python3 benchmarks/compare_vocab.py --order inf --vocab-size 64000 --threads 32 \
+    --train train_mix.jsonl --eval-dir heldout --out-dir results
 ```
 
-The 900 MB example contains 900,037,372 held-out bytes. The first 12 SHA-256 digits of the exported models are `726ff77b7609` and `051cb486e00a` respectively. Check byte counts and model hashes first, then compare BPB within the same scoring column.
+`Trainer` takes `cache` and `cls` as training options. Fit one full-order model per vocabulary and cross-evaluate four settings of `score(..., loo=-1, cache=..., cls=...)`. Check model fingerprints and held-out byte counts in `results/order-inf.json` before comparing BPB within a scoring mode.
+
+| Training | Vocabulary | Held-out NFC bytes | First 12 SHA-256 digits |
+| :--- | ---: | ---: | ---: |
+| Words | 31,287 | 900,037,370 | `726ff77b7609` |
+| `cls` | 59,997 | 900,037,370 | `4e8af9097592` |
+| `cache` | 38,118 | 900,037,370 | `051cb486e00a` |
+| `cache` + `cls` | 53,380 | 900,037,370 | `7e6d739c86ce` |
 
 ## Coverage
 
@@ -133,7 +92,7 @@ The 900 MB example contains 900,037,372 held-out bytes. The first 12 SHA-256 dig
 <summary>Leave-one-out, deletion, and the online document cache</summary>
 
 - **Zero-retrain LOO & anti-contamination scoring**: checks `loo=1` token-by-token under fixed global discounts against an independent leave-one-doc-out reference across `order = 1, 2, 3, 4, 6, inf` (compact, `mmap`, and `unpack=True`, max diff `< 1e-11`); verifies negative values match default scoring, `loo=1` becomes a no-op on clean docs, 100% verbatim excerpt detection, `loo=0` closest-doc deduction, and rejection of invalid parameters (booleans, out-of-range numbers), plus $`V = 1`$ single-token corpora where `p ≈ 1` rounding must never produce negative bits or false OOV errors, adversarial same-length non-training batches that must bypass the own-corpus fast path, and long duplicate/empty documents exercising Kahn suffix-link tree aggregation.
-- **In-memory flat view & general $`k \ge 2`$ deletion perturbation**: verifies `fit(..., compact=False)` direct `FlatNode` construction and `save()/load()` roundtrips, plus `score_delete_words(docs, splits, order=..., loo=..., cache=...)` across `order = 1, 2, 3, 6, 'inf'`, bigram and multi-segment ($`k = 3, 4`$) replacements, compact/flat parity, numeric thresholds `loo = 1.0 / 0.5 / -1.0`, and validation of invalid `loo` (including booleans), invalid `splits`, and empty documents.
+- **In-memory flat view & general $`k \ge 2`$ deletion perturbation**: verifies `fit(..., compact=False)` direct `FlatNode` construction and `save()/load()` roundtrips, plus `score_delete_words(docs, splits, order=..., loo=..., cache=..., cls=...)` across `order = 1, 2, 3, 6, 'inf'`, bigram and multi-segment ($`k = 3, 4`$) replacements, compact/flat parity, numeric thresholds `loo = 1.0 / 0.5 / -1.0`, and validation of invalid `loo` (including booleans), invalid `splits`, and empty documents.
 - **Forward records**: `check_step_trace` compares predictions with and without recording, then independently replays the suffix at each cut to check probability and backoff mass. For eligible two-piece splits it also compares the shifted upper segment plus bridge with full replay.
 - **Bridge intersections and sparse scans**: native tests check concurrent publication for 32/64-bit keys, ordered keys, full buckets, fold isolation, continuation bucket changes, implicit strings, and the raw-count top. `test_parallel_bridge_folds` checks shared high-degree rows with one and four workers, reversed candidates and per-document LOO matching. `test_sparse_delete_scan` compares both gains and counts for the same candidate in sparse and dense queries. `test_delete_loo_matched_prefix` checks document-start predecessor removal for an excerpt and the full document.
 - **Prefix gradients and numerical limits**: `test_cache_prefix_gradients` uses explicit edited prefixes and central differences for distinct counts, lengths and the timing of first hits. `test_cache_prefix_remainder` verifies the joint remainder and distinct-count bound with the upper layers fixed. `test_cache_prefix_floor` covers a hit crossing the probability floor. `test_cache_subnormal_backoff` checks single and batched scores when the fourth-root gate amplifies a subnormal backoff mass. `test_cache_window_last_match` and `check_cache_match_depth` check the window retirement rule in the suffix trie.

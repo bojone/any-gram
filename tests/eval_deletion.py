@@ -11,7 +11,7 @@ from time import perf_counter
 import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
-from any_gram import AnyGram
+from any_gram import AnyGram, __version__
 from any_gram.core import _pack_docs
 
 
@@ -29,14 +29,23 @@ def expand(flat, boundaries, source, parts):
     return (edited, np.diff(offsets[boundaries])), starts, hit
 
 
-def evaluate(docs, vocab_size, splits, *, order='inf', cache=False, threads=8, sample=32, seed=42):
+def evaluate(docs,
+             vocab_size,
+             splits,
+             *,
+             order='inf',
+             cache=False,
+             cls=False,
+             threads=8,
+             sample=32,
+             seed=42):
     """Score all candidates; uniformly sample live candidates for one independent refit each."""
     if sample < 1:
         raise ValueError('sample must be positive')
     flat, lens = _pack_docs(docs)
     boundaries = np.r_[0, np.cumsum(lens, dtype=np.int64)]
     splits = [(w, tuple(parts)) for w, parts in splits]
-    query = dict(order=order, loo=1., cache=cache)
+    query = dict(order=order, loo=1., cache=cache, cls=cls)
     with AnyGram(n_threads=threads).fit((flat, lens), vocab_size, compact=False) as model:
         start = perf_counter()
         left, right, counts = model.score_delete_words((flat, lens), splits, **query)
@@ -75,8 +84,10 @@ def evaluate(docs, vocab_size, splits, *, order='inf', cache=False, threads=8, s
     mae = np.mean(abs(errors) / counts[active], axis=1)
     # BytePiece tests llround(-gain * 1e6) < 0 before applying constraints.
     predicted, actual = gain * 1e6 >= 0.5, refit * 1e6 >= 0.5
-    return dict(order=order,
+    return dict(version=__version__,
+                order=order,
                 cache=cache,
+                cls=cls,
                 vocab_size=vocab_size,
                 docs=len(lens),
                 tokens=len(flat),
@@ -98,6 +109,7 @@ def main():
                         help='JSON with docs, vocab_size and splits: [[w, [a, b, ...]], ...]')
     parser.add_argument('--order', default='inf')
     parser.add_argument('--cache', action='store_true')
+    parser.add_argument('--cls', action='store_true', help='Relearn word classes in each refit')
     parser.add_argument('--threads', type=int, default=8)
     parser.add_argument('--sample', type=int, default=32)
     parser.add_argument('--seed', type=int, default=42)
@@ -112,6 +124,7 @@ def main():
                       data['splits'],
                       order='inf' if args.order == 'inf' else int(args.order),
                       cache=args.cache,
+                      cls=args.cls,
                       threads=args.threads,
                       sample=args.sample,
                       seed=args.seed)

@@ -5,7 +5,7 @@
 </p>
 
 <p align="center">
-  <a href="https://pypi.org/project/any-gram/"><img src="https://img.shields.io/badge/PyPI-v0.1.3-6D28D9?style=flat-square&labelColor=334155" alt="PyPI v0.1.3"/></a>
+  <a href="https://pypi.org/project/any-gram/"><img src="https://img.shields.io/badge/any--gram-0.2.0-6D28D9?style=flat-square&labelColor=334155" alt="any-gram 0.2.0"/></a>
   <a href="https://www.python.org/"><img src="https://img.shields.io/badge/Python-3.10%2B-D97706?style=flat-square&labelColor=334155" alt="Python 3.10+"/></a>
   <a href="https://github.com/bojone/any-gram/blob/main/LICENSE"><img src="https://img.shields.io/badge/License-Apache_2.0-64748B?style=flat-square&labelColor=334155" alt="Apache-2.0"/></a>
 </p>
@@ -28,10 +28,10 @@
 
 ## 快速上手
 
-正式版可用 `pip install any-gram` 安装。本文介绍 `main` 分支的 **0.2.0 开发版**，包含 `cls` 和 `cache`。运行全部示例需要 Python 3.10+、Git 和 C++17 编译器：
+使用 Python 3.10 或更高版本安装 **any-gram 0.2.0**：
 
 ```bash
-python -m pip install --upgrade git+https://github.com/bojone/any-gram.git
+python -m pip install --upgrade any-gram==0.2.0
 ```
 
 输入是按文档分组的 token ID。下面直接用 UTF-8 字节作为 token，比较同一段文本在不同阶数下的每字节比特数（BPB，越低越好）。
@@ -83,15 +83,15 @@ for cache in (False, True):
 
 ### 构建与打分
 
-以下是 `ANYGRAM1` 词模型的历史基准。在 900 MB 中文、英文和代码混合语料上，使用 BytePiece 100k 词表，训练并保存模型用时 **7.2 秒**，峰值内存 **6.69 GB**。同一个索引打分，BPB 从 6 阶的 1.7238 降至无穷阶的 **1.7110**。
+在 900 MB 中文、英文和代码混合语料上，BytePiece 100k 产生约 1.67 亿个 token。**any-gram 0.2.0** 用 48 线程拟合并保存 `ANYGRAM2` 文件共用 **10.52 秒**，峰值内存 **5.80 GB**，文件大小 **2.89 GB**，含完整词类索引。
 
-![900 MB 语料上各引擎的构建耗时、模型体积和打分吞吐](https://raw.githubusercontent.com/bojone/any-gram/main/docs/assets/engine_comparison.svg)
+![900 MB 独立留出集上各分词器的 BPB 随阶数变化](https://raw.githubusercontent.com/bojone/any-gram/main/docs/assets/bpb_order_curves.svg)
 
-构建使用 48 线程，打分使用 32 线程。infini-gram 只构建检索索引，不直接提供平滑概率。不同引擎的内存与磁盘策略不同，详见[引擎对比](https://github.com/bojone/any-gram/blob/main/docs/distinction.md)。
+先固定 `cls=False, cache=False`，比较不同分词方式。BytePiece 100k 在 1～3 阶的 BPB 最低；4～5 阶时 16k 领先，从 6 阶起 8k 领先。更多结果见[分词器与阶数](https://github.com/bojone/any-gram/blob/main/docs/benchmarks.md#3-分词器与阶数)和[引擎对比](https://github.com/bojone/any-gram/blob/main/docs/distinction.md)。
 
 ### 词类学习与文档缓存
 
-沿用 900 MB 训练集和 BytePiece 100k 词表，用新版 `AnyGram` 训练一次，在完整的 **900 MB 独立留出集**上比较四种设置。左侧是 BPB-inf（越低越好），右侧是相对纯词模型的降幅。
+现在固定 BytePiece 100k 的分词结果，在同一个模型上切换 `cls` 和 `cache`。测试覆盖完整的 **900 MB 独立留出集**。左侧是 BPB-inf（越低越好），右侧是相对纯词模型的降幅。
 
 ![混合 BPB-inf：纯词模型 1.7110，仅词类 1.6357，仅缓存 1.3519，两者合用 1.3106](https://raw.githubusercontent.com/bojone/any-gram/main/docs/assets/class_cache.svg)
 

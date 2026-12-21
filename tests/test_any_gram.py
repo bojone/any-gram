@@ -1115,6 +1115,28 @@ class TestAnyGram(unittest.TestCase):
                     self.assertLess(max(result['mae_bits_per_occurrence'].values()), 1e-10)
                     self.assertEqual(result['false_deletes'] + result['missed_deletes'], 0)
 
+    def test_class_refit_evaluation(self):
+        if __package__:
+            from .eval_deletion import evaluate
+        else:
+            from eval_deletion import evaluate
+        rng = np.random.default_rng(25)
+        docs = rng.integers(0, 96, size=(50, 40)).tolist()
+        split = (3, (9, 2, 9))
+        edited = [[u for w in doc for u in (split[1] if w == split[0] else (w,))] for doc in docs]
+        with AnyGram(n_threads=1).fit(docs, 96) as old, AnyGram(n_threads=1).fit(edited, 96) as new:
+            for cache in (False, True):
+                opts = dict(cache=cache, cls=True, order='inf')
+                report = evaluate(docs, 96, [split], threads=1, **opts)
+                row, = report['rows']
+                left, right, _ = old.score_delete_words(docs, [split], **opts)
+                delta = old.score(docs, loo=1, **opts)[0] - new.score(edited, loo=1, **opts)[0]
+                self.assertTrue(report['cls'])
+                self.assertEqual(report['cache'], cache)
+                self.assertAlmostEqual(row['left'], left[0], places=10)
+                self.assertAlmostEqual(row['right'], right[0], places=10)
+                self.assertAlmostEqual(row['refit_left'] + row['refit_right'], delta, places=9)
+
     def test_unigram_deletion_terms(self):
         # Different multiplicities, a source that occurs only in one document,
         # nonrecursive replacement, duplicate documents, and a missing source.

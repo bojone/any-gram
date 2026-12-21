@@ -48,73 +48,32 @@ g++ -O2 -std=c++17 -pthread tests/test_core.cpp -o build/test_core
 
 ```bash
 python3 tests/eval_deletion.py snapshot.json --order inf --sample 32 --seed 42 --details
+python3 tests/eval_deletion.py snapshot.json --order inf --sample 32 --seed 42 --cls
 python3 tests/eval_deletion.py snapshot.json --order inf --sample 32 --seed 42 --cache
+python3 tests/eval_deletion.py snapshot.json --order inf --sample 32 --seed 42 --cache --cls
 ```
 
-`perturbation_seconds` 只计全部候选的一次微扰调用。`rows` 按输入下标给出总收益（bit），`refit_left` 与 `refit_right` 按原位置对齐。`mae_bits_per_occurrence` 先把各候选的绝对误差除以该词出现次数，再对抽样候选等权平均。`false_deletes` 和 `missed_deletes` 分别统计误删和漏删，判据是 BytePiece 加约束前的总收益乘 $`10^6`$ 后是否至少为 $`0.5`$。两次运行使用相同输入顺序和种子，便于配对比较。
+`perturbation_seconds` 只计全部候选的一次微扰调用。`rows` 按输入下标给出总收益（bit），`refit_left` 与 `refit_right` 按原位置对齐。`mae_bits_per_occurrence` 先把各候选的绝对误差除以该词出现次数，再对抽样候选等权平均。`false_deletes` 和 `missed_deletes` 分别统计误删和漏删，判据是 BytePiece 加约束前的总收益乘 $`10^6`$ 后是否至少为 $`0.5`$。四次运行使用相同输入顺序和种子，便于配对比较。
+
+`--cls` 在估计和重训打分中同时启用词类。`test_class_refit_evaluation` 将逐位置汇总的重训收益与两次完整 `score()` 的损失差对照。分析误差时，须额外考虑重新分组和重新选行。
 
 ### BytePiece 剪枝与打分交叉验证
 
-[微扰专篇 §8.2](../docs/perturbation.md#82-900-mb-验收实例) 使用 BytePiece `64882db`。下面的实验适配器依赖该版本的私有 `_build_anygram_config` 五元组。`plain` 和 `cache` 选择训练目标；每次训练后都用两种方式打分。固定词表上限时使用剪枝回调。仅设 `min_compression` 的档位还会在满足压缩率后调用生长阶段的 LOO 停止探针，因此两个回调要成对切换。
-
-把下列代码保存为 `compare.py`。每行 JSON 的 `text` 字段对应一篇文档，保留原始顺序和边界。使用同一份训练集和三份独立留出集。
-
-```python
-import ctypes
-import hashlib
-import json
-import sys
-
-import numpy as np
-from any_gram import AnyGram
-from any_gram._binding import get_lib
-from bytepiece import Trainer
-
-
-class CacheTrainer(Trainer):
-    def _build_anygram_config(self):
-        fit, _, free, order, _ = super()._build_anygram_config()
-        lib = get_lib()
-        prune = ctypes.cast(lib.ag_score_delete_words_cache, ctypes.c_void_p).value
-        probe = ctypes.cast(lib.ag_score_cache, ctypes.c_void_p).value
-        return fit, prune, free, order, probe
-
-
-def read(path):
-    with open(path, encoding='utf-8') as f:
-        return [json.loads(line)['text'] for line in f]
-
-
-def encode(tok, texts):
-    ids, offsets = tok.encode_batch_flat(texts, num_threads=32)
-    return ids, np.diff(offsets)
-
-
-mode, source, zh, en, code = sys.argv[1:]
-trainer = {'plain': Trainer, 'cache': CacheTrainer}[mode]
-train = read(source)
-tok = trainer(order='inf', max_vocab_size=64000).train(train, workers=32, verbose=False)
-print(mode, tok.vocab_size, hashlib.sha256(tok.to_bytes()).hexdigest())
-bits = [0., 0.]
-nbytes = 0
-with AnyGram(n_threads=32).fit(encode(tok, train), tok.vocab_size, compact=False) as lm:
-    del train
-    for path in (zh, en, code):
-        docs = read(path)
-        nbytes += sum(len(doc.encode('utf-8')) for doc in docs)
-        batch = encode(tok, docs)
-        for i, cache in enumerate((False, True)):
-            bits[i] += lm.score(batch, order='inf', loo=-1., cache=cache)[0]
-        del docs, batch
-print(nbytes, 'plain BPB', bits[0] / nbytes, 'cache BPB', bits[1] / nbytes)
-```
+[微扰专篇 §8.2](../docs/perturbation.md#82-900-mb-验收实例) 使用 BytePiece `1.1.0.dev0` 和 any-gram `0.2.0`。安装两者后，在 BytePiece 仓库根目录运行下面的命令。`heldout/` 包含 `eval_zh.jsonl`、`eval_en.jsonl` 和 `eval_code.jsonl`，每行的 `text` 字段对应一篇文档。
 
 ```bash
-python3 compare.py plain train_mix.jsonl eval_zh.jsonl eval_en.jsonl eval_code.jsonl
-python3 compare.py cache train_mix.jsonl eval_zh.jsonl eval_en.jsonl eval_code.jsonl
+python3 benchmarks/compare_vocab.py --order inf --vocab-size 64000 --threads 32 \
+    --train train_mix.jsonl --eval-dir heldout --out-dir results
 ```
 
-900 MB 实例的留出集共 900,037,372 字节，两个导出模型的 SHA-256 前 12 位依次为 `726ff77b7609`、`051cb486e00a`。先核对字节数与模型指纹，再比较同一打分列的 BPB。
+`Trainer` 的 `cache`、`cls` 控制训练。每套词表拟合一个全阶模型，按四种 `score(..., loo=-1, cache=..., cls=...)` 设置交叉评测。先核对 `results/order-inf.json` 中的模型指纹与留出字节数，再比较同一评测设置下的 BPB。
+
+| 训练方式 | 词表 | NFC 留出字节 | 模型 SHA-256 前 12 位 |
+| :--- | ---: | ---: | ---: |
+| 纯词 | 31,287 | 900,037,370 | `726ff77b7609` |
+| `cls` | 59,997 | 900,037,370 | `4e8af9097592` |
+| `cache` | 38,118 | 900,037,370 | `051cb486e00a` |
+| `cache` + `cls` | 53,380 | 900,037,370 | `7e6d739c86ce` |
 
 ## 测试覆盖
 
@@ -122,7 +81,7 @@ python3 compare.py cache train_mix.jsonl eval_zh.jsonl eval_en.jsonl eval_code.j
 <summary>概率、折扣与生成</summary>
 
 - **独立暴力参考逐词核对**：`order = 1, 2, 3, 4, 6, 8, inf` 在随机与嵌套前缀语料上与纯 Python 字典枚举参考实现逐词对比（最大相对误差 `< 1e-14`）。
-- **$`n \to \infty`$ 收敛与多阶一致性**：验证 同一模型的 `score(docs, order=n)` 在紧凑、平铺和重载布局上 逐位一致；当 $`n - 1`$ 超过最长匹配上文长度时与 `inf` 严格相等。
+- **$`n \to \infty`$ 收敛与多阶一致性**：验证同一模型的 `score(docs, order=n)` 在紧凑、平铺和重载布局上逐位一致；当 $`n - 1`$ 超过最长匹配上文长度时与 `inf` 严格相等。
 - **全阶折扣与超长匹配**：独立枚举核对超过 96 阶的折扣和概率；验证回退折扣与有限阶顶层折扣均以全局先验为上界、回退折扣随阶数单调不减，且常数尾部冗余行已裁剪；覆盖分块边界、无证据尾部、乘积下溢，以及有限阶预测只依赖所需后缀的性质。旧格式与非法折扣表明确拒绝加载。
 - **稀疏顶层缓存与多阶一致性**：在 `order = 1..8, inf` 上核对稀疏位图索引的顶层回退权重（`top_vals`）与独立参考逐词一致，并验证同一个无界模型跨多个有限阶连续查询（含 32/64 位路径及 `unpack`）结果逐位不变。
 - **下一词分布与自回归采样**：验证 `next_probs()` 跨 `order = 1, 2, 3, 6, 'inf'`、空/非空前缀及 `mmap` / `unpack` 与 `scores()` 逐词精度一致且严格归一；验证 `generate()` 大样本频率分布、固定 `seed` 确定性复现、`temperature=0` 贪心与温度缩放、`eos_token` 提前停机及非法参数校验。
@@ -133,7 +92,7 @@ python3 compare.py cache train_mix.jsonl eval_zh.jsonl eval_en.jsonl eval_code.j
 <summary>留一法、删词微扰与在线文档缓存</summary>
 
 - **单模型零重训 LOO 与防污染打分**：在固定折扣下逐词对拍 `order = 1, 2, 3, 4, 6, inf` 的 `loo=1` 与独立删文档重训参考实现（compact、`mmap` 与 `unpack=True` 误差均 `< 1e-11`）；验证负数关闭等价默认打分、`loo=1` 在干净集上自动退化为不扣减、100% 原文摘录命中、`loo=0` 总是扣减最相近文档，以及非法参数（含 `bool`、越界数）的拒绝逻辑；另覆盖 $`V = 1`$ 单词表下 `p ≈ 1` 浮点舍入不产生负比特或误报越界、与训练集同文档数同总长的伪训练流冲突集不误入快速路径，以及超长重复文档与空文档混合下的 Kahn 树形聚合一致性。
-- **内存平铺训练视图与任意 $`k \ge 2`$ 删除微扰**：覆盖 `fit(..., compact=False)` 直建 `FlatNode`、`save()/load()` 往返一致，以及 `score_delete_words(docs, splits, order=..., loo=..., cache=...)` 在 `order = 1, 2, 3, 6, 'inf'`、二段与多段（$`k = 3, 4`$）替换、紧凑/平铺视图、数值阈值 `loo = 1.0 / 0.5 / -1.0` 及非法 `loo`（含 `bool`）/ 非法 `splits` / 空文档等全量回归校验。
+- **内存平铺训练视图与任意 $`k \ge 2`$ 删除微扰**：覆盖 `fit(..., compact=False)` 直建 `FlatNode`、`save()/load()` 往返一致，以及 `score_delete_words(docs, splits, order=..., loo=..., cache=..., cls=...)` 在 `order = 1, 2, 3, 6, 'inf'`、二段与多段（$`k = 3, 4`$）替换、紧凑/平铺视图、数值阈值 `loo = 1.0 / 0.5 / -1.0` 及非法 `loo`（含 `bool`）/ 非法 `splits` / 空文档等全量回归校验。
 - **前向记录**：`check_step_trace` 比较记录与普通打分的预测结果，并独立重放各截点的后缀，核对概率和回退质量。对可复用的二段拆分，再把移位上段和桥层的组合与完整回退链对拍。
 - **桥接求交与稀疏扫描**：原生测试检查 32/64 位共享槽的并发发布、有序键、满桶、折内文档隔离，以及续接计数换桶、隐式短串和原始频次顶层。`test_parallel_bridge_folds` 在大出度共享行上核对单线程、四线程、候选逆序和逐篇留一。`test_sparse_delete_scan` 比较同一候选稀疏与密集查询的左右收益和次数，`test_delete_loo_matched_prefix` 核对摘录与整篇的起始左邻扣减。
 - **前缀梯度与数值边界**：`test_cache_prefix_gradients` 以显式编辑前缀和中心差分核对种类差、长度和首次命中时序；`test_cache_prefix_remainder` 验证固定上层时的联合余项与种类数误差界。`test_cache_prefix_floor` 覆盖命中越过概率下限，`test_cache_subnormal_backoff` 检查次正规回退质量经四次方根门控放大时的单独与批量打分。`test_cache_window_last_match` 和 `check_cache_match_depth` 核对后缀树的窗口终止条件。
