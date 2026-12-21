@@ -10,6 +10,7 @@
 
 | Change | Migration |
 | :--- | :--- |
+| Python 3.8 and later | Install or upgrade with `pip install -U any-gram`. Standard CPython builds on the same platform and architecture share a `cp38-abi3` wheel. |
 | Order is a query parameter | Replace `AnyGram(order=6).fit(docs).score(test)` with `AnyGram().fit(docs).score(test, order=6)`. Omitting the order selects unbounded context. |
 | Keyword-only constructor | For example, `AnyGram(n_threads=32, verbose=True)`. |
 | Single-file `ANYGRAM2` format | `load()` requires a complete word index, class statistics and lookup directory. Run `python tools/convert_v1.py old.agm new.agm` to rebuild from the token stream in `ANYGRAM1`. Legacy unigram-only files contain just frequencies and require refitting from the original corpus. |

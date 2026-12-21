@@ -163,14 +163,14 @@ Each training set has its own evaluation data. Tokenizers, domains and test dist
 
 ## 5. Reproduction
 
-Run from the repository root. Put one tokenizer’s arrays under `DATA/SUITE/MODEL/`, for example `DATA/900m/bp_0.9.3_l2r/`:
+Use `any-gram 0.2.0` to reproduce the numbers on this page. Run the commands from the repository root. Put one tokenizer’s arrays under `DATA/SUITE/MODEL/`, for example `DATA/900m/bp_0.9.3_l2r/`:
 
 - `train.npz` contains `vocab_size`, a one-dimensional token ID array `train_flat` and per-document token counts `train_lens`.
 - `eval.npz` contains the same `vocab_size` and `eval_zh_flat`, `eval_zh_lens`, `eval_zh_bytes` for Chinese. Replace `zh` with `en` or `code` for the other domains. Each `bytes` field is the original byte count for that domain.
 - An optional `extra.npz` evaluates additional documents on the same model. In the CSV, `extra` denotes the supplementary 10 GB evaluation or the original WuDao slice before cleaning.
 
 ```bash
-python -m pip install any-gram==0.2.0
+pip install -U any-gram
 python benchmarks/run_bpb.py --suite 900m --data-dir DATA --out-dir RESULTS \
     --models bp_0.9.3_l2r bp_0.9.3_small_16k bp_0.9.3_ladder_8k \
     --threads 48 --score-threads 32 --features

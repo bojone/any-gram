@@ -2052,7 +2052,7 @@ class TestAnyGram(unittest.TestCase):
                 b = int(gbits[w])
                 if (b >> bit) & 1:
                     r = int(bases[w >> 3]) + int(subs[w >> 3, w & 7])
-                    r += (b & ((1 << bit) - 1)).bit_count()
+                    r += bin(b & ((1 << bit) - 1)).count('1')
                     gamma[i] = gvals[r]
             corpus = np.frombuffer(blobs[23], dtype='<u2')
             assert len(corpus) == len(flat) + len(lens) + 1

@@ -6,7 +6,7 @@
 
 <p align="center">
   <a href="https://pypi.org/project/any-gram/"><img src="https://img.shields.io/badge/any--gram-0.2.0-6D28D9?style=flat-square&labelColor=334155" alt="any-gram 0.2.0"/></a>
-  <a href="https://www.python.org/"><img src="https://img.shields.io/badge/Python-3.10%2B-D97706?style=flat-square&labelColor=334155" alt="Python 3.10+"/></a>
+  <a href="https://www.python.org/"><img src="https://img.shields.io/badge/Python-3.8%2B-D97706?style=flat-square&labelColor=334155" alt="Python 3.8+"/></a>
   <a href="https://github.com/bojone/any-gram/blob/main/LICENSE"><img src="https://img.shields.io/badge/License-Apache_2.0-64748B?style=flat-square&labelColor=334155" alt="Apache-2.0"/></a>
 </p>
 
@@ -28,10 +28,10 @@
 
 ## 快速上手
 
-使用 Python 3.10 或更高版本安装 **any-gram 0.2.0**：
+使用 Python 3.8 或更高版本安装或升级：
 
 ```bash
-python -m pip install --upgrade any-gram==0.2.0
+pip install -U any-gram
 ```
 
 输入是按文档分组的 token ID。下面直接用 UTF-8 字节作为 token，比较同一段文本在不同阶数下的每字节比特数（BPB，越低越好）。

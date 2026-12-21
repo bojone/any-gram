@@ -163,14 +163,14 @@ Linux x86-64，Intel Xeon Platinum 8575C，Python 3.12。每组独立进程、48
 
 ## 5. 复现方式
 
-在仓库根目录运行。将每套分词结果放在 `DATA/规模/模型名/` 下。以 `DATA/900m/bp_0.9.3_l2r/` 为例：
+复现本页数字时使用 `any-gram 0.2.0`。在仓库根目录运行以下命令，将每套分词结果放在 `DATA/规模/模型名/` 下。以 `DATA/900m/bp_0.9.3_l2r/` 为例：
 
 - `train.npz` 保存 `vocab_size`、一维 token ID `train_flat` 和各篇 token 数 `train_lens`。
 - `eval.npz` 保存相同的 `vocab_size`，以及各域的 `eval_zh_flat`、`eval_zh_lens`、`eval_zh_bytes` 等。把 `zh` 换成 `en` 或 `code` 即可添加另两个领域。`bytes` 是领域原文的总字节数。
 - 可选的 `extra.npz` 用同一模型评测另一批文档。CSV 的 `extra` 在 10 GB 档表示补充测试集，在 30 GB 档表示清理前的原切片。
 
 ```bash
-python -m pip install any-gram==0.2.0
+pip install -U any-gram
 python benchmarks/run_bpb.py --suite 900m --data-dir DATA --out-dir RESULTS \
     --models bp_0.9.3_l2r bp_0.9.3_small_16k bp_0.9.3_ladder_8k \
     --threads 48 --score-threads 32 --features

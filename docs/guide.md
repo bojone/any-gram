@@ -6,10 +6,10 @@
 
 ### 安装
 
-**any-gram 0.2.0** 需要 Python 3.10 或更高版本。pip 会安装 NumPy；从源码构建时还需要 C++17 编译器。
+**any-gram 0.2.0** 支持 Python 3.8 及以上版本。pip 会安装 NumPy；从源码构建时还需要 C++17 编译器。
 
 ```bash
-python -m pip install --upgrade any-gram==0.2.0
+pip install -U any-gram
 ```
 
 从 0.1.x 升级时，将 `order` 从构造函数移到查询方法。已有 `.agm` 文件请先按[迁移说明](#3-模型保存与加载)转换。下文的 Python 示例按顺序运行。

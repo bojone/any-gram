@@ -6,10 +6,10 @@ Start with [fitting and scoring](#2-fit--score), or [load an existing model](#3-
 
 ### Installation
 
-**any-gram 0.2.0** requires Python 3.10 or later. Pip installs NumPy. Building from source also requires a C++17 compiler.
+**any-gram 0.2.0** supports Python 3.8 and later. Pip installs NumPy. Building from source also requires a C++17 compiler.
 
 ```bash
-python -m pip install --upgrade any-gram==0.2.0
+pip install -U any-gram
 ```
 
 When upgrading from 0.1.x, move `order` from the constructor to the query methods and [convert existing `.agm` files](#3-save--load). Run the following Python examples in sequence.

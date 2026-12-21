@@ -10,6 +10,7 @@
 
 | 变化 | 迁移方法 |
 | :--- | :--- |
+| 支持 Python 3.8 及以上版本 | 使用 `pip install -U any-gram` 安装或升级。同一平台和架构上的常规 CPython 版本共用 `cp38-abi3` 预编译包。 |
 | 阶数改为查询参数 | 将 `AnyGram(order=6).fit(docs).score(test)` 改为 `AnyGram().fit(docs).score(test, order=6)`。省略阶数即使用无穷阶。 |
 | 构造参数按名称传递 | 例如 `AnyGram(n_threads=32, verbose=True)`。 |
 | 单文件格式 `ANYGRAM2` | `load()` 要求完整的词索引、类别统计和查询目录。用 `python tools/convert_v1.py old.agm new.agm` 从 `ANYGRAM1` 中的 token 流重建索引。旧版一阶专用文件仅含词频，需从原语料重训。 |

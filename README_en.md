@@ -6,7 +6,7 @@
 
 <p align="center">
   <a href="https://pypi.org/project/any-gram/"><img src="https://img.shields.io/badge/any--gram-0.2.0-6D28D9?style=flat-square&labelColor=334155" alt="any-gram 0.2.0"/></a>
-  <a href="https://www.python.org/"><img src="https://img.shields.io/badge/Python-3.10%2B-D97706?style=flat-square&labelColor=334155" alt="Python 3.10+"/></a>
+  <a href="https://www.python.org/"><img src="https://img.shields.io/badge/Python-3.8%2B-D97706?style=flat-square&labelColor=334155" alt="Python 3.8+"/></a>
   <a href="https://github.com/bojone/any-gram/blob/main/LICENSE"><img src="https://img.shields.io/badge/License-Apache_2.0-64748B?style=flat-square&labelColor=334155" alt="Apache-2.0"/></a>
 </p>
 
@@ -28,10 +28,10 @@
 
 ## Quickstart
 
-Install **any-gram 0.2.0** with Python 3.10 or later:
+Install or upgrade with Python 3.8 or later:
 
 ```bash
-python -m pip install --upgrade any-gram==0.2.0
+pip install -U any-gram
 ```
 
 Pass one sequence of token IDs per document. Here each UTF-8 byte is a token. We score the same text at several orders in bits per byte (BPB; lower is better).

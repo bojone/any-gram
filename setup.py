@@ -5,6 +5,7 @@ Requires only a standard C++17 compiler (GCC, Clang, or MSVC) at build time.
 
 from pathlib import Path
 import sys
+import sysconfig
 from setuptools import Extension, setup
 
 if sys.platform == 'win32':
@@ -16,10 +17,17 @@ else:
 
 README = (Path(__file__).resolve().parent / 'README_en.md').read_text(encoding='utf-8')
 
+# Only module initialization uses the Python C API; ctypes calls the engine directly.
+abi3 = sys.implementation.name == 'cpython' and not sysconfig.get_config_var('Py_GIL_DISABLED')
+macros = [('AG_PYTHON_EXT', '1')]
+if abi3:
+    macros.append(('Py_LIMITED_API', '0x03080000'))
+
 setup(
     name='any-gram',
     version='0.2.0',
-    python_requires='>=3.10',
+    python_requires='>=3.8',
+    options={'bdist_wheel': {'py_limited_api': 'cp38'}} if abi3 else {},
     description='Any-order Modified Kneser-Ney language models (orders 1..infinity)',
     long_description=README,
     long_description_content_type='text/markdown',
@@ -50,7 +58,8 @@ setup(
             'any_gram._core',
             sources=['any_gram/_core.cpp'],
             language='c++',
-            define_macros=[('AG_PYTHON_EXT', '1')],
+            define_macros=macros,
+            py_limited_api=abi3,
             extra_compile_args=extra_compile_args,
             extra_link_args=extra_link_args,
         )
