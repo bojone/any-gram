@@ -1,21 +1,21 @@
 [Home](../README_en.md) · [Guide](guide_en.md) · [Algorithm](algorithm_en.md) · **Perturbation** · [Implementation](implementation_en.md) · [Benchmarks](benchmarks_en.md) · [Comparison](distinction_en.md) · [Changelog](CHANGELOG_en.md) · [Tests](../tests/README_en.md) &nbsp;|&nbsp; [中文](perturbation.md)
 
-# Replacement perturbation: how many bits is a rule worth?
+# Replacement perturbations: definitions, algorithms, and error analysis
 
-Suppose a vocabulary contains `a`, `b`, and `ab`. Would prediction cost rise or fall if we split every occurrence of `ab` into `a b`? Each split adds a token to predict, but also supplies more training evidence for `a` and `b`. These effects can offset one another. Even documents that never contained `ab` can be affected.
+A replacement perturbation measures the change in prediction loss on the training corpus under a single replacement rule. `delta_bits()` reports the change in total bits and `delta_bpb()` the change in bits per byte. Negative values indicate lower loss. Each candidate rule applies independently to the original corpus.
 
-`delta_bits()` measures this change on the current training corpus. For a single rule, we can edit a copy, refit, and score it. Across thousands of rules, the computation can share predictions on the original sequence, replay local changes near each split, and estimate how global count changes affect other positions.
+For example, splitting `ab → a b` adds prediction positions and changes global counts, which can affect documents that contain no `ab`. Fast batch estimation reuses the original scores, recomputes losses near each split, and estimates the effect of count changes elsewhere. A per-rule refit estimates parameters and scores the transformed corpus directly.
 
-| Question | Start here |
+| Topic | Sections |
 | :--- | :--- |
-| Which `exact` setting should I use, and how should I read the result? | [1. Rules and modes](#1-replacement-rules-and-evaluation-modes) · [2. Where the bits change](#2-where-the-bits-change) · [9. Measured differences](#9-fast-estimates-versus-refits) |
-| How does a split affect other positions? | [3. From probabilities to bits](#3-from-probabilities-to-bits) · [4. Local replay and global estimation](#4-local-replay-and-global-estimation) |
-| How do the cache and classes affect scoring? | [5. Prefix cache](#5-prefix-cache-perturbation-cachetrue) · [6. Word classes and the cache](#6-word-classes-and-the-prefix-cache) |
-| How do I audit a pruning round? | [7. Execution and source map](#7-execution-order-and-source-map) · [8. Interacting edits](#8-why-rule-deltas-do-not-simply-add-up) |
+| Evaluation modes and interpretation | [1. Rules and modes](#1-replacement-rules-and-evaluation-modes) · [2. Loss decomposition](#2-decomposition-of-the-change-in-loss) · [9. Measured differences](#9-fast-estimates-versus-refits) |
+| Count changes and loss propagation | [3. From probabilities to bits](#3-from-probabilities-to-bits) · [4. Local replay and global estimation](#4-local-replay-and-global-estimation) |
+| Prefix caching and word-class modeling | [5. Prefix cache](#5-prefix-cache-perturbation-cachetrue) · [6. Word classes and the cache](#6-word-classes-and-the-prefix-cache) |
+| Implementation and pruning error | [7. Execution and source map](#7-execution-order-and-source-map) · [8. Interacting edits](#8-interactions-between-replacement-rules-and-pruning-error) |
 
 ## 1. Replacement rules and evaluation modes
 
-### 1.1 Which corpora are compared?
+### 1.1 Corpus transformation and notation
 
 Both sides of a rule $`r:u\to v`$ are nonempty token sequences. In each training document, select non-overlapping matches of $`u`$ from left to right and replace each by $`v`$. This takes corpus $`D`$ to $`D_r`$. Inserted tokens do not match again during the same application. For $`m_r`$ matches the token count changes by $`m_r(\vert v\vert-\vert u\vert)`$.
 
@@ -30,7 +30,7 @@ $$
 
 The per-token cost is $`\ell(P)=\max(0,-\log_2\max(P,10^{-300}))`$. Away from clipping the difference is $`-\log_2(P'/P)`$. When clipping applies, evaluate both costs separately before subtracting. For a multi-token replacement, sum the costs of its tokens first.
 
-### 1.2 When should I use a fast estimate or a refit?
+### 1.2 Fast estimation and refitting
 
 - **Screening.** With the default `exact=False`, the engine uses a specialized algorithm when the batch qualifies. The unbounded-order fast path holds the base discounts, enabled extension parameters, class assignments, and selected higher-order class rows fixed. It approximates the change in loss, denoted by $`\widehat\Delta`$.
 - **Verification.** Except in the unigram case below, `exact=True` edits a separate copy for each effective rule, rebuilds its index, warm-starts the required modules from the current parameters, and measures $`\Delta_{\mathrm{refit}}`$ directly. When classes are used, it recomputes the clusters and reselects rows. This finite-step warm-start result can differ from an independent cold `fit()`.
@@ -38,7 +38,7 @@ The per-token cost is $`\ell(P)=\max(0,-\log_2\max(P,10^{-300}))`$. Away from cl
 
 `train_bits()` and `delta_bits()` default to `loo=True`, whereas `bits(docs)` defaults to `loo=False`. Use matching evaluation settings and the appropriate vocabulary size for each corpus. Leave-one-out (LOO) scoring excludes one copy of the document being evaluated.
 
-### 1.3 Why can a document without the source token contribute?
+### 1.3 Example of count changes across documents
 
 Take documents `[0, 2]` and `[0, 1]` with $`V=3`$. Score `[2] → [0, 1]` at order one with LOO enabled and the prefix cache off. With $`\varepsilon=10^{-4}`$, multiplying numerator and denominator by 10,000 gives a ratio of integers: $`P(x)=(10000c_x+1)/(10000N+3)`$.
 
@@ -66,7 +66,7 @@ with AnyGram().fit(docs, 3) as lm, AnyGram().fit(edited, 3) as other:
 
 Together the documents save about 25.405788 bits. The unedited second document accounts for 51.6% of the savings.
 
-### 1.4 How is the algorithm chosen for a batch?
+### 1.4 Evaluation paths for rule batches
 
 First deduplicate the rules. Identity rules and rules with no matches contribute zero and are ignored when selecting the path. In the table, a **split** replaces one token by 2–256 tokens in the current vocabulary. Every effective rule in the batch must qualify.
 
@@ -95,17 +95,17 @@ with AnyGram().fit(docs) as lm:
     print(f'{single:.4f}  {mixed[0]:.4f}')  # -2.8481  -8.7212
 ```
 
-Both numbers refer to the same split. Group similar rules together when screening, and request `exact=True` explicitly to check a result.
+Both results refer to the same split. Grouping candidates by evaluation path avoids fallback for an entire batch during screening. Per-rule verification uses `exact=True`.
 
-## 2. Where the bits change
+## 2. Decomposition of the change in loss
 
-### 2.1 Aligning positions across a split
+### 2.1 Alignment of positions before and after replacement
 
 From here on consider a single-token split $`w\to(a_0,\ldots,a_{k-1})`$ at fixed vocabulary size. Write $`s=k-1`$ and $`x_i`$ for token $`i`$ in the original document. Let $`o_0=0`$ and $`o_{i+1}=o_i+1+s\mathbf{1}[x_i=w]`$. Position $`i`$ maps to block $`[o_i,o_{i+1})`$ in the edited sequence. For example, `[w, x, w] → [a, b, x, a, b]` has block boundaries `[0, 2, 3, 5]`. Restart numbering in every document.
 
 ![Source positions map to multi-piece blocks on the left; remaining positions belong to the right; all blocks contribute to parameter refitting](assets/perturbation_blocks_en.svg)
 
-Let $`S`$ contain the source positions, with document identity implicit in $`i`$. We call the change at those positions the “left” contribution and the change at every other position the “right” contribution. The latter includes documents without the source. To analyze the diagram, consider five ways of scoring each block. Base counts cover the empirical and continuation unigrams. Upper counts refer to nonempty contexts. Class counts change with their corresponding layers.
+Let $`S`$ be the set of source-token positions, with the document index implicit in $`i`$. The **left side** denotes the loss change at these positions. The **right side** covers all remaining positions, including those in documents without the source token. The following five scoring configurations decompose the change in loss. The base includes the empirical and continuation unigram distributions. Upper layers are rows with nonempty contexts. Class counts change with their respective layers.
 
 | Path | Scored sequence & prefix cache | Base counts | Upper counts | Model parameters (discounts / cache / cls) |
 | :---: | :---: | :---: | :---: | :---: |
@@ -132,7 +132,7 @@ $$
 
 Using $`I`$, we can further split the count term $`C_i-H_i`$ into a base change $`I_i-H_i`$ and an upper-row change $`C_i-I_i`$. With this ordering, the terms telescope exactly. Changing the order of intermediate steps can assign interactions to different terms.
 
-### 2.2 What should a fast estimate be compared with?
+### 2.2 Fixed-parameter and refitted references
 
 - $`\Delta_{\mathrm{fix}}=\sum_i(C_i-A_i)`$: rewrite each corpus, recount and rescore it in full while holding the continuous parameters, class labels and selected higher-order class rows fixed. This equals $`\Delta_{\mathrm{left}}+\Delta_{\mathrm{right}}`$, where $`\Delta_{\mathrm{right}}=\Delta_{\mathrm{history}}+\Delta_{\mathrm{counts}}`$. It is an experimental control for the approximation.
 - $`\Delta_{\mathrm{refit}}=\sum_i(F_i-A_i)`$: also refit on the edited training corpus. Request this quantity with `exact=True`. The difference between the two references is $`\Delta_{\mathrm{param}}`$.
@@ -145,7 +145,7 @@ $$
 + \underbrace{(\Delta_{\mathrm{fix}} - \widehat\Delta)} _ {\text{fast perturbation approximation}}.
 $$
 
-- **Refitting continuous parameters.** For the same smooth objective, the first-order refit term cancels along a differentiable path of optima with a fixed active set ([Algorithm §2.4](algorithm_en.md#24-when-does-the-envelope-theorem-apply)). Scoring without the regularizer, changing the order, or combining independently fitted extensions calls for a separate check of these conditions.
+- **Refitting continuous parameters.** For the same smooth objective, the first-order refit term cancels along a differentiable path of optima with a fixed active set ([Algorithm §2.4](algorithm_en.md#24-the-envelope-theorem-and-conditions-for-freezing-parameters)). Scoring without the regularizer, changing the order, or combining independently fitted extensions calls for a separate check of these conditions.
 - **Reclustering and row selection.** With `cls=True`, changing counts in an LOO fold differs from reclustering the entire corpus. To separate effects further, define a conceptual intermediate $`\Delta_{\mathrm{cont}}`$ by refitting only the continuous parameters while keeping labels and selected rows fixed. Then
 
 $$
@@ -156,11 +156,11 @@ The first term measures parameter changes at fixed structure. The second include
 
 ## 3. From probabilities to bits
 
-A split changes contexts and counts. Given the change in a distribution at one layer, how do we compute its effect on the final bit cost? We first derive a finite difference, then identify derivatives that can be shared across candidate rules.
+Count changes caused by a split propagate along the backoff chain to the final prediction. A change in one layer admits a direct finite difference. Loss derivatives with respect to intermediate variables can be reused across candidate rules that affect the same positions.
 
-### 3.1 What travels along the backoff chain?
+### 3.1 Probability propagation along the backoff chain
 
-Each nonempty backoff layer applies $`(p, b) \mapsto (R_y + \gamma p,\thinspace \gamma b)`$ ([Algorithm §1.2](algorithm_en.md#12-two-counts-single-row-affine-maps-and-the-suffix-chain)). Composing an upper segment into $`(u, v)`$ (where $`v`$ is its product of backoff weights) gives $`P = u + v p`$. When both upper and lower segments change simultaneously:
+Each nonempty backoff layer applies $`(p, b) \mapsto (R_y + \gamma p,\thinspace \gamma b)`$ ([Algorithm §1.2](algorithm_en.md#12-raw-counts-continuation-counts-and-interpolation)). Composing an upper segment into $`(u, v)`$ (where $`v`$ is its product of backoff weights) gives $`P = u + v p`$. When both upper and lower segments change simultaneously:
 
 $$
 P' - P = (u' - u) + (v' - v) p + v' (p' - p).
@@ -170,7 +170,7 @@ If the upper segment is fixed, the change from below is multiplied by $`v`$. If 
 
 With the prefix cache enabled, its gates also depend on the global backoff mass $`b`$. The `Prediction` structure therefore carries both `p` and `backoff`. Two contexts that assign the same probability to one token can give different weights to the cache.
 
-### 3.2 When is a first-order approximation useful?
+### 3.2 Finite differences at the base and first-order approximation error
 
 Consider $`H\to I`$ from §2. Hold all nonempty context layers, prefix counts, and cache gates fixed. Change the unigram input to the chain from $`q`$ to $`q'`$, including bottom-level class mixing in both when applicable. Composing the fixed affine layers gives $`P=u+\beta q`$ and $`P'=u+\beta q'`$. Without caching, $`\beta=b`$; with caching, multiply by the additional retention factor $`K_{\mathrm{eff}} k_0`$ derived in §3.3.
 
@@ -184,7 +184,7 @@ $$
 
 The lower bound is the tangent at $`z=1`$. Its accuracy depends on the relative change $`\rho(z-1)`$. For $`\rho=1`$ and $`z=1.01`$, the exact change and the tangent are about $`-0.01436`$ and $`-0.01443`$ bits. A token gaining its first count after relying solely on smoothing gives a very different picture.
 
-**Example: the first left neighbor.** Use a vocabulary of four tokens, $`\varepsilon=10^{-4}`$, and documents `[2, 3]` and `[1, 0, 1]`. Hold out the first document and predict `3` after `2`. The rule `[0] → [3, 1]` rewrites the second document as `[1, 3, 1, 1]`. Both training folds lack `2`, so both predictions use the continuation unigram directly: $`\rho=1`$.
+**Example of a new left neighbor.** Use a vocabulary of four tokens, $`\varepsilon=10^{-4}`$, and documents `[2, 3]` and `[1, 0, 1]`. Hold out the first document and predict `3` after `2`. The rule `[0] → [3, 1]` rewrites the second document as `[1, 3, 1, 1]`. Both training folds lack `2`, so both predictions use the continuation unigram directly: $`\rho=1`$.
 
 - Initially `3` has no left neighbor and $`q=\varepsilon/4`$.
 - The edited fold has four distinct bigrams: `(SEP, 1)`, `(1, 3)`, `(3, 1)`, and `(1, 1)`. Token `3` now has one left neighbor, giving $`q'=(1-\varepsilon)/4+\varepsilon/4=1/4`$.
@@ -208,7 +208,7 @@ assert math.isclose(after - before, -math.log2(10000))
 print(f'{after - before:.4f} bits')  # -13.2877 bits
 ```
 
-**Checking continuation counts independently.** Represent document starts and adjacent pairs as directed edges. Let $`\pi(x)`$ be the expansion of $`x`$, a singleton for unchanged tokens and the separator. Map each original edge $`(x,y)`$ from the last token of $`\pi(x)`$ to the first token of $`\pi(y)`$. Add the internal edges of each expansion. Union the supporting document sets of identical edges. After exclusion, count the distinct incoming edges that still have support to get the new continuation count.
+**Independent check of the continuation base.** Represent document starts and adjacent pairs as directed edges. Let $`\pi(x)`$ be the expansion of $`x`$, a singleton for unchanged tokens and the separator. Map each original edge $`(x,y)`$ from the last token of $`\pi(x)`$ to the first token of $`\pi(y)`$. Add the internal edges of each expansion. Union the supporting document sets of identical edges. After exclusion, count the distinct incoming edges that still have support to get the new continuation count.
 
 ### 3.3 Two derivative paths through the prefix cache
 
@@ -247,7 +247,7 @@ The first term comes from the global probability, the second from the cache weig
 
 ### 4.1 Unigram count formula
 
-Start with `order=1, cache=False`. Given a training fold, only counts and total length determine the probabilities. For a general replacement in `Unigram::gain`, let $`a_x`$ be the multiplicity of token $`x`$ on the right minus its multiplicity on the left, and $`s=\sum_x a_x`$. In the scored document let $`q_x`$ be the original count, $`L`$ the length and $`m`$ the number of non-overlapping matches. The new document count is $`q'_x=q_x+m a_x`$.
+For `order=1, cache=False`, probabilities in a given training fold depend only on counts and total length. For a general replacement in `Unigram::gain`, let $`a_x`$ be the multiplicity of token $`x`$ on the right minus its multiplicity on the left, and $`s=\sum_x a_x`$. In the scored document let $`q_x`$ be the original count, $`L`$ the length and $`m`$ the number of non-overlapping matches. The new document count is $`q'_x=q_x+m a_x`$.
 
 Let $`n_x,N,f`$ be the original counts, length and number of matches in the training fold used for prediction. With LOO, the fold excludes this document; otherwise it contains the entire corpus. Let $`V,V'`$ denote the model vocabulary sizes before and after the edit. The smoothed numerators and denominators are
 
@@ -265,16 +265,16 @@ $$
 -\sum_x\left(q_x'\log_2 u_x'-q_x\log_2 u_x\right).
 $$
 
-The denominator term needs only lengths. Only tokens with $`a_x\ne0`$ contribute to the numerator term. The source of these counts depends on whether we exclude a document:
+The denominator term depends only on lengths. The numerator term involves only tokens with $`a_x\ne0`$. The source of the counts depends on the scoring mode:
 
 - **`loo=False`**: All documents share one distribution. Summing over documents gives the delta directly from `total_tokens`, `root_occ`, and the number of non-overlapping matches. A single-token split needs only frequency lookups. A multi-token source without a nonempty proper prefix that is also a suffix cannot overlap itself, so its indexed occurrence count suffices too. For potentially overlapping sources with multiple occurrences, count matches left to right within each document. For example, `[0, 0]` occurs twice in `[0, 0, 0]`, but only one replacement fits.
 - **`loo=True`**: The training fold varies by document. Build histograms of document counts and update them using the match counts. Multi-token sources also require locating non-overlapping matches in candidate documents. A split at fixed vocabulary size has a special case: if the training fold is empty, both distributions are uniform and the cost increases by $`sm\log_2 V`$.
 
-**Why can we take logs directly?** At order one without caching, each token has probability at least $`\varepsilon/(N+\varepsilon V)`$. For supported corpus and vocabulary sizes, the fixed $`\varepsilon=10^{-4}`$ keeps this bound well above the per-token scoring floor of $`10^{-300}`$. Both `exact` settings use the count formula above.
+**Probability lower bound.** At order one without caching, each token has probability at least $`\varepsilon/(N+\varepsilon V)`$. For supported corpus and vocabulary sizes, the fixed $`\varepsilon=10^{-4}`$ keeps this bound well above the per-token scoring floor of $`10^{-300}`$. Both `exact` settings use the count formula above.
 
-### 4.2 Left contribution: scoring the pieces
+### 4.2 Left side: local recomputation of split blocks
 
-From here through §6 we focus on the **unbounded-order fast path** in §1.4. A split replaces $`w`$ by $`k`$ pieces, increasing the length by $`s=k-1`$. At each source position $`e`$, first estimate the cost of its new block. Write $`h`$ for the original history and $`a_{\lt j}`$ for the first $`j`$ emitted pieces. The tilde denotes local replay:
+Sections 4.2 through 6 describe the **unbounded-order fast path** in §1.4. A split replaces $`w`$ by $`k`$ pieces, increasing the length by $`s=k-1`$. At each source position $`e`$, first estimate the cost of its new block. Write $`h`$ for the original history and $`a_{\lt j}`$ for the first $`j`$ emitted pieces. The tilde denotes local replay:
 
 $$
 \widehat\Delta_{\mathrm{left}}(e) = \sum_{j=0}^{k-1} \ell\bigl(\widetilde P(a_j \mid h \cdot a_{\lt j})\bigr) - \ell\bigl(P(w \mid h)\bigr).
@@ -287,7 +287,7 @@ At a document start the first piece uses the updated empirical unigram distribut
 | $`j = 0`$ ($`a_0 \ne w`$) | Delete $`w`$ edge, redirect to $`a_0`$ | $`-d`$ | Remove old $`r`$ and $`z`$ buckets; insert $`r'`$ bucket |
 | $`j \ge 1`$ | Inject internal transition into $`a_j`$ | $`+z - d`$ | Remove old $`r`$ bucket; insert $`r'`$ bucket |
 
-**Estimating the overlap.** At depth $`m`$ the new context is the length-$`m`$ suffix of $`h\cdot a_{\lt j}`$. If $`m\lt j`$, both the context and its predecessor lie inside the split. The predecessor is always $`a_{j-m-1}`$. If the training fold contains $`w`$, this gives one vote. Check whether $`a_{j-m-1}\cdots a_j`$ already exists to decide if this vote is redundant.
+**Overlap estimation.** At depth $`m`$ the new context is the length-$`m`$ suffix of $`h\cdot a_{\lt j}`$. If $`m\lt j`$, both the context and its predecessor lie inside the split. The predecessor is always $`a_{j-m-1}`$. If the training fold contains $`w`$, this gives one vote. Check whether $`a_{j-m-1}\cdots a_j`$ already exists to decide if this vote is redundant.
 
 For $`m\ge j`$, let $`v`$ be the last $`m-j`$ tokens of $`h`$. The incoming set consists of the $`z=c^\ast(v w)`$ distinct predecessors of $`v w`$. For some short strings the implementation precomputes a full-corpus intersection and scales it by a count ratio for each fold. When only set sizes are available, `est_cap` uses
 
@@ -299,11 +299,11 @@ Here $`L_v`$ estimates the number of available predecessor types, often $`c^\ast
 
 For example, the split `w → a a b` introduces both `a` and `b` as successors of `a`. A full recount must include both edges in the same row. The implementation corrects some shared updates, but conserving counts for one transfer alone cannot establish agreement with a corpus-wide recount.
 
-### 4.3 Right contribution: reconnecting the suffix chain
+### 4.3 Right side: suffix chains and backoff bridges
 
 ![Right backoff bridge: reuse lower segment 0..t, merge bridge and source rows at t+1..t+s, shift upper segment l>t to l+s](assets/perturbation_bridge_en.svg)
 
-**Reading the diagram.** Predict the token following `h w r` under the split `w → a b c`. The context `r` remains available. The suffix `w r` becomes `a b c r`, leaving two intermediate suffixes, `c r` and `b c r`. We call the layers filling these depths a bridge.
+**Backoff bridge.** For the original context `h w r` and split `w → a b c`, the suffix `r` is unchanged and `w r` expands to `a b c r`. The intervening suffixes `c r` and `b c r` form the bridge layers.
 
 In general let the source be at position $`e`$, the target at $`i=e+1+t`$, and the intervening $`t`$ tokens be $`R_t`$. Replay for this rule stops before the next source or at the document end, and requires $`0\le t\lt H`$. The horizon is $`H=6`$ without the prefix cache and $`H=8`$ with it. This limits the **number of positions** replayed to the right of each split. The context within each position can still be long.
 
@@ -313,7 +313,7 @@ In general let the source be at position $`e`$, the target at $`i=e+1+t`$, and t
 | Bridge $`t+j`$, $`1\le j\le s`$ | Add the successor support row $`B`$ of $`wR_t`$ to the original row $`A`$ for $`a_{k-j}\cdots a_{k-1}R_t`$. The incoming row contributes one vote per surviving successor. |
 | Upper segment $`l+s`$, $`l\ge t+1`$ | Contexts containing $`w`$ gain $`s`$ tokens. Reuse the original row statistics with discounts indexed by the shifted order $`l+s+1`$. |
 
-**Why merge the entire row?** The bridge uses $`A+B`$ as an approximation to the edited row. Given these two rows, use the same discount function $`D`$ throughout the merge, chosen by the **combined row total**. Write $`S(A)=\sum_y D(A_y)`$. A shared successor had two discounts before merging and now has one, giving
+**Discounts for merged rows.** The bridge uses $`A+B`$ as an approximation to the edited row. Given these two rows, use the same discount function $`D`$ throughout the merge, chosen by the **combined row total**. Write $`S(A)=\sum_y D(A_y)`$. A shared successor had two discounts before merging and now has one, giving
 
 $$
 \begin{aligned}
@@ -324,7 +324,7 @@ $$
 
 For example let both rows be `{x: 1, y: 1}`, discounting every positive count by $`1/2`$. Both merged counts are two, so direct mass sums to $`3/4`$. Correcting for both shared tokens gives $`S=1`$ and backoff mass $`1/4`$, completing the distribution. Correcting only for the target `x` gives $`S=3/2`$ and backoff mass $`3/8`$, bringing the total to $`9/8`$.
 
-**Implementation.** For binary $`B`$, let $`g=\sum_y B_y`$. Let $`m_1,m_2,m_3`$ count the shared successors whose counts in $`A`$ are one, two, and at least three, respectively. For initial category sizes $`b_1,b_2,b_3`$ in $`A`$, `Row::apply_bridge` implements
+**Updating count bins.** For binary $`B`$, let $`g=\sum_y B_y`$. Let $`m_1,m_2,m_3`$ count the shared successors whose counts in $`A`$ are one, two, and at least three, respectively. For initial category sizes $`b_1,b_2,b_3`$ in $`A`$, `Row::apply_bridge` implements
 
 $$
 \begin{aligned}
@@ -336,7 +336,7 @@ $$
 
 The first category gains $`g-m_1-m_2-m_3`$ new successors and loses $`m_1`$ singletons promoted to count two. Thus three intersection counts and $`g`$ suffice to update the discount sum for the merged row.
 
-**What can LOO reuse?** Denote the intersection triple by $`J(A,B)`$, and the rows after document exclusion by $`A',B'`$. First adjust $`B`$, then $`A`$:
+**Reusing intersections under document exclusion.** Denote the intersection triple by $`J(A,B)`$, and the rows after document exclusion by $`A',B'`$. First adjust $`B`$, then $`A`$:
 
 $$
 J(A', B') = J(A, B) + \bigl[J(A, B') - J(A, B)\bigr] + \bigl[J(A', B') - J(A, B')\bigr].
@@ -344,13 +344,13 @@ $$
 
 The first difference involves only successors lost from $`B`$. The second looks up changed edges of $`A`$ against the already adjusted $`B'`$. This handles changes on both sides of the same successor. `BridgeBank` shares some full-corpus intersections across workers. `BridgeMemo` reuses results within a worker and checks the document ID when looking up a fold-specific intersection.
 
-### 4.4 Estimating effects outside local replay
+### 4.4 Global estimates outside the local window
 
-In §1.3, the second document contributes only through changed counts. Revisiting every document for every rule would soon dominate local replay. Change the order of summation: each position first contributes its sensitivities to the relevant rows and edges. Each rule then looks up the statistics it may change.
+Loss changes outside the window can be aggregated by row and edge. In §1.3, for example, count changes alone affect the second document. To avoid scanning all documents for each rule, the algorithm first accumulates position sensitivities on the corresponding rows and edges. Each rule then accesses only the statistics it can affect.
 
 ![Probabilities and backoff masses on the original stream yield sensitivities. Each rule uses these to estimate the cost of count changes.](assets/perturbation_emit_settle_en.svg)
 
-**From first to second order.** Consider a local variable $`x`$. For probability $`P_i`$ at position $`i`$, define $`r_i=(\partial P_i/\partial x)/P_i`$. In a smooth region the loss derivative is $`-r_i/\ln 2`$. The sensitivities propagated from loss to intermediate variables are called **adjoints**. Pooling $`\sum_i r_i`$ lets us estimate the first-order effect of a given $`\Delta x`$ over many positions.
+**First- and second-order approximations.** Consider a local variable $`x`$. For probability $`P_i`$ at position $`i`$, define $`r_i=(\partial P_i/\partial x)/P_i`$. In a smooth region the loss derivative is $`-r_i/\ln 2`$. The sensitivities propagated from loss to intermediate variables are called **adjoints**. Pooling $`\sum_i r_i`$ lets us estimate the first-order effect of a given $`\Delta x`$ over many positions.
 
 To retain curvature information, let $`u_i`$ be an estimated relative change in probability, for instance $`u_i=r_i\Delta x`$. Set $`M_1=\sum_i u_i`$ and $`M_2=\sum_i u_i^2`$. For small $`u_i`$,
 
@@ -366,12 +366,12 @@ $$
 
 For six positions each gaining 10%, this recovers $`-6\log_2(1.1)`$. Unequal changes generally leave the loss underdetermined by these two moments. The implementation uses a quadratic expansion for small ratios and a `safe_log1p` continuation near $`-1`$. When direct and backoff mass change in opposite directions, `split_channel_log_loss` estimates the two channels separately and uses a cross term for the interaction.
 
-**From one rule to affected rows.** The implementation groups this work into two steps:
+**Updates to affected rows.** The implementation groups this work into two steps:
 
 1. Collect count changes. `emit_left_1step` and `emit_left_deep` handle immediate and longer left contexts. `emit_right_dfs` explores successors. `emit_internal_B` handles transitions inside the expansion. The search has its own depth limits, including `kMaxRightDepth` of 16 for rightward traversal, distinct from the position window in §4.3.
 2. Combine count changes with pooled sensitivities. `settle_base_delta` handles empirical and continuation unigrams, `settle_row_edge_and_zero_birth` handles row and edge changes including newly positive counts, and `settle_layer_birth` handles newly active contexts. With word classes enabled, class statistics also contribute (§6).
 
-**Accounting for positions already replayed.** For some rows and edges, `row_locs` or `loc_occ` records local coverage. For $`n\gt0`$ occurrences of which $`l`$ were handled locally, `keep_frac` scales the pooled quantity by $`\max(0,1-l/n)`$. Suppose two positions have sensitivities 1 and 3 and the first has already been handled. Proportional scaling leaves 2, whereas subtracting the first position explicitly leaves 3. The proportional correction can therefore introduce approximation error of its own.
+**Correction for local coverage.** For some rows and edges, `row_locs` or `loc_occ` records local coverage. For $`n\gt0`$ occurrences of which $`l`$ were handled locally, `keep_frac` scales the pooled quantity by $`\max(0,1-l/n)`$. Suppose two positions have sensitivities 1 and 3 and the first has already been handled. Proportional scaling leaves 2, whereas subtracting the first position explicitly leaves 3. The proportional correction can therefore introduce approximation error of its own.
 
 **Sparse storage.** On the unbounded fast path, let $`K`$ count distinct effective rules. With at least 4,096 explicit states (`n_states`) and $`24K\lt V`$, the implementation premarks the rows and edges that need sensitivity buffers. Otherwise it uses dense storage.
 
@@ -379,9 +379,9 @@ For six positions each gaining 10%, this recovers $`-6\log_2(1.1)`$. Unequal cha
 
 ## 5. Prefix-cache perturbation (`cache=True`)
 
-Splitting one token into two changes nearby contexts immediately. Even after the local matches recover, the prefix still contains one extra token. The fast path replays suffix matches near the edit and uses prefix sums to estimate the unigram effect through the rest of the document.
+Splitting affects the prefix cache in two ways. Changes to local suffix matches can be replayed near the source token. Changes to prefix length and word counts can persist to the end of the document. The fast path estimates their cumulative effect using prefix sums.
 
-### 5.1 How does the global prediction affect the cache?
+### 5.1 Global distribution and cache gating
 
 At each original position, `query_only` uses the preceding tokens to predict $`P`$. It also records the unigram retention $`k_0`$, effective suffix retention $`K_{\mathrm{eff}}`$, and gate derivative $`\dot P`$. With document counts fixed and under the conditions of §3.3, the bit-loss derivatives are
 
@@ -392,7 +392,7 @@ $$
 
 The first path carries changes in the global probability. The second carries changes in the gates. Global backoff mass is a product of row weights, so its logarithm is a sum. Each relevant row can accumulate a log sensitivity. The code stores $`\dot P/P`$ in `row_grad_b` and later multiplies it by $`-1/\ln 2`$ and the estimated $`\Delta\ln\gamma`$. Section 6.3 gives the factor for a class-modulated layer.
 
-### 5.2 Source positions: the prefix inside a split
+### 5.2 Prefix statistics within the split block
 
 The prefix before position $`i`$ contains $`i`$ tokens. Let $`c_x`$ count token $`x`$ and $`h=c_w`$ count the source $`w`$. Write $`m_x`$ for the multiplicity of $`x`$ in the replacement and $`m_x^{(j)}`$ for its multiplicity among the first $`j`$ pieces. When predicting piece $`j`$, starting at zero, the edited prefix length, count and number of distinct types are
 
@@ -413,7 +413,7 @@ The formula gives the unigram counts directly. To avoid rebuilding a separate su
 
 Several splits can create new suffixes spanning multiple blocks. This is where suffix replay can differ from rebuilding, even with exact prefix unigram counts.
 
-### 5.3 Right window: why replay both chains together?
+### 5.3 Replay of both chains in the right-side window
 
 For target position $`i=e+1+t`$ from §4.3, the cache path uses $`0\le t\lt8`$. `bridge_full` receives the updated global probability and backoff mass and recomputes the gates using the original prefix frequencies. It divides the cached suffix path into three segments:
 
@@ -421,7 +421,7 @@ For target position $`i=e+1+t`$ from §4.3, the cache path uses $`0\le t\lt8`$. 
 2. **Bridge layers** (depth $`t+j`$, $`1\le j\le s`$): pool the document successor rows for $`a_{k-j}\cdots a_{k-1}R_t`$ and $`wR_t`$. Here the units are **occurrences in the document**. Add the counts and totals, take the size of the union of the successor sets, and assign the recency bonus to the later successor.
 3. **Long suffixes**: shift original depth $`d\gt t`$ to $`d+s`$ and choose parameters using the new depth. Cache depth is capped at 64.
 
-**Decomposing the change.** Hold prefix unigram counts fixed. Write $`b_0,b_1`$ for backoff masses before and after updating the global inputs, with corresponding unigram outputs $`r_0,r_1`$. Let $`T_0,T_1`$ represent the original and bridged suffix paths, including the final blend. Define
+**Decomposition of the difference between chains.** Hold prefix unigram counts fixed. Write $`b_0,b_1`$ for backoff masses before and after updating the global inputs, with corresponding unigram outputs $`r_0,r_1`$. Let $`T_0,T_1`$ represent the original and bridged suffix paths, including the final blend. Define
 
 $$
 P_{ij}=T_j(r_i;b_i),\qquad P_{\mathrm{fr}}=T_0(r_1;b_0).
@@ -443,9 +443,9 @@ Check the two corrections with a one-layer example. Take $`T_j(r;b)=r+0.9b(q_j-r
 
 The separate estimate is $`-0.53772`$ bits. Adding the gate correction $`0.07731`$ and the interaction $`0.13111`$ gives approximately $`-0.32931`$ bits jointly. The identity holds for the specified paths. Replay itself is a local approximation.
 
-### 5.4 From a local window to the entire document
+### 5.4 Interval aggregation for the unigram layer
 
-**Prefix frequencies can change all the way to the end of the document.** Each split of `w` into `a b` in the diagram adds a token to every subsequent prefix. The change in the number of distinct types depends on whether `a` and `b` have already occurred in the original prefix.
+**Prefix length and distinct word count.** In the figure, each split `w → a b` increases the prefix length at later positions by one. The change in the distinct word count depends on the presence of `w`, `a`, and `b` before and after replacement.
 
 ![Two source occurrences and two first occurrences of pieces: the length change rises from one to two, while the type change falls from one through zero to minus one.](assets/perturbation_prefix_settle_en.svg)
 
@@ -483,7 +483,7 @@ The last term accounts for the contribution of each extra type until it ceases t
 
 With prefix sums, each interval sum and each first-occurrence correction take constant work. The whole document also requires scanning, registering pieces, and walking the candidate list `active_pool` for the current token.
 
-#### When the target count changes too
+#### Correction for changes in target frequency
 
 At positions 3 and 5 in the diagram, the inserted `a` and `b` also change the count of the target itself. Write $`\Delta a=\max(c_0+\Delta c-\delta_0,0)-\max(c_0-\delta_0,0)`$, $`\Delta Z=sh`$, and $`d=\Delta U_i`$. To isolate the change in unigram statistics, introduce three dimensionless quantities:
 
@@ -516,13 +516,13 @@ $$
 
 Adding the correction to the linear term recovers the unigram loss difference at fixed global inputs and the original suffix map. If the global chain or cached suffix also changes at that position, its interaction with the unigram layer can still contribute error.
 
-### 5.5 Two numerical floors
+### 5.5 Numerical floors for backoff mass and prediction probability
 
 Cache gates use $`\ln\max(b_{\mathrm{glob}},10^{-12})`$. At $`b_{\mathrm{glob}}\le10^{-12}`$, `query_only` sets the gate-path derivative to zero. The other floor, $`10^{-300}`$, is used when taking the log of a token probability. The two floors apply to backoff mass and predicted probability, respectively.
 
 ## 6. Word classes and the prefix cache
 
-### 6.1 How do word-level changes pass through the class mixture?
+### 6.1 Effect of word counts on class interpolation
 
 Hold class labels, selected higher-order rows, continuous parameters, and this layer's class statistics fixed. Consider a continuation row with positive direct mass. For one target token, write $`R`$ for word-level direct mass, $`\gamma`$ for the original backoff weight, and $`p_{\mathrm{in}}`$ for the shorter-context prediction. Expand the [coarse and fine mixtures](algorithm_en.md#74-class-distributions-and-backoff-weights) in order. The retained word weight $`\omega`$ and the weighted class contribution $`Q_{\mathrm{cls}}`$ are
 
@@ -549,7 +549,7 @@ A quick check: set both class weights to zero. Then $`\omega=E_\tau=D=1`$ and $`
 
 Bottom-level bigram votes can change too. `ClsCellSlot` pools sensitivities for one class and successor pair. `ClsGrpGrad` pools sensitivities to the total and support size of a class. `settle_cls_level` combines changes in votes with these summaries to estimate the cost at other positions.
 
-### 6.2 Which left neighbor changes?
+### 6.2 Changes in left neighbors and corrections to class counts
 
 Consider `w → a b` in `x w y z`. The edited sequence is `x a b y z`. Let $`g`$ denote the class at the relevant granularity:
 
@@ -562,7 +562,7 @@ Consider `w → a b` in `x w y z`. The edited sequence is `x a b y z`. Let $`g`$
 
 More generally, for $`t\ge1`$ in §4.3, the length-$`t`$ suffix $`R_t`$ stays intact while its left neighbor changes. The code saves this layer in `cls_tail[t]` so that it can recompute the row using the class of the final piece.
 
-### 6.3 Enabling both extensions
+### 6.3 Perturbations with both word classes and the prefix cache
 
 In the forward calculation the global chain supplies its adjusted prediction and backoff mass to the prefix cache. For loss derivatives, apply the chain rule in reverse order. The derivative $`w_p`$ from §5.1 measures the effect of global probability; $`s_R,s_g`$ propagate this effect to each row. For the gate path, differentiate $`\ln\gamma'=\ln\gamma-\ln D`$:
 
@@ -577,7 +577,7 @@ $$
 
 ## 7. Execution order and source map
 
-### 7.1 Who updates the cache?
+### 7.1 Update order for the prefix cache
 
 The pseudocode below follows the dependencies in the unbounded-order fast path. Candidates at one position must see the same read-only prefix. Update the cache with the observed token after processing those candidates.
 
@@ -600,11 +600,11 @@ For each effective rule:
     Combine local and global terms; return after minus before in input order
 ```
 
-### 7.2 Where to start reading the source
+### 7.2 Source code index
 
-Search [`_core.cpp`](../any_gram/_core.cpp) for `void delta_bits(` inside `Session`, then follow the branch described in §1.4. Bracketed numbers refer to sections in the source file's opening map.
+The entry point for batch evaluation is `Session::delta_bits` (`void delta_bits(`) in [`_core.cpp`](../any_gram/_core.cpp). Section 1.4 lists the evaluation paths. Bracketed numbers refer to the section map at the beginning of the source file.
 
-| Computation | Section | Symbols to search for |
+| Computation | Source section | Main symbols |
 | :--- | :--- | :--- |
 | Deduplication and dispatch | `[6.9]`, `[7]` | `Batch`, `all_single_splits`, `delta_bits` |
 | Unigram counts and cache | `[6.1]`, `[6.9]` | `Unigram`, `dispatch_unigram_cache_gains` |
@@ -618,11 +618,11 @@ Search [`_core.cpp`](../any_gram/_core.cpp) for `void delta_bits(` inside `Sessi
 | Interval sums on the cache path | `[6.9]` | `scan_corpus_cache`, `CacheDocCand`, `close_interval` |
 | Global effects | `[6.8]` | `accumulate_global_adjoint`, `finalize_gains`, `settle_cls_level` |
 
-### 7.3 Checks on small corpora
+### 7.3 Validation cases and criteria
 
-These cases are suitable for hand calculations or small experiments. See [Testing](../tests/README_en.md) for the coverage of automated tests.
+The following cases isolate individual calculations on small corpora. The [test documentation](../tests/README.md) lists the automated checks.
 
-| Case | What to check |
+| Property | Case and criterion |
 | :--- | :--- |
 | Excluding the only document | Split a token at order one with fixed vocabulary size and verify the uniform prediction of §4.1. |
 | Duplicate documents | Check which pairs survive after removing one copy. Exclusion requires a whole-document match. |
@@ -635,7 +635,7 @@ These cases are suitable for hand calculations or small experiments. See [Testin
 | Changed left neighbor in a class row | In `x w y z`, check the bottom layer for `y` and the higher row for `z` as in §6.2. |
 | Single and batch results differ | Check that the whole batch uses the same path, then compare sparse layout and floating-point reduction effects. |
 
-## 8. Why rule deltas do not simply add up
+## 8. Interactions between replacement rules and pruning error
 
 `delta_bits(rules)` evaluates each edit relative to the same starting corpus. Even with `exact=True` for every rule, multiple edits can affect the same count row. Their individual deltas need not sum to the effect of the whole batch.
 
@@ -663,7 +663,7 @@ In order, the terms measure the gap between estimates and individual refits, int
 
 ## 9. Fast estimates versus refits
 
-**Choose a reference before reading agreement rates.** The fixed-parameter, fixed-structure control checks how closely the approximation tracks count changes. To decide whether a split saves bits after refitting the model, use the refit column.
+The two agreement rates use different references. Holding parameters and class structure fixed isolates the approximation error in estimating the effects of count changes. Agreement with a per-rule refit measures accuracy in predicting the direction of the final loss change.
 
 | Setting | Agreement with fixed parameters | Agreement with refits | False selections / misses vs. refits |
 | :--- | ---: | ---: | ---: |
@@ -680,7 +680,7 @@ Select a split when $`\Delta\lt0`$. A false selection predicts savings that disa
 - Keep splits whose source occurs at least three times and whose replacement consists of 2–16 observed IDs excluding the source. Sort the 29,149 eligible rules by frequency, then source ID. Partition with `np.array_split` into eight groups. Use `np.random.default_rng(42)` to pick six per group without replacement. Selected source frequencies range from 3 to 153 with median 6.5. Sampling selects evaluation rules only. Each rule is evaluated on all 1,500 documents.
 - `fast_bits` and `refit_bits` come from `exact=False` and `exact=True` on the same batch. `fixed_bits` comes from a separate diagnostic: rewrite and rebuild counts for each rule, restore the original continuous parameters and labels, identify selected higher-order rows by the original contexts and classes, clear any cached training loss, and rescore with LOO. This is $`\Delta_{\mathrm{fix}}`$ in §2.2.
 
-### 9.2 Recomputing the results
+### 9.2 Per-rule data and reproduction of results
 
 The [per-rule CSV](assets/perturbation_48.csv) has 192 rows: 48 rules evaluated with four settings. `source_id` and `target_ids` use the local vocabulary of this experiment. The last three columns are total changes in bits across the corpus. Run the following from the project root:
 

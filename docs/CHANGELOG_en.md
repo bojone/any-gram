@@ -4,11 +4,11 @@
 
 ## [0.2.0]
 
-- **Any-order language modeling.** Fit 84 discounts to the unbounded-order document-level leave-one-out loss. The same index supports any query order. `bits()` and `bpb()` can score a sequence of orders. See [Algorithm](algorithm_en.md).
-- **Document-prefix cache and word-class modeling.** `cache=True` uses earlier tokens in the current document. `cls=True` shares statistics among words with similar successors. Enable either or both, and choose which extensions to store with `save()`. See the [Guide](guide_en.md).
-- **Replacement scoring.** `delta_bits()` and `delta_bpb()` evaluate each rule independently. Negative values mean savings. Screen a batch, check a shortlist with `exact=True`, then edit the training corpus with `replace()`. See [Perturbation](perturbation_en.md).
+- **Any-order language modeling.** The base model fits 84 discounts using an unbounded-order, document-level leave-one-out objective. All query orders share one index. `bits()` and `bpb()` support multi-order scoring. See [Algorithm](algorithm_en.md).
+- **Document prefix cache and word-class modeling.** `cache=True` uses statistics from the current document prefix. `cls=True` shares statistics among words with similar successor distributions. The extensions can be enabled separately or together. `save()` accepts a choice of extensions to store. See the [Guide](guide_en.md).
+- **Replacement perturbations.** `delta_bits()` and `delta_bpb()` return the change in total bits and BPB, respectively, for each rule. Negative values indicate lower loss. The API supports batch estimation, verification by refitting with `exact=True`, and corpus edits with `replace()`. See [Replacement perturbations](perturbation_en.md).
 
-**Upgrading from 0.1.3:** Refit and save from the original tokenized corpus. Choose `order` at query time, use `bits()` for total bits, and pass `loo=True` to exclude one whole-document match. See the [API reference](guide_en.md#7-api-reference) for signatures.
+**Upgrading from 0.1.3:** Refit and save the model from the original tokenized corpus. `order` specifies the query order, `bits()` returns total bits, and `loo=True` excludes one matching training document. See the [API reference](guide_en.md#7-api-reference).
 
 ---
 

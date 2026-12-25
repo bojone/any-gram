@@ -2,13 +2,13 @@
 
 # Benchmarks
 
-Two questions guide the choice of query order and extensions. How long does it take to build a model for a collection of documents? Once fitted, which settings save the most bits on new text? The tables separate **one-time fitting costs** from **per-call costs**. A vocabulary pruning experiment then compares two objectives: shorter token sequences and better predictions.
+The benchmarks cover training time, peak memory, model size, held-out bits per byte (BPB), batch perturbation evaluation, and single-threaded inference for any-gram 0.2.0 on word and byte corpora. Fitting times are reported separately for the base model and each extension. Query timings use fitted models. The BytePiece pruning experiment measures token count and prediction loss separately.
 
-[1. Data and metrics](#1-data-and-measurement-protocol) · [2. Build and load](#2-fitting-saving-and-loading) · [3. Held-out scores](#3-query-orders-and-extensions) · [4. Perturbation](#4-batched-splits-speed-and-accuracy) · [5. Pruning](#5-bytepiece-vocabulary-pruning) · [6. Inference](#6-single-thread-prediction-and-generation) · [7. Code](#7-measuring-your-own-corpus) · [Engine comparison](distinction_en.md)
+[1. Data and metrics](#1-evaluation-environment-and-corpus-splits) · [2. Build and load](#2-fitting-saving-and-loading) · [3. Held-out scores](#3-effect-of-query-order-and-extensions-on-prediction) · [4. Perturbation](#4-batched-splits-speed-and-accuracy) · [5. Pruning](#5-bytepiece-vocabulary-pruning) · [6. Inference](#6-single-thread-prediction-and-generation) · [7. Benchmark code](#7-benchmark-code) · [Engine comparison](distinction_en.md)
 
-## 1. Data and measurement protocol
+## 1. Evaluation environment and corpus splits
 
-### 1.1 Which documents are used for fitting?
+### 1.1 Training and held-out sets
 
 The source text combines the 20231101 Chinese and English editions of [Wikimedia Wikipedia](https://huggingface.co/datasets/wikimedia/wikipedia) with code from [CodeParrot Clean](https://huggingface.co/datasets/codeparrot/codeparrot-clean). `300M`, `900M`, and `byte100M` refer to the approximate number of UTF-8 bytes, with splits at document boundaries. Word-level tokens are BytePiece units. In the byte model each token is one byte.
 
@@ -22,7 +22,7 @@ The source text combines the 20231101 Chinese and English editions of [Wikimedia
 - **Byte and pruning evaluations.** `byte100M` uses the first 49,426 training documents. This model and the tokenizers in Section 5 share a separate evaluation set: 6,961 Chinese documents (8,013,733 bytes), 3,685 English documents (8,000,610 bytes), and 853 code documents (8,000,113 bytes), totaling 24,014,456 bytes.
 - **Perturbation accuracy.** Section 4.2 uses a separate set of 1,500 documents, 548,351 tokens, and a vocabulary of 57,188 to allow individual refits for 48 rules.
 
-### 1.2 Reading the tables
+### 1.2 Metrics and timing protocol
 
 - **BPB** is the total number of prediction bits divided by the original byte count. Lower is better. `BPB-inf` uses `order='inf'`. Held-out evaluation uses `loo=False` and starts each document with an empty prefix. Aggregate domains by **original byte count**:
 
@@ -36,7 +36,7 @@ $$
 
 ## 2. Fitting, saving, and loading
 
-### 2.1 How long does training take?
+### 2.1 Fitting costs of the base model and extensions
 
 `fit()` builds the base. The first accesses to `cache_params` and `cls_params` fit the prefix cache and word classes, respectively. Columns marked `+` show **additional time**. If `bits()` is the first call that needs an extension, its time includes fitting that extension.
 
@@ -50,7 +50,7 @@ Each corpus used a fresh process. Construct the model object before timing, then
 
 The `900M` word model has about three times as many tokens as `300M`. Fitting cost also depends on the index and working space. For example, `300M` can retain its position tables within a 256 MiB budget after fitting, while `900M` exceeds this budget. See [Implementation, Section 2.4](implementation_en.md#24-corpus-encoding-and-the-position-index).
 
-### 2.2 How much does verification cost on the same file?
+### 2.2 Model loading and verification time
 
 The full file includes both extensions. Time one `save()` of the full model after fitting, then load that file three times with the defaults and three times with `verify=True` in the same process. Each column reports median elapsed time from calling `load()` to obtaining a usable model. Reads follow the write, so file pages may be in the system cache.
 
@@ -60,9 +60,9 @@ The full file includes both extensions. Time one `save()` of the full model afte
 | `byte100M` | 812.64 MiB | 812.81 MiB | 0.412 s | 25.8 ms | 63.3 ms |
 | `900M` | 1,564.96 MiB | 1,698.52 MiB | 1.149 s | 281.6 ms | 374.4 ms |
 
-`load()` maps large arrays, checks the file structure, and rebuilds derived tables. `verify=True` also scans the file to verify its checksum and additional index constraints. See [Implementation, Section 7](implementation_en.md#7-from-array-sizes-to-measured-bytes-per-token) for the relationship between file size and resident memory.
+`load()` maps large arrays, checks the file structure, and rebuilds derived tables. `verify=True` also scans the file to verify its checksum and additional index constraints. See [Implementation, Section 7](implementation_en.md#7-measured-memory-use-and-file-sizes) for the relationship between file size and resident memory.
 
-## 3. Query orders and extensions
+## 3. Effect of query order and extensions on prediction
 
 For each training set, hold the base and fitted extensions fixed and switch settings on the same evaluation documents. Times cover one unbounded-order evaluation with the extensions prepared. Relative reduction is `1 - BPB / BPB_base`. The two models have different evaluation sets, so compare changes within each table.
 
@@ -90,9 +90,9 @@ Adding word classes to the base saves about 0.119 BPB. Adding them to a model wi
 
 The prefix cache helps most on code, taking BPB from 1.663255 to 1.001901, a 39.76% reduction. Word classes have a much smaller effect. Used alone, they lower overall BPB by about 0.00073 while English BPB rises slightly from 1.815870 to 1.815874. Consider both domain scores and fitting cost when choosing a setting.
 
-### 3.3 Nine orders on the same model
+### 3.3 Held-out BPB by query order
 
-Pass `order=[1, 2, 3, 4, 5, 6, 8, 12, 'inf']` to `bpb()` to obtain one column. Each distinct order gets its own scoring pass over the same fitted model. The horizontal axis spaces the selected orders equally; the right panel zooms in from order four.
+Each column gives the result of `bpb()` on one model with `order=[1, 2, 3, 4, 5, 6, 8, 12, 'inf']`. Orders are equally spaced on the horizontal axis. The right panel shows orders four and above in greater detail.
 
 ![Nine query orders on the 300M word model and ev10k, with a closer view from order four](assets/bpb_order_curves.svg)
 
@@ -112,11 +112,11 @@ At order one, classes do not participate in prediction: `FF` matches `FT`, and `
 
 ## 4. Batched splits: speed and accuracy
 
-Use large corpora for timing and a smaller corpus where individual refits are feasible for accuracy. The left panel reports these two experiments separately. Section 6 covers the single-thread inference results on the right.
+Batch timings use large corpora. The accuracy evaluation uses a smaller corpus that permits a separate refit for every rule. The figure shows the two perturbation experiments on the left and single-threaded inference (§6) on the right.
 
 ![300M split timings, two references for 48 rules, and 900M single-thread inference](assets/perf_perturbation_overview.svg)
 
-### 4.1 How long does a batch of splits take?
+### 4.1 Evaluation time for batches of split rules
 
 Call `delta_bits(rules, order='inf', loo=True, exact=False, ...)`. Each candidate splits a token into multiple existing tokens, independently of the other rules. Timing covers one batch call with the requested extensions already fitted. `K` counts effective splits. Large batches include candidate tokens that occur in the corpus and have a split available.
 
@@ -129,7 +129,7 @@ Call `delta_bits(rules, order='inf', loo=True, exact=False, ...)`. Each candidat
 | `900M` · 96,890 | Time | 27.48 s | — | — | — |
 |  | Peak | 4,479 MiB | — | — | — |
 
-Both `300M` batches share a corpus scan across rules. Only the 60-rule batch satisfies the sparse-buffer condition of at least 4,096 explicit states and $`24K\lt V`$. With the base alone, about 1,583 times as many candidates took about 4.4 times as long. Each `VmHWM` includes earlier fitting in that run. Dashes denote missing measurements. Mixing in merges can change the path for the entire batch; see the [dispatch table](perturbation_en.md#14-how-is-the-algorithm-chosen-for-a-batch).
+Both `300M` batches share a corpus scan across rules. Only the 60-rule batch satisfies the sparse-buffer condition of at least 4,096 explicit states and $`24K\lt V`$. With the base alone, about 1,583 times as many candidates took about 4.4 times as long. Each `VmHWM` includes earlier fitting in that run. Dashes denote missing measurements. Mixing in merges can change the path for the entire batch; see the [dispatch table](perturbation_en.md#14-evaluation-paths-for-rule-batches).
 
 ### 4.2 Fast estimates against two references
 
@@ -154,7 +154,7 @@ For these rules with both extensions enabled, agreement is 100% against the fixe
 
 ## 5. BytePiece vocabulary pruning
 
-If the prefix cache helps prune a vocabulary, must it also be enabled at evaluation time? The **pruning setting** and the **evaluation setting** can be chosen independently. This experiment prunes four times on the same mixed corpus, then evaluates each result four ways.
+The configuration for pruning can be chosen independently of the configuration for scoring the resulting tokenization. The experiment prunes the same mixed corpus under four configurations and evaluates each resulting tokenization under all four prediction settings.
 
 1. **Prune.** Training text totals 24,002,736 bytes and the target vocabulary cap is 16,000. All four runs start with 28,202 entries and use two pruning rounds, choosing splits from perturbation estimates under the specified setting. Timing covers pruning, with evaluation measured separately.
 2. **Evaluate.** Encode the training and evaluation text with each tokenizer, fit a language model on its training stream, and measure held-out BPB-inf for all four settings. The denominator is the same 24,014,456 bytes for each tokenizer.
@@ -188,11 +188,11 @@ One `ntp()` call returns a full vocabulary distribution. `gen()` reuses prefix s
 
 The same 32-token length covers different amounts of raw text under different tokenizations. Different settings can also generate different continuations. For an application benchmark, use representative prefix lengths, vocabulary, and generation lengths.
 
-**How can we check predictions?** Take prefixes of length 0, 1, 2, 4, 8, 16, and 32 from each model's first document under all four settings. Sum each `ntp()` vector and compare the negative log probability of the actual next token with its entry in `bits(..., token_wise=True)`. Across 56 checks, the largest deviation of the sum from 1 was $`3.33\times10^{-16}`$ and the largest absolute cost difference was $`4.44\times10^{-15}`$ bits.
+**Prediction consistency.** For each model, the test uses prefixes of length 0, 1, 2, 4, 8, 16, and 32 from the first document under all four settings. It sums each `ntp()` vector and compares the negative log probability of the observed next token with its entry in `bits(..., token_wise=True)`. Across 56 checks, the largest deviation of the sum from 1 was $`3.33\times10^{-16}`$ and the largest absolute difference in token loss was $`4.44\times10^{-15}`$ bits.
 
-## 7. Measuring your own corpus
+## 7. Benchmark code
 
-This example needs only NumPy and any-gram. Suppose IDs 0, 1, 2, and 3 represent `a`, `b`, `c`, and `ab`. The test document `[3, 2, 3, 0]` encodes `abcaba`: four tokens in six bytes. Splitting `[3] → [0, 1]` preserves the text. Expect four BPB curves of nine values each, timings for one rule and two loading modes, and four sets of inference measurements.
+Requirements: NumPy and any-gram. IDs 0, 1, 2, and 3 represent `a`, `b`, `c`, and `ab`. The test document `[3, 2, 3, 0]` encodes `abcaba` in four tokens and six bytes. The split `[3] → [0, 1]` preserves the original text. The program reports BPB at nine orders for four configurations, the timing for one rule, two load timings, and four sets of inference metrics.
 
 ```python
 from pathlib import Path
@@ -274,10 +274,10 @@ test = [[3, 2, 3, 0]]
 bench(train, test, 6, 4, [([3], [0, 1])], train[0])
 ```
 
-**Read the output.** On this tiny corpus the base scores about 1.288483 BPB at order one, rises to 1.495222 at order two, and falls to 1.258713 at order four. Compare this with Section 3.3 to see how the relationship between order and held-out BPB varies with the corpus.
+**Example results.** The base model scores approximately 1.288483, 1.495222, and 1.258713 BPB at orders one, two, and four. The comparison with §3.3 illustrates the dependence of the order–BPB relationship on the corpus.
 
-For a full measurement:
+**Measurement conditions.**
 
-1. Replace `train` and `test` with your own training and evaluation documents, either as document lists or as pairs of contiguous `uint32` arrays `(flat, lengths)`. Count `n_bytes` on the original evaluation text. Choose a representative token sequence for `prefix`. See the [Guide](guide_en.md) for input formats.
+1. `train` and `test` are the training and held-out corpora, supplied as document lists or pairs of contiguous `uint32` arrays `(flat, lengths)`. `n_bytes` counts the original held-out bytes. `prefix` is a sequence of token IDs. See the [Guide](guide_en.md) for input formats.
 2. Set `threads` to the desired parallelism. Let the shared library compile before launching fresh processes for each `VmHWM` measurement. Timing in this example starts after model construction. `peak_mib()` returns `None` when `/proc/self/status` is unavailable.
 3. The `delta_bits()` example measures the base. To compare other settings, pass the desired `cache` and `cls` flags, fit the required extensions first, and benchmark each batch in a fresh process. Use the [included per-rule data](assets/perturbation_48.csv) to recalculate Section 4.2.

@@ -1,5 +1,5 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="960" height="464" viewBox="0 0 960 464" role="img" aria-labelledby="title desc">
-  <title id="title">两次编辑，何时重建索引？</title>
+  <title id="title">语料编辑与索引重建</title>
   <desc id="desc">fit 和 load 都得到可查询的模型。有效替换暂存新语料，连续编辑复用待建状态，下次需要索引时从原折扣开始重拟合。前缀缓存和词类建模可独立按需拟合。</desc>
   <style>
     text { font-family: "DejaVu Sans", "PingFang SC", "Noto Sans CJK SC", "Microsoft YaHei", sans-serif; fill: #16233b; font-variant-numeric: tabular-nums; }
@@ -48,7 +48,7 @@
     }
   </style>
   <rect x="1" y="1" width="958" height="462" rx="14" class="frame"/>
-  <text x="24" y="37" font-size="20" font-weight="700" text-anchor="start" class="ink">两次编辑，何时重建索引？</text>
+  <text x="24" y="37" font-size="20" font-weight="700" text-anchor="start" class="ink">语料编辑与索引重建</text>
   <text x="936" y="36" font-size="14" font-weight="600" text-anchor="end" class="sub mono">AnyGram  /  Session</text>
   <path d="M24 56H936" class="line"/>
   <rect x="24" y="80" width="151" height="72" rx="9" class="base"/>

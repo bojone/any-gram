@@ -1,5 +1,5 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="960" height="408" viewBox="0 0 960 408" role="img" aria-labelledby="title desc">
-  <title id="title">Three contexts share one state</title>
+  <title id="title">State sharing for contexts with identical end positions</title>
   <desc id="desc">The three contexts end at positions 5, 12, 19 and 26. The raw successor counts are 3 and 1. Continuation counts are 1 and 1 on shorter rows and 2 and 1 on the longest row.</desc>
   <style>
     text { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "DejaVu Sans", Helvetica, Arial, sans-serif; fill: #16233b; }
@@ -44,7 +44,7 @@
     }
   </style>
   <rect x="1" y="1" width="958" height="406" rx="14" class="frame"/>
-  <text x="24" y="36" font-size="21" text-anchor="start" font-weight="700" class="ink">Three contexts share one state</text>
+  <text x="24" y="36" font-size="21" text-anchor="start" font-weight="700" class="ink">State sharing for contexts with identical end positions</text>
   <text x="934" y="34" font-size="14" text-anchor="end" font-weight="600" class="sub">End positions and successors</text>
   <path d="M24 53 H936" stroke-width="1.3" class="line" stroke-linejoin="round" stroke-linecap="round"/>
   <text x="144" y="84" font-size="14" text-anchor="middle" font-weight="600" class="sub">Context</text>

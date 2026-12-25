@@ -1,8 +1,8 @@
 [Home](../README_en.md) · [Guide](../docs/guide_en.md) · [Algorithm](../docs/algorithm_en.md) · [Perturbation](../docs/perturbation_en.md) · [Implementation](../docs/implementation_en.md) · [Benchmarks](../docs/benchmarks_en.md) · [Comparison](../docs/distinction_en.md) · [Changelog](../docs/CHANGELOG_en.md) · **Tests** &nbsp;|&nbsp; [中文](README.md)
 
-# How to check an any-gram model
+# Test suite and validation methods
 
-If a token splits into two, should the training corpus cost more bits or fewer? Start with two short documents and work out the answer by hand. The same example checks the sign and value returned by `delta_bits()`. For next-token prediction, persistence, and concurrency, the sections below explain what to compare and where to look if a check fails.
+The test suite covers scoring, prediction and generation, replacement perturbations, word-class modeling, persistence, input validation, and concurrency. Each section lists test cases, reference calculations, and acceptance criteria. Sections 1 and 6 cover documentation checks and native C++ checks, respectively.
 
 [1. Run the tests](#1-run-the-tests) · [2. Scoring and generation](#2-scoring-and-generation) · [3. Perturbation](#3-perturbation) · [4. Files and classes](#4-files-and-classes) · [5. Interfaces and concurrency](#5-interfaces-and-concurrency) · [6. Native checks](#6-native-checks)
 
@@ -15,7 +15,7 @@ python3 -B -m unittest discover -s tests -v
 python3 -B tests/check_docs.py
 ```
 
-The [unit test file](test_any_gram.py) contains 28 tests in eight classes and generates its inputs locally. Look for `Ran 28 tests` and `OK` in the summary. To focus on one question, pass a class name or `ClassName.method_name` to the script. For example, run just the unigram calculation from Section 3:
+The [unit tests](test_any_gram.py) comprise 28 cases in eight classes. All test data are generated locally. A successful run ends with `Ran 28 tests` and `OK`. The script accepts a class name or `ClassName.method_name`, as in this example for the unigram perturbation case in §3.1:
 
 ```bash
 python3 -B tests/test_any_gram.py TestPerturbation.test_order1_closed_form_analytical_exactness
@@ -23,9 +23,9 @@ python3 -B tests/test_any_gram.py TestPerturbation.test_order1_closed_form_analy
 
 The [documentation checker](check_docs.py) uses just the Python standard library. It checks math markup, relative links, anchors, bilingual file pairs, versions, and internal codenames. It also checks section start lines in the `_core.cpp` header and section numbers cited in the implementation and perturbation chapters. Check example outputs and figure layout separately by running the examples and inspecting the rendered pages.
 
-### Where to look when a test fails
+### Test classes and coverage
 
-| Symptom | Test class | Tests |
+| Coverage | Test class | Cases |
 | :--- | :--- | ---: |
 | Totals, per-token costs, BPB, or document order | `TestScoring` | 5 |
 | Next-token probabilities or sampling | `TestNtpGen` | 2 |
@@ -40,9 +40,9 @@ The **four settings** below mean the base alone, prefix cache only, word classes
 
 ## 2. Scoring and generation
 
-### 2.1 Two ways to obtain the same probability
+### 2.1 Consistency of next-token probabilities and token losses
 
-`ntp(prefix)` returns a full next-token distribution. Append each candidate to the same prefix in turn and use `bits(..., token_wise=True)` to retrieve the cost of the last position. This checks the vector entry by entry. Use `loo=False` so both paths use the full model counts.
+`ntp(prefix)` returns the full next-token distribution. The check appends each candidate to the same prefix and compares the final loss from `bits(..., token_wise=True)` with the negative log probability of that candidate. Both paths use full model counts, with `loo=False` for scoring.
 
 ```python
 import numpy as np
@@ -70,7 +70,7 @@ The full test uses a 220-entry vocabulary and synthetic documents with related g
 
 A separate check uses per-token scores alone. For a fixed 12-token prefix, enumerate all 24 candidates and convert each final cost $`b_w`$ back to probability. For each setting at orders 1, 2, 4, and infinity, the absolute difference between $`\sum_w 2^{-b_w}`$ and 1 must be below $`10^{-12}`$.
 
-### 2.2 From per-token costs to totals
+### 2.2 Token losses and aggregate scores
 
 **`test_bits_train_bits_bpb_ppl_and_multi_order`**
 
@@ -93,7 +93,7 @@ Every document has the form `[0, 1, y]`, so the contexts `[1]` and `[0, 1]` have
 
 Reorder 60 training documents with seeds 101, 202, and 303, then refit with four threads. Relative to the original ordering, maximum absolute differences must be below $`10^{-13}`$, $`10^{-12}`$, and $`10^{-11}`$ for base, cache, and class parameters respectively. Labels must match element by element. On ten evaluation documents the unbounded total for each setting must differ by less than $`10^{-10}`$ bits. Reordering preserves document boundaries and the tokens within each document.
 
-### 2.3 How is sampling tested?
+### 2.3 Generation and sampling checks
 
 **`test_gen_four_quadrants_and_validation`**
 
@@ -103,7 +103,7 @@ For sampling, fix a prefix and draw one token for each of 10,000 seeds per setti
 
 ## 3. Perturbation
 
-### 3.1 Work out a split by hand
+### 3.1 Numerical check of a unigram replacement
 
 Let $`\Delta`$ be the total bits after rewriting minus the total before. Use `docs = [[0, 2], [0, 1]]` and `vocab_size=3`. Split `2` into `0, 1`. At order one with leave-one-out scoring, each document supplies the counts for predicting the other.
 
@@ -126,7 +126,7 @@ The second document contains no `2`, yet the counts used to predict it have chan
 
 Apply each rule to a separately loaded model and compare the change in `train_bits(order=1)` with the batched result. Test both `loo` and both `exact` settings, covering vocabulary expansion, duplicate rules, matches spanning document boundaries, and overlaps. For example, `[0, 0]` occurs four times in a run of five zeros, but `replace()` can make only two left-to-right replacements. Each delta must agree within $`10^{-12}`$ bits.
 
-### 3.2 How are refits and fast estimates checked?
+### 3.2 Validation of refitting and fast estimation
 
 **`test_delta_bits_sign_contract_and_four_quadrants`**
 
@@ -152,18 +152,18 @@ A generator reuses the same pair of arrays for successive rules. Compare its res
 
 **`test_delta_bits_self_containing_dup_and_long_rules`**
 
-Test the unbounded base. A source token on the right or a batch containing a 260-token right side makes the default call fall back to refitting. The maximum absolute difference from `exact=True` must be below $`10^{-10}`$ bits. For splits into two identical tokens, correlation between fast estimates and refits must exceed 0.90. The batch with a 64-token right side is checked for finite values only. See the [dispatch table](../docs/perturbation_en.md#14-how-is-the-algorithm-chosen-for-a-batch).
+Test the unbounded base. A source token on the right or a batch containing a 260-token right side makes the default call fall back to refitting. The maximum absolute difference from `exact=True` must be below $`10^{-10}`$ bits. For splits into two identical tokens, correlation between fast estimates and refits must exceed 0.90. The batch with a 64-token right side is checked for finite values only. See the [dispatch table](../docs/perturbation_en.md#14-evaluation-paths-for-rule-batches).
 
-### 3.3 From unit tests to real corpora
+### 3.3 Corpus-level perturbation checks
 
-After changing the perturbation algorithm, run two additional experiments:
+Corpus-level validation of the perturbation algorithm comprises two independent experiments:
 
 1. **One rule, two references.** Rescore with continuous parameters, class labels, and selected higher-order class rows fixed to assess approximation error. Then refit with `exact=True` to see how changes such as reclustering affect decisions. In the [48-rule experiment](../docs/perturbation_en.md#9-fast-estimates-versus-refits) with both extensions on, fast decisions matched these references in 48 and 23 cases respectively. The [per-rule data](../docs/assets/perturbation_48.csv) allow recalculation.
 2. **One text, several tokenizers.** Prune under different settings and record time and vocabulary size. Encode the same evaluation text with each tokenizer and compare original bytes per token and BPB. See the [pruning comparison](../docs/benchmarks_en.md#5-bytepiece-vocabulary-pruning).
 
 ## 4. Files and classes
 
-### 4.1 What should survive a round trip?
+### 4.1 Consistency across save and load
 
 **`test_query_fits_only_reachable_extensions`**
 
@@ -183,7 +183,7 @@ Give a single successor 254, 255, or 256 distinct left neighbors in the same cla
 
 Enable word classes on a corpus with a 220-entry vocabulary and toggle the prefix cache. Compare `train_bits()`, `bits(docs, loo=True)`, and summed token costs. Reloading must preserve labels and class parameters element by element and give the same scores for the first eight documents. After merging an observed pair, rescore and check that the fitted class parameters change on this input.
 
-### 4.2 Which loading errors are exercised?
+### 4.2 File corruption and load-time validation
 
 **`test_corrupted_agm_files_raise_value_error`**
 
@@ -228,7 +228,7 @@ Run two successive groups of threads against the same model, with three iteratio
 
 **`test_fork_after_pool_warmup_does_not_deadlock`**
 
-The parent fits and scores with four threads before using `fork`. The child fits its own model, scores documents, and evaluates a batch of splits. The parent waits up to 30 seconds. Python 3.12 may emit a `DeprecationWarning` for `fork` in a multithreaded process. For multiprocess applications, each worker can load the model independently; see [resource management](../docs/implementation_en.md#62-which-memory-can-be-shared).
+The parent fits and scores with four threads before using `fork`. The child fits its own model, scores documents, and evaluates a batch of splits. The parent waits up to 30 seconds. Python 3.12 may emit a `DeprecationWarning` for `fork` in a multithreaded process. For multiprocess applications, each worker can load the model independently; see [resource management](../docs/implementation_en.md#62-memory-sharing-and-concurrency-control).
 
 ### 5.3 Compilation and bindings
 
@@ -244,7 +244,7 @@ The three parameter-count functions must return 84, 16, and 24. The test checks 
 
 ## 6. Native checks
 
-This optional C++ exercise uses Linux and the corresponding GCC runtime libraries. Save the program as `smoke.cpp` in the project root. It includes the engine directly, calls the scorer on one model from two threads, joins the worker, checks the delta from Section 3.1, and frees the handle.
+This optional check requires Linux and the corresponding GCC runtime libraries. Save the code as `smoke.cpp` in the project root. It includes the C++ engine directly. Two threads score the same model. After joining them, the program checks the perturbation value from §3.1 and releases the handle.
 
 ```cpp
 #include <cassert>

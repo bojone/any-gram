@@ -2,30 +2,30 @@
 
 # Comparing language model engines
 
-How many times does a phrase occur in a corpus? How probable is the next token? Which of two tokenizers works better? All three questions involve counts, but they call for different outputs and evaluation methods.
+infini-gram, KenLM, and any-gram use corpus statistics but differ in retrieval capabilities, supported query orders, and smoothing. This page outlines their use cases and compares prediction loss, model size, scoring throughput, and load time for any-gram and KenLM using the same corpora, tokenization, and scoring units.
 
-[1. Choosing a tool](#1-start-with-the-task) · [2. Protocol](#2-paired-comparisons) · [3. Scores and sizes](#3-prediction-cost-and-file-size) · [4. Speed and loading](#4-scoring-throughput-and-load-time) · [5. Data and example](#5-from-timings-to-a-working-example) · [CSV](assets/engine_comparison.csv)
+[1. Use cases](#1-engine-capabilities-and-use-cases) · [2. Protocol](#2-experimental-design) · [3. Scores and sizes](#3-prediction-loss-and-model-size) · [4. Speed and loading](#4-scoring-throughput-and-load-time) · [5. Data and example](#5-experimental-data-and-reproducible-examples) · [CSV](assets/engine_comparison.csv)
 
-## 1. Start with the task
+## 1. Engine capabilities and use cases
 
-| Desired output | Starting point | What to measure |
+| Task | Representative engine | Relevant metrics and features |
 | :--- | :--- | :--- |
-| Counts and locations of a passage | [infini-gram](https://infini-gram.io/) | Exact matches, document retrieval, and how much text fits in the index. |
-| Fixed-order language model scores, for example during decoding | [KenLM](https://github.com/kpu/kenlm) | At a chosen order, compare the speed of a `probing` hash table and the file size of a quantized `trie-q8`. |
-| Comparisons of tokenization, order, prefix caching, or word classes | [any-gram](guide_en.md) | Measure bits per byte (BPB) on the same raw text. Fit one base per tokenization, share it across orders, and fit extensions on demand. Use `delta_bits()` to screen vocabulary edits. |
+| Counts and positions of text fragments | [infini-gram](https://infini-gram.io/) | Exact matches, document locations, and corpus size supported by the index. |
+| Fixed-order language model scoring, including ranking decoder candidates | [KenLM](https://github.com/kpu/kenlm) | Query speed of the `probing` hash table and file size of the `trie-q8` quantized trie at a given order. |
+| Evaluation of tokenizations, query orders, prefix caching, and word classes | [any-gram](guide_en.md) | Bits per byte (BPB) on the same source text. All orders share one base model per tokenization. Extensions are fitted on demand. `delta_bits()` screens candidate vocabulary changes. |
 
-### An example: what can follow the longest match?
+### Exact matches and smoothed probabilities
 
 Suppose “every evening I read” is followed only by “books” in the training corpus, while “read” precedes both “books” and “newspapers”.
 
-- **Retrieval.** How often does “every evening I read newspapers” occur? Zero times. For an overlap check, that is the count we want.
-- **Prediction.** How likely is “newspapers” after “every evening I read”? Its relative frequency for the full context is zero. A smoothed model can use evidence from the shorter context “read” to assign it positive probability.
+- **Retrieval.** The exact count of “every evening I read newspapers” is zero. This count is directly applicable to corpus overlap checks.
+- **Prediction.** The relative frequency of “newspapers” after “every evening I read” is zero. A smoothed model can still assign positive probability to “newspapers” using counts for the shorter context “read”.
 
 infini-gram can return an empirical distribution from the longest matching suffix and can be interpolated with another model. With an unsmoothed distribution alone, a single zero probability for an observed token makes theoretical log loss infinite. The BPB, file size, and timing experiments below compare two smoothed models: any-gram and KenLM.
 
-## 2. Paired comparisons
+## 2. Experimental design
 
-### 2.1 Hold the input fixed
+### 2.1 Corpora and tokenization
 
 Each training size uses two left-to-right (L2R) BytePiece 0.9.3 vocabularies on mixed Chinese, English, and code data. Here `k` means a thousand vocabulary entries. Each row is one experiment. Within a row both engines use the same tokenization and document boundaries. Changing the vocabulary requires encoding the training and evaluation documents again and fitting both models.
 
@@ -42,7 +42,7 @@ An **unseen position** contains an ID in the specified vocabulary that did not o
 
 Both `900 MB · 100k` here and `900M` in [Benchmarks](benchmarks_en.md) use roughly 900 MB of training text. Their tokenizations differ: 166,655,405 tokens here versus 162,615,111 there. The experiments here also have their own evaluation sets.
 
-### 2.2 Use separate inputs for scores and timings
+### 2.2 Evaluation sets for prediction loss and throughput
 
 **Prediction cost** uses all evaluation documents. Sum prediction bits for Chinese, English, and code, then divide by the combined UTF-8 byte count. **Throughput** uses a fixed subset: take documents in order from the beginning of each domain until the total first reaches 8,000,000 bytes, keeping the last document in full.
 
@@ -52,18 +52,18 @@ Both `900 MB · 100k` here and `900M` in [Benchmarks](benchmarks_en.md) use roug
 | 300 MB | 300,021,065 | 24,044,079 | 9,564 |
 | 96 MB | 96,012,916 | 24,062,370 | 10,205 |
 
-### 2.3 How each engine scores
+### 2.3 Scoring configurations by engine
 
 - **any-gram 0.2.0**: Fit and save one base per row. Use `bits(..., loo=False)` at orders three, six, and infinity. For `900 MB · 100k`, also save a file containing both extensions to time the three extended configurations. Each document starts with an empty prefix.
 - **KenLM 0.3.0**: Train a fixed-order model with `lmplz --discount_fallback`. Measure order six in every row and order three for `900 MB · 100k`. For each order export both `probing` and `trie-q8` binaries from one ARPA file. The latter uses 8-bit quantization for probabilities and backoff weights, plus an offset array for pointer compression (`-q 8 -b 8 -a 64`). Start each document in the `<s>` state.
 
 Both scores cover only actual document tokens, without a charge for `</s>`. Multiply KenLM's base-10 log probability by $`-1/\log_{10}2`$ to obtain a cost in bits.
 
-## 3. Prediction cost and file size
+## 3. Prediction loss and model size
 
 ### 3.1 BPB on the complete evaluation sets
 
-First compare both engines at order six, with the same limit on context length. Then lift that limit on the same any-gram index. `∞` denotes `order='inf'`. Lower BPB is better.
+The order-six results use the same context length limit. For any-gram, the same index also supports unbounded-order evaluation (`∞`, `order='inf'`). Lower BPB is better.
 
 | Training · vocab | KenLM-6 probing | KenLM-6 trie-q8 | any-gram 3 | any-gram 6 | any-gram ∞ |
 | :--- | ---: | ---: | ---: | ---: | ---: |
@@ -74,11 +74,11 @@ First compare both engines at order six, with the same limit on context length. 
 | 96 MB · 50k | 1.9287 | 1.9285 | 1.9685 | 1.9252 | **1.9206** |
 | 96 MB · 16k | 1.8503 | 1.8503 | 1.9458 | 1.8482 | **1.8388** |
 
-Across the six mixed evaluations, any-gram at order six scores 0.11% to 0.41% lower in BPB than KenLM-6 `probing`; at unbounded order the difference is 0.42% to 1.78%. Domain-level results help interpret these gaps. For `96 MB · 16k`, for example, the order-six scores are 1.8482 versus 1.8503 overall. Chinese alone reverses the ranking: 1.9050 versus 1.9022.
+Across the six mixed evaluations, any-gram scored 0.11% to 0.41% lower BPB than KenLM-6 `probing` at order six and 0.42% to 1.78% lower at unbounded order. The ranking can differ by domain. For `96 MB · 16k`, the order-six scores were 1.8482 and 1.8503 BPB on the mixed set, but 1.9050 and 1.9022 on Chinese.
 
 Changing tokenization also matters. For `900 MB`, the unbounded any-gram base scores 1.6305 BPB with 16k entries and 1.7061 with 100k. The corresponding training streams contain about 239 million and 167 million tokens. To weigh the cost of longer sequences, compare the file sizes below and throughput in Section 4.
 
-### 3.2 How much storage does a model need?
+### 3.2 Model file sizes
 
 A GB here is $`10^9`$ bytes. Each number covers one model file ready for scoring. The any-gram file stores the recoverable training stream, document boundaries, and an index shared across orders. Each KenLM file serves a fixed order-six model. The last two columns divide the base file size by the corresponding KenLM size.
 
@@ -91,11 +91,11 @@ A GB here is $`10^9`$ bytes. Each number covers one model file ready for scoring
 | 96 MB · 50k | 1.539 | 0.304 | **0.197** | 0.65× | 0.13× |
 | 96 MB · 16k | 1.612 | 0.298 | **0.254** | 0.85× | 0.16× |
 
-The any-gram base is smaller than `trie-q8` in five of six rows. The exception is `900 MB · 16k`: 2.397 GB for the base versus 2.148 GB for `trie-q8`. At the same text size, the 100k vocabulary gives a 1.684 GB base. Storage depends on the lengths of the token streams, repeated states, and edges; see [the byte accounting](implementation_en.md#7-from-array-sizes-to-measured-bytes-per-token).
+The any-gram base is smaller than `trie-q8` in five of six rows. The exception is `900 MB · 16k`: 2.397 GB for the base versus 2.148 GB for `trie-q8`. At the same text size, the 100k vocabulary gives a 1.684 GB base. Storage depends on the lengths of the token streams, repeated states, and edges; see [the byte accounting](implementation_en.md#7-measured-memory-use-and-file-sizes).
 
 ## 4. Scoring throughput and load time
 
-### 4.1 What is timed?
+### 4.1 Timing scope and aggregation
 
 Both programs run on Linux x86-64 within the same set of 32 physical cores (`26-41,73-88`). Documents are in memory and the model is open. For each setting, warm up once, time three consecutive passes, and take the median. Divide timed UTF-8 bytes by elapsed seconds and one million to get `MB/s`; substitute actual token count for `M tok/s`.
 
@@ -117,7 +117,7 @@ These rates cover whole-document scoring through those interfaces. See [Benchmar
 
 `probing` has the highest throughput for the three 50k and 100k rows. At 16k, `probing` leads on 96 MB and any-gram leads on 300 MB and 900 MB. For example, the three times for order-six `probing` on `900 MB · 100k` are 71.1, 56.0, and 44.7 ms. The middle value, 56.0 ms, gives 428.6 MB/s. Inspect [the three timings](assets/engine_comparison.csv) when interpreting close results.
 
-### 4.3 What happens when a file is opened?
+### 4.3 Loading modes and initialization time
 
 With 32 threads, any-gram opens the file once, then reports the median of three more opens. The default uses read-only `mmap` for large arrays, checks structure, and rebuilds derived tables. `verify=True` also scans the file for verification. Each KenLM column records one `LoadVirtual` call in the 32-thread scoring process. The default `POPULATE_OR_READ` requests that Linux populate page tables at mapping time where `MAP_POPULATE` is available.
 
@@ -132,9 +132,9 @@ The unit below is milliseconds. The work done on open and the repetition counts 
 | 96 MB · 50k | 47.7 | 8.7 | 2.1 | 8.2 |
 | 96 MB · 16k | 53.5 | 10.6 | 3.0 | 11.5 |
 
-### 4.4 A closer look at 900 MB · 100k
+### 4.4 Configuration comparison on 900 MB with a 100k vocabulary
 
-This suite also includes two order-three KenLM binaries and the any-gram extensions. Bars in the figure are scaled by the maximum within their column. The last three rows share one full file; the labels identify the features used for scoring.
+This experiment also covers two order-three KenLM layouts and the any-gram extensions. Each column is scaled to its own maximum. The last three rows use the same full model file, with labels indicating the features enabled at query time.
 
 ![900 MB, 100k: BPB, file size, load latency, and 1-thread / 32-thread throughput](assets/engine_comparison.svg)
 
@@ -153,15 +153,15 @@ This suite also includes two order-three KenLM binaries and the any-gram extensi
 | ∞ + `cache` | 1.818 | 255.0 (313.6) | 8.18 | 265.1 | 52.06 | 1.3368 |
 | ∞ + `cls` + `cache` | 1.818 | 255.0 (313.6) | 6.04 | 199.0 | 39.08 | **1.2901** |
 
-Read the table against deployment constraints:
+The measurements illustrate the following trade-offs between file size, prediction loss, and throughput:
 
 - **File budget.** With a 2 GB limit, KenLM-3 `trie-q8` at 0.451 GB and the any-gram base and full files at 1.684 and 1.818 GB all fit. Order-six `probing` uses 11.689 GB and scores at 428.6 MB/s on 32 threads.
 - **Prediction cost.** Switching the same any-gram base from order six to unbounded order takes BPB from 1.7166 to 1.7061. Adding both extensions lowers it to 1.2901, a 24.38% reduction from the unbounded base. Throughput on 32 threads drops from 368.2 to 199.0 MB/s.
 - **What to save.** The full file adds 134,472,512 bytes to the base, mostly for class tables. If only the prefix cache is needed, use `lm.save(path, cache=True, cls=False)`. Its parameters occupy 128 bytes, plus directory and alignment overhead in the file.
 
-## 5. From timings to a working example
+## 5. Experimental data and reproducible examples
 
-### 5.1 Recalculate the throughput table
+### 5.1 Reproducing the throughput figures
 
 The [CSV](assets/engine_comparison.csv) has 70 data rows. Each identifies a corpus, vocabulary, engine, layout, order, feature setting, and thread count. `bpb`, `bpb_zh`, `bpb_en`, and `bpb_code` cover the complete evaluation set. `timed_bpb`, `timed_bytes`, `timed_tokens`, and the three durations refer only to the timed documents. `open_ms` and `verified_ms` appear on 32-thread rows. Queries sharing a file repeat the same load measurement. Blanks indicate an unrecorded or inapplicable field.
 
@@ -184,9 +184,9 @@ with open('docs/assets/engine_comparison.csv', encoding='utf-8', newline='') as 
 
 The rates are `428.6`, `221.9`, `352.6`, and `368.2` MB/s, in that order. For any-gram at order six, `timed_bytes` is 24,003,290 and the median time is 0.068068 seconds. This row has a full evaluation BPB of 1.7166 and a timed-subset BPB of 1.6614.
 
-### 5.2 Score the same documents with both engines
+### 5.2 Scoring examples with identical inputs
 
-This small experiment aligns inputs and scoring units. Each token is one byte; KenLM treats the decimal representation of its ID as one word. The denominator is the 27 bytes in the original test text. Run the steps in order in an empty directory.
+Both engines use bytes as tokens. KenLM treats the decimal representation of each byte ID as a word. The denominator for BPB is the length of the original test text, 27 bytes. The steps below run in sequence in the same empty directory.
 
 **Step 1. Prepare the inputs and measure order-three BPB with any-gram.** Each line represents a document. Spaces in the original text also get an ID (32).
 
@@ -258,7 +258,7 @@ g++ -O3 -std=c++17 -DKENLM_MAX_ORDER=6 -I"$KENLM" score.cpp \
 
 On this input, Step 1 gives `0.720473 BPB`, and both layouts in Step 3 give `0.929400 BPB`. With so few examples in some count bins, `lmplz` reports fallback discounts. When using a tokenizer such as BytePiece, keep the **original byte count before tokenization** as the denominator. To benchmark scoring speed, move text parsing and ID mapping outside the timed interval as in Section 4.1.
 
-## 6. Further reading
+## 6. References
 
 - [KenLM](https://aclanthology.org/W11-2123/): data structures for fixed-order queries. SRILM, IRSTLM, MITLM, and OpenGrm NGram also support fixed-order modeling.
 - [infini-gram](https://arxiv.org/abs/2401.17377): estimating next-token probabilities from matches in a large corpus and interpolating with neural language models.

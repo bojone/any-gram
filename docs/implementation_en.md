@@ -1,12 +1,12 @@
 [Home](../README_en.md) · [Guide](guide_en.md) · [Algorithm](algorithm_en.md) · [Perturbation](perturbation_en.md) · **Implementation** · [Benchmarks](benchmarks_en.md) · [Comparison](distinction_en.md) · [Changelog](CHANGELOG_en.md) · [Tests](../tests/README_en.md) &nbsp;|&nbsp; [中文](implementation.md)
 
-# Implementation walkthrough
+# Implementation and storage format
 
-After `replace()`, `total_tokens` can change immediately, yet the next `save()` can take as long as a fit. The explanation lies in the lifetimes of two objects: **the current corpus** and **the index built from it**. We will follow two edits through the code, then account for the bytes in a real `.agm` file.
+The Python interface calls the C++17 core through a C ABI. Each model handle refers to a `Session` that manages the training corpus, index, and fitted parameters. When `replace()` changes the corpus, it updates the token stream and document lengths immediately. The next operation that requires the index triggers a rebuild.
 
-See [Algorithm](algorithm_en.md) for the probabilities and [Perturbation](perturbation_en.md) for estimating the cost of an edit before applying it. For the file format, jump to [Section 5](#5-the-agmle1-v4-file-format).
+[Algorithm](algorithm_en.md) describes the probability model and index. [Replacement perturbations](perturbation_en.md) covers batch rule evaluation. [Section 5](#5-the-agmle1-v4-file-format) specifies the `.agm` header, section directory, and validation rules.
 
-## 1. The lifetime of a model through two edits
+## 1. Model lifecycle and interface layers
 
 ![Fit or load a queryable model. An effective edit leaves a pending corpus until the next operation that needs the index.](assets/architecture_en.svg)
 
@@ -30,12 +30,12 @@ with TemporaryDirectory() as folder:
 
 1. **Fit and query.** `fit()` creates a `FittedState` holding the index and 84 discounts. The first score with `cache=True` also fits the 16 prefix-cache parameters.
 2. **Edit the corpus.** The first replacement merges two occurrences of `0, 1` into `3`. `Session::apply` stores the rewritten stream and document lengths in `PendingWords`, keeps the discounts as a warm start, releases the old index and extensions, and clears the training scores. The next call splits `3` in that new stream. Introducing IDs `4, 5` grows the vocabulary to 6. A miss returns 0; identical sides return the match count. Both preserve an existing index.
-3. **Rebuild and save.** Here `save()` is the first operation to need the new index. `Session::fitted()` rebuilds once for both edits. Only the new base is ready, so the default file contains just the base. To include the prefix cache, change that line to `lm.save(path, cache=True)`.
-4. **Reopen.** `load()` accesses the large arrays through a read-only memory map (`mmap`), rebuilds auxiliary tables, and returns to `FittedState`. To use the model in another process, supply the file and use the same token encoding.
+3. **Rebuilding and saving.** In this example `save()` is the first operation that requires the new index. `Session::fitted()` performs a single rebuild for both edits. At this point only the base model is fitted, so the default file contains only the base. `lm.save(path, cache=True)` also fits and saves the prefix cache parameters.
+4. **Loading.** `load()` accesses large arrays through a read-only memory map (`mmap`) and reconstructs a few derived tables to restore `FittedState`. Other processes can load the same file using the same token encoding.
 
-### 1.1 How does Python call C++?
+### 1.1 Python interface and C bindings
 
-| File | Entry point | Role in the example |
+| File | Entry point | Responsibility |
 | :--- | :--- | :--- |
 | [`__init__.py`](../any_gram/__init__.py) | `AnyGram`, `MAX_VOCAB`, `__version__` | Exports public names, including the vocabulary limit $`2^{23}-1`$. |
 | [`core.py`](../any_gram/core.py) | `AnyGram` | `_pack()` prepares contiguous arrays of token IDs and document lengths. The wrapper validates arguments and manages a native handle. |
@@ -46,29 +46,29 @@ with TemporaryDirectory() as folder:
 
 For unbounded LOO scoring with the base alone or with the prefix cache, `training_pass` can reuse the `for_docs_loo_pb` traversal used during fitting. It reads matching states from the position table when available and computes them in batches otherwise. It evaluates each token at the final parameters and sums the costs by document.
 
-### 1.2 Finding your way around the source
+### 1.2 Source code index
 
-The Section Map at the top of `_core.cpp` lists line numbers. You can also search for the markers and symbols below. The [documentation checker](../tests/check_docs.py) checks the section numbers and line ranges.
+The section map at the top of `_core.cpp` lists the starting line of each section. The [documentation checker](../tests/check_docs.py) verifies section numbers and line numbers.
 
-| Question | Starting points |
+| Component | Source sections and main symbols |
 | :--- | :--- |
-| When does the handle change state? | `[7]` `Session::apply`, `fitted`, `save`, and `ag_*` |
-| How is the corpus indexed? | `[5.11]` `build_model_dispatch` → `[2]` suffix tree and Weiner links → `[5.10]` `repack_hot_nodes` |
-| How is a document excluded? | `[5.4]` `ExclTable`, `Statistics`, `Cursor` → `[5.5]` batch evaluation → `[3]` `Discounts` and solvers |
-| How do the extensions affect scores? | `[4]` prefix cache, `[4b]` class formulas, `[5.1]` `ClsIndex`; fitted in `[5.8]` and `[5.9]`, combined in `[5.6]` |
-| How do prediction and generation work? | `[5.3]` node and edge accessors → `[5.7]` `build_base_plan`, `predict_next_probs`, `generate` |
-| Which rules can be evaluated together? | `[7]` `Session::delta_bits` → `[6]` batched perturbation, with edge lookups in `[5.2]` |
-| Which arrays go into a file? | `[5.10]` `save_model`, `load_from_mmap` → `[1b]` section directory and containers; see `[1]` for memory and threads |
+| Session state | `[7]` `Session::apply`, `fitted`, `save`, and `ag_*` |
+| Index construction | `[5.11]` `build_model_dispatch` → `[2]` suffix tree and Weiner links → `[5.10]` `repack_hot_nodes` |
+| Document exclusion | `[5.4]` `ExclTable`, `Statistics`, `Cursor` → `[5.5]` batch evaluation → `[3]` `Discounts` and solvers |
+| Fitting and scoring with extensions | `[4]` prefix cache, `[4b]` class formulas, `[5.1]` `ClsIndex`; fitted in `[5.8]` and `[5.9]`, combined in `[5.6]` |
+| Next-token prediction and generation | `[5.3]` node and edge accessors → `[5.7]` `build_base_plan`, `predict_next_probs`, `generate` |
+| Batch perturbations | `[7]` `Session::delta_bits` → `[6]` batched perturbation, with edge lookups in `[5.2]` |
+| Persistence | `[5.10]` `save_model`, `load_from_mmap` → `[1b]` section directory and containers; see `[1]` for memory and threads |
 
-## 2. How much space does a context take?
+## 2. Index structures and memory layout
 
 Let $`D`$ be the number of documents, $`N`$ the token count, and $`V`$ the vocabulary size. The index places `SEP = V` between documents and at both ends. A nonempty corpus occupies $`M=N+D+1`$ symbols. For example, `[[0, 1], [2]]` becomes `SEP 0 1 SEP 2 SEP`, with separator positions `0, 3, 5` in `doc_starts`. If every document is empty, a special case sets $`M=0`$ and all starts to zero.
 
-### 2.1 From a state ID to a record
+### 2.1 State IDs and addressing
 
-[Section 3 of Algorithm](algorithm_en.md#3-linear-space-index--telescoping-interval-jumps) shows how strings with identical sets of end positions share a state. Write `S = n_states` (explicit nodes including the root), `H = n_hot`, `P = n_pair2`, and `L = leaf_base = S + P`. The range containing a destination ID `dst` tells us where to look next:
+Strings with identical end-position sets share a state (see [Algorithm §3](algorithm_en.md#3-linear-space-index--telescoping-interval-jumps)). Let `S = n_states` (explicit nodes including the root), `H = n_hot`, `P = n_pair2`, and `L = leaf_base = S + P`. The range containing the destination ID `dst` determines the location of its record.
 
-| ID range | Kind | Bytes per item (32 / 64-bit index) | Lookup |
+| ID range | Type | Bytes per entry (32- / 64-bit index) | Lookup |
 | :--- | :--- | ---: | :--- |
 | `[0, H)` | Hot `FlatNode` | 24 / 64 | Root 0 and repeated states outside the cold segment. An extra sentinel bounds the last edge range. |
 | `[H, S)` | Cold `ColdNode12` | 12 / — | Only for a 32-bit index; read entry `dst - H`. |
@@ -105,7 +105,7 @@ A `0xFFFF` in `len16`, `cstar16`, `b1_16`, or `b2_16` points into the sorted ove
 | `10..7` | 4 | `tot_cs` ($`0 \dots 15`$) | Same as above |
 | `6..4` / `3..1` / `0` | 3 / 3 / 1 | `b1` ($`0 \dots 7`$) / `b2` ($`0 \dots 7`$) / reserved `0` | Same as above |
 
-### 2.3 Does an edge take 5, 6, or 8 bytes?
+### 2.3 Edge table formats and width selection
 
 `EdgeStore` sorts each row by token ID. By default it scans rows of up to 12 edges linearly and uses binary search on longer rows. A single edge can live in the node itself if its label differs from `SEP` and the edge and counts fit. A 32-bit node has only 6 B for an inline edge, too little for `Raw8`.
 
@@ -122,7 +122,7 @@ For example, with $`V=50{,}000`$ and $`B=2^{28}`$, `Pack20_28` takes precedence.
 
 ### 2.4 Corpus encoding and the position index
 
-`CompactSeq` must represent both tokens and `SEP`. For a nonempty corpus with $`V=256`$, the availability of a spare byte determines whether one byte per symbol suffices. The rates below ignore rounding up the last bitmap word.
+`CompactSeq` encodes both ordinary tokens and `SEP`. For $`V=256`$, a nonempty corpus can use one byte per symbol only if an unused byte value is available for the separator. The per-symbol costs below exclude rounding the final bitmap word up to its full width.
 
 | Mode | Backing arrays | Bytes/symbol | Range (incl. `SEP`) | `SEP` handling |
 | ---: | :--- | ---: | :--- | :--- |
@@ -144,18 +144,18 @@ Two additional tables **look up states by position**. `PackedRep` stores represe
 
 If the estimate is at most 256 MiB, the model can retain these tables after fitting. On the unbounded fast LOO path, sparse batches keep existing position tables for reuse. Dense batches release them after the corpus scan to make room for subsequent calculations. See Section 4.2 for layout selection. This budget applies to position lookups; `cache=True` controls the **document-prefix cache**. Position tables stay out of the model file.
 
-## 3. From a corpus to fitted parameters
+## 3. Index construction and parameter fitting
 
-### 3.1 What does `fit()` build?
+### 3.1 Base model construction
 
-Three questions guide a reading of `build_model` in `[5.11]`: Which contexts can share a row? Which successors belong to it? Which working arrays are still needed?
+`build_model` in `[5.11]` constructs the base model in four stages: suffix sorting, shared row construction, forward transition recovery, and parameter fitting.
 
 1. **Find repeated suffixes.** Reverse the stream including separators, turning common suffixes into common prefixes. `parallel_sa_lcp_bwt` sorts the suffixes of this reversed stream, producing the suffix array `sa`, longest common prefix lengths `lcp` for adjacent suffixes, and the symbol preceding each sorted suffix, `bwt`.
 2. **Build shared rows.** `build_suffix_tree` scans `lcp` with a monotone stack to group common prefixes. Adjacent suffixes with different first symbols have `lcp = 0`, allowing parallel work by bucket. For deep trees `build_hld` provides heavy-light decomposition for lowest common ancestor queries.
 3. **Recover forward transitions.** A predecessor in the reversed stream is a successor in the original corpus. `build_weiner_links` first counts degrees and identifies two-occurrence and inline cases, then fills the edge array. Construction arrays such as `sa` can now be freed. `repack_hot_nodes` reorders nodes and remaps references to them.
 4. **Fit and materialize the compact corpus.** During fitting, `DocsCorpusView` reads symbols from the input stream and document boundaries. Only afterwards does `CompactSeq::fill_docs` materialize the model's copy, reducing overlap between construction buffers and the compressed corpus.
 
-### 3.2 Why are some parameters fitted on the first query?
+### 3.2 Base optimization and on-demand fitting of extensions
 
 The base learns $`7\times4\times3=84`$ shared discounts by leaving out one document at a time (LOO). `fit()` produces the table; `order` selects how far to go at query time. There are two ways to compute the base fit:
 
@@ -166,7 +166,7 @@ The base learns $`7\times4\times3=84`$ shared discounts by leaving out one docum
 
 Each extension fits separately on the existing base. Accessing the corresponding attribute or requesting the extension explicitly in `save()` moves this work ahead of the first query.
 
-| Feature | What triggers fitting? | What does the model keep? |
+| Feature | Fitting trigger | Data retained after fitting |
 | :--- | :--- | :--- |
 | Document-prefix cache | `cache=True`, `cache_params` | The 16 parameters learned by `fit_cache`. Each document builds its own counts and compressed prefix tree (`PatriciaTrie`) as it is read. |
 | Word-class modeling | `cls=True`, `cls_params`, `cls_labels` | `fit_cls` counts left neighbors, uses mutual information to form up to 64 coarse classes, then subdivides them into at most 256 fine classes in total. After selecting higher-order rows, it retains labels, count tables, and 24 parameters. |
@@ -175,7 +175,7 @@ Each extension fits separately on the existing base. Accessing the corresponding
 
 ## 4. Queries and batched perturbation
 
-### 4.1 From one target token to the whole vocabulary
+### 4.1 Single-token scoring and full-vocabulary prediction
 
 `bits()` knows the target at each position and needs only its probability. `ntp()` returns $`V`$ probabilities. Both start at the state matched by `Cursor`, but the latter can compute backoff coefficients once for all candidates.
 
@@ -187,11 +187,11 @@ At the top layer of a finite-order query, `raw_buckets` reads the raw count buck
 
 `gen()` reuses the cursor, history, and probability buffer within one native call, computing a full distribution at each step. With `temperature=0` it chooses the maximum probability, breaking ties by smallest ID. Positive temperatures sample in proportion to $`p^{1/T}`$; for non-unit temperatures the implementation rescales by the maximum first. On reaching `eos_token`, the returned sequence includes that token.
 
-### 4.2 How do candidate rules share work?
+### 4.2 Shared computation in batch perturbation evaluation
 
 `delta_bits()` packs the left and right sides of each rule in input order into a contiguous token buffer and a table of offsets. For example, `[([3], [1, 2]), ([4], [2, 1])]` gives `ids = [3, 1, 2, 4, 2, 1]` and `offsets = [0, 1, 3, 4, 6]`. The C++ `Rule` borrows these spans for the duration of the call. `Batch` deduplicates rules and records where to write each result. For eligible splits, `CandidateIndex` refers directly to the replacement spans.
 
-`PerturbTurboEngine<IdxT, Ext>` specializes the base path and the path with extensions. `Ext=false` removes extension branches at compile time via `if constexpr`. `Ext=true` handles the prefix cache, word classes, or both. The unbounded fast path uses sparse storage when `n_states >= 4096` and $`24K\lt V`$, where $`K`$ counts distinct effective rules. Order-one scoring uses `Unigram::gain` without caching and `dispatch_unigram_cache_gains` for eligible splits with caching. See the [dispatch table](perturbation_en.md#14-how-is-the-algorithm-chosen-for-a-batch).
+`PerturbTurboEngine<IdxT, Ext>` specializes the base path and the path with extensions. `Ext=false` removes extension branches at compile time via `if constexpr`. `Ext=true` handles the prefix cache, word classes, or both. The unbounded fast path uses sparse storage when `n_states >= 4096` and $`24K\lt V`$, where $`K`$ counts distinct effective rules. Order-one scoring uses `Unigram::gain` without caching and `dispatch_unigram_cache_gains` for eligible splits with caching. See the [dispatch table](perturbation_en.md#14-evaluation-paths-for-rule-batches).
 
 For refits, the thread pool parallelizes one level at a time. If few rules can run concurrently and each rebuild is large, the engine processes rules in sequence and gives each rebuild the whole pool. Other batches can distribute rules across threads. Every rule starts from the same original corpus.
 
@@ -278,19 +278,19 @@ Each `SectionEntry` holds `tag` and `elem_bytes` (two `uint32_t` fields), then `
 | | `1` | `kSecClsBotFSmall` `(3,12)`, `kSecClsBotFLarge` `(3,13)` | `u8`, `u32` | 256-class bottom `ByteTable<uint32_t>` (with a fine layer) |
 | | `1` | `kSecClsLv256{Ids,States,Rows,SlotsSmall,SlotsLarge,Pool}` `(3,14..19)` | `IdxT`/`State256`/`ClsTotals`/`u8`/`IdxT`/`u32` | 256-class active states, 256-bit masks, row totals, slot codes & pool (with a fine layer) |
 
-**Why do some files have fewer sections?** Group 0 includes overflow and high-bit arrays as needed. Group 1 appears only with cold nodes. Group 2 holds just $`16\times 8=128`$ B of weights. Document-specific prefix statistics are built at query time. Group 3 starts with `meta`: `mode, enabled, has_fine, coarse_shift, groups_c, groups_f`, followed by two reserved words. With `enabled` false only metadata and parameters are written; with coarse rows but no fine layer, IDs 12–19 are omitted. The public switch for word classes is the boolean `cls`.
+**Optional sections.** Group 0 includes overflow and high-bit arrays as needed. Group 1 appears only with cold nodes. Group 2 holds just $`16\times 8=128`$ B of weights. Document-specific prefix statistics are built at query time. Group 3 starts with `meta`: `mode, enabled, has_fine, coarse_shift, groups_c, groups_f`, followed by two reserved words. With `enabled` false only metadata and parameters are written; with coarse rows but no fine layer, IDs 12–19 are omitted. The public switch for word classes is the boolean `cls`.
 
 `ByteTable` stores values below 255 directly in `small`. A value of `small[i] == 255` redirects the lookup to `large[escaped.rank(i)]`, where `rank(i)` counts markers before `i`. For example, `[8, 300, 255]` becomes `small = [8, 255, 255]` and `large = [300, 255]`. Loading rebuilds the rank index from `small`.
 
 `build_cls_bottom` assigns work by coarse class. Each fine class belongs to one coarse class, so the same worker can update both levels while visiting successors. Once a count reaches 255, a temporary table records only the excess. The full counts then go into `large` in marker order. Both fitting and loading call `summarize_bottom` to sum the bytes and count nonzero entries in each row, then correct the markers using the corresponding range of `large`.
 
-### 5.4 Writing and checking a file
+### 5.4 Model serialization and validation on load
 
 1. **Write.** `write_sections_parallel` sets the file length with `ftruncate` and divides the data into 32 MiB chunks for up to 16 `pwrite` workers. On Linux it schedules writeback in 128 MiB windows. Python completes the write in a temporary directory under the destination directory, then atomically replaces the target with `Path.replace()`.
 2. **Default load.** `load_model_dispatch` checks magic, version, widths, dimensions, and parameters. `load_from_mmap` checks section order, boundaries, array lengths, document separators, node edge ranges, inline destinations, suffix links, and class tables. For example, each non-root node must satisfy `len(link(v)) < len(v)`, ruling out suffix-link cycles.
 3. **`verify=True`.** This additionally requires a matching checksum and checks edge ordering and values in each row, every `Pair2` coordinate, and the range of corpus symbols. `hash_agmle_parallel` divides everything after the header, including the directory and padding, into 1 MiB blocks. It computes `xxHash64` with the block index, then combines the block digests with the header whose `checksum` field is zeroed. The result goes at header offset 768. Use verification to detect corruption and obtain model files from trusted sources.
 
-### 5.5 Check the file size yourself
+### 5.5 File size calculation and verification example
 
 Let $`A(x)=64\lceil x/64\rceil`$. For $`n`$ entries, let section $`i`$ have element width $`w_i`$ and count $`c_i`$. Each section is padded separately, including the last one. An empty section occupies 0 B and can share its offset with the next. Thus
 
@@ -337,7 +337,7 @@ with TemporaryDirectory() as folder:
 
 ## 6. Runtime and resource management
 
-### 6.1 When do I need a compiler?
+### 6.1 Compilation and shared library loading
 
 On the first `AnyGram()` or `AnyGram.load()` call, `_verified_library()` requests the shared library and checks the base, prefix-cache, and word-class parameter counts `84 / 16 / 24`. For compiler or directory permission problems, follow this search order:
 
@@ -347,17 +347,17 @@ On the first `AnyGram()` or `AnyGram.load()` call, `_verified_library()` request
 
 `_binding.py` binds 16 `ag_*` functions. In 12 of them `checked()` catches `std::exception` and returns a message held in a thread-local string. Python's `errcheck` raises `ValueError`. The remaining four are `ag_free` and the three `ag_num_*_params` functions.
 
-### 6.2 Which memory can be shared?
+### 6.2 Memory sharing and concurrency control
 
 - **Input and model.** Contiguous `uint32` and nonnegative `int32` arrays can reuse their buffers. Lists, strided arrays, or type conversions may need additional storage. `MappedVec` owns arrays during training and can refer directly to mapped sections on load. `BigAlloc` uses anonymous `mmap` for allocations of at least 1 MiB. Tree building and repacking can release consumed pages incrementally.
 - **One process.** An `RLock` serializes native calls on the same Python instance. Each call can use a thread pool internally. Exiting a `with` block or calling `free()` releases the handle and its mappings. `weakref.finalize` provides cleanup on garbage collection.
 - **Multiple processes.** Have each worker `load()` the same file so the OS can share read-only file pages. Derived arrays and query workspaces still take space per process. The `pthread_atfork` child callback registered by `PoolHolder` clears the thread pool pointer and `in_pool` flag, allowing a fresh pool on demand. Let active model calls finish before forking.
 
-## 7. From array sizes to measured bytes per token
+## 7. Measured memory use and file sizes
 
 ![Core arrays in the 900M word model, the file header, and alignment of sections](assets/storage_memory_layout_en.svg)
 
-### 7.1 How do core array sizes compare with the base file?
+### 7.1 Core arrays and base model files
 
 Consider the two word corpora in [Benchmarks](benchmarks_en.md). `300M` and `900M` refer to the amount of source text. Both have a vocabulary of 97,541 and use a 32-bit index, `Pack20_28` edges, and a Mode 3 corpus. Start with the counts:
 
@@ -388,7 +388,7 @@ For `900M`, edges account for 50.4%: `6E + 2` is exactly 828,032,990 B. The arra
 
 The total covers only the arrays listed. For example, retaining the position tables in Section 2.4 after fitting `300M` takes another 161.89 MiB. During loading, extension fitting, and perturbation, resident memory also varies with pages touched and workspace allocations.
 
-### 7.2 Comparing file size and peak memory during fitting
+### 7.2 Storage overhead and peak memory during fitting
 
 Parentheses give bytes divided by the training token count $`N`$. Full files use `save(path, cache=True, cls=True)`. Fitting peaks are process high-water marks (`VmHWM`) from the 16-thread benchmark, including input and temporary allocations.
 

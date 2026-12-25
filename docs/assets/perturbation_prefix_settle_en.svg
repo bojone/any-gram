@@ -1,5 +1,5 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="960" height="466" viewBox="0 0 960 466" role="img" aria-labelledby="title desc">
-  <title id="title">04 · How a split changes prefix counts</title>
+  <title id="title">04 · Effect of a split on prefix counts</title>
   <desc id="desc">Split w into a b in w x w a y b z. After the second w, the length difference stays at two. The distinct-count difference drops to zero after a and to minus one after b.</desc>
   <style>
     text { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "DejaVu Sans", Helvetica, Arial, sans-serif; fill: #16233b; font-variant-numeric: tabular-nums; }
@@ -50,7 +50,7 @@
   <rect x="1" y="1" width="958" height="464" rx="14" class="frame"/>
   <rect x="24" y="16" width="42" height="30" rx="8" class="vb"/>
   <text x="45" y="37" font-size="16" class="vi" text-anchor="middle" font-weight="700">04</text>
-  <text x="80" y="38" font-size="20" class="ink" text-anchor="start" font-weight="700">How a split changes prefix counts</text>
+  <text x="80" y="38" font-size="20" class="ink" text-anchor="start" font-weight="700">Effect of a split on prefix counts</text>
   <text x="933" y="37" font-size="17" class="sub mono" text-anchor="end" font-weight="600">w → a b</text>
   <path d="M24 57H936" class="line" stroke-width="1.2"/>
   <text x="24" y="84" font-size="14" class="sub" text-anchor="start" font-weight="500">Each column counts tokens strictly before the position.</text>
