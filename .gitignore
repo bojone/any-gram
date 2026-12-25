@@ -1,8 +1,14 @@
 __pycache__/
 *.py[cod]
 *.so
+*.so.lock
 *.pyd
+*.dylib
+.ag_probe_*
+.pytest_cache/
+.eggs/
+*.egg-info/
+*.whl
 build/
 dist/
-*.egg-info/
 *.agm

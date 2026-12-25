@@ -1,106 +1,146 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="960" height="445" viewBox="0 0 960 445" role="img" aria-labelledby="title desc">
-  <title id="title">拆词后，后缀在哪一层？</title>
-  <desc id="desc">原长度 0、1 保留，2、3 各加 2。w r 提供了两条新桥行的后继。四阶截到深度 3。</desc>
+<svg xmlns="http://www.w3.org/2000/svg" width="960" height="450" viewBox="0 0 960 450" role="img" aria-labelledby="title desc">
+  <title id="title">02 · 无穷阶拆分的右端回退桥</title>
+  <desc id="desc">在 h w r 之后预测同一个词时，w 拆成 a b c，增加 c r 和 b c r 两个后缀。含 w 的上文向更长处平移两层。</desc>
   <style>
-    text { font-family: "DejaVu Sans", "PingFang SC", "Microsoft YaHei", "Noto Sans CJK SC", "Noto Sans SC", sans-serif; fill: #16233b; }
-    .mono { font-family: "DejaVu Sans Mono", Consolas, monospace; }
-    .frame { fill: #fff; stroke: #d6dee9; }
-    .line { stroke: #d6dee9; }
+    text { font-family: "DejaVu Sans", "PingFang SC", "Noto Sans CJK SC", "Microsoft YaHei", sans-serif; fill: #16233b; font-variant-numeric: tabular-nums; }
+    .mono { font-family: "DejaVu Sans Mono", "SFMono-Regular", Consolas, monospace; }
+    .frame { fill: #ffffff; stroke: #d6dee9; }
+    .line { fill: none; stroke: #d6dee9; }
     .sub { fill: #53647b; }
     .ink { fill: #16233b; }
     .base { fill: #f4f7fb; stroke: #d6dee9; }
+    .card { fill: #ffffff; stroke: #d6dee9; }
     .vi { fill: #6136bd; }
     .vb { fill: #f3efff; stroke: #d1c0ff; }
-    .vl { stroke: #8155d7; }
+    .vl { fill: none; stroke: #8155d7; }
+    .bl { fill: #2556a8; }
+    .bb { fill: #edf4ff; stroke: #b7d0f3; }
+    .bll { fill: none; stroke: #3b6ec5; }
     .te { fill: #066f65; }
     .tb { fill: #e6f8f3; stroke: #a3dfd1; }
-    .tl { stroke: #118c7d; }
+    .tl { fill: none; stroke: #118c7d; }
     .am { fill: #a44c08; }
     .ab { fill: #fff5df; stroke: #f3d298; }
-    .al { stroke: #c4731d; }
+    .al { fill: none; stroke: #c4731d; }
+    .arrow { fill: none; stroke: #7187a1; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; }
+    .tip { fill: #7187a1; }
     @media (prefers-color-scheme: dark) {
       text, .ink { fill: #edf2fc; }
       .frame { fill: #151c29; stroke: #354158; }
       .line { stroke: #37475f; }
       .sub { fill: #b5c3d9; }
       .base { fill: #212b3d; stroke: #40516b; }
+      .card { fill: #151c29; stroke: #37475f; }
       .vi { fill: #d2baff; }
       .vb { fill: #31274c; stroke: #60478d; }
       .vl { stroke: #b291ff; }
+      .bl { fill: #92c0ff; }
+      .bb { fill: #1c3554; stroke: #416186; }
+      .bll { stroke: #73a9ff; }
       .te { fill: #80e7d6; }
       .tb { fill: #143639; stroke: #28635b; }
       .tl { stroke: #51cbbb; }
       .am { fill: #ffc983; }
       .ab { fill: #392d20; stroke: #755428; }
       .al { stroke: #ebb368; }
+      .arrow { stroke: #90a6c0; }
+      .tip { fill: #90a6c0; }
     }
   </style>
-  <rect x="1" y="1" width="958" height="443" rx="14" class="frame"/>
-  <rect x="24" y="17" width="42" height="30" rx="8" class="vb"/>
-  <text x="45" y="37.4" font-size="16" font-weight="700" text-anchor="middle" class="vi">02</text>
-  <text x="82" y="39.5" font-size="22" font-weight="700" text-anchor="start" class="ink">拆词后，后缀在哪一层？</text>
-  <text x="932" y="37.8" font-size="17" font-weight="500" text-anchor="end" class="sub mono">w → a b c  ·  t = 1, s = 2</text>
-  <path d="M 24 63 H 936" fill="none" stroke-width="1" stroke-linecap="round" stroke-linejoin="round" class="line"/>
-  <text x="104" y="96.4" font-size="16" font-weight="600" text-anchor="middle" class="sub">原深度</text>
-  <text x="247" y="96.4" font-size="16" font-weight="600" text-anchor="middle" class="sub">原后缀</text>
-  <text x="534" y="96.4" font-size="16" font-weight="600" text-anchor="middle" class="sub">新深度</text>
-  <text x="676" y="96.4" font-size="16" font-weight="600" text-anchor="middle" class="sub">新后缀</text>
-  <text x="855" y="96.4" font-size="16" font-weight="600" text-anchor="middle" class="sub">计算</text>
-  <text x="104" y="137.1" font-size="18" font-weight="600" text-anchor="middle" class="sub mono">0</text>
-  <rect x="165" y="113" width="164" height="36" rx="8" class="base"/>
-  <text x="247" y="137.8" font-size="20" font-weight="700" text-anchor="middle" class="ink mono">∅</text>
-  <text x="104" y="187.1" font-size="18" font-weight="600" text-anchor="middle" class="sub mono">1</text>
-  <rect x="165" y="163" width="164" height="36" rx="8" class="base"/>
-  <text x="247" y="187.8" font-size="20" font-weight="700" text-anchor="middle" class="ink mono">r</text>
-  <text x="104" y="237.1" font-size="18" font-weight="600" text-anchor="middle" class="sub mono">2</text>
-  <rect x="165" y="213" width="164" height="36" rx="8" class="base"/>
-  <text x="247" y="237.8" font-size="20" font-weight="700" text-anchor="middle" class="ink mono">w r</text>
-  <text x="104" y="287.1" font-size="18" font-weight="600" text-anchor="middle" class="sub mono">3</text>
-  <rect x="165" y="263" width="164" height="36" rx="8" class="base"/>
-  <text x="247" y="287.8" font-size="20" font-weight="700" text-anchor="middle" class="ink mono">h w r</text>
-  <text x="534" y="137.1" font-size="18" font-weight="600" text-anchor="middle" class="te mono">0</text>
-  <rect x="586" y="113" width="180" height="36" rx="8" class="tb"/>
-  <text x="676" y="137.8" font-size="20" font-weight="700" text-anchor="middle" class="te mono">∅</text>
-  <text x="855" y="136.8" font-size="17" font-weight="600" text-anchor="middle" class="te">保留</text>
-  <text x="534" y="187.1" font-size="18" font-weight="600" text-anchor="middle" class="te mono">1</text>
-  <rect x="586" y="163" width="180" height="36" rx="8" class="tb"/>
-  <text x="676" y="187.8" font-size="20" font-weight="700" text-anchor="middle" class="te mono">r</text>
-  <text x="855" y="186.8" font-size="17" font-weight="600" text-anchor="middle" class="te">保留</text>
-  <text x="534" y="237.1" font-size="18" font-weight="600" text-anchor="middle" class="am mono">2</text>
-  <rect x="586" y="213" width="180" height="36" rx="8" class="ab"/>
-  <text x="676" y="237.8" font-size="20" font-weight="700" text-anchor="middle" class="am mono">c r</text>
-  <text x="855" y="236.8" font-size="17" font-weight="600" text-anchor="middle" class="am">插入</text>
-  <text x="534" y="287.1" font-size="18" font-weight="600" text-anchor="middle" class="am mono">3</text>
-  <rect x="586" y="263" width="180" height="36" rx="8" class="ab"/>
-  <text x="676" y="287.8" font-size="20" font-weight="700" text-anchor="middle" class="am mono">b c r</text>
-  <text x="855" y="286.8" font-size="17" font-weight="600" text-anchor="middle" class="am">插入 · 四阶顶层</text>
-  <text x="534" y="363.1" font-size="18" font-weight="600" text-anchor="middle" class="vi mono">4</text>
-  <rect x="586" y="339" width="180" height="36" rx="8" class="vb"/>
-  <text x="676" y="363.8" font-size="20" font-weight="700" text-anchor="middle" class="vi mono">a b c r</text>
-  <text x="855" y="362.8" font-size="17" font-weight="600" text-anchor="middle" class="vi">深度 +2</text>
-  <text x="534" y="413.1" font-size="18" font-weight="600" text-anchor="middle" class="vi mono">5</text>
-  <rect x="586" y="389" width="180" height="36" rx="8" class="vb"/>
-  <text x="676" y="413.8" font-size="20" font-weight="700" text-anchor="middle" class="vi mono">h a b c r</text>
-  <text x="855" y="412.8" font-size="17" font-weight="600" text-anchor="middle" class="vi">深度 +2</text>
-  <path d="M 334 131 H 501" fill="none" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="tl"/>
-  <path d="M 501 131 l -7 -5 m 7 5 l -7 5" fill="none" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round" class="tl"/>
-  <path d="M 334 181 H 501" fill="none" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="tl"/>
-  <path d="M 501 181 l -7 -5 m 7 5 l -7 5" fill="none" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round" class="tl"/>
-  <path d="M 334 231 C 409 231 426 357 501 357" fill="none" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" class="vl"/>
-  <path d="M 501 357 l -7 -5 m 7 5 l -7 5" fill="none" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round" class="vl"/>
-  <path d="M 334 281 C 409 281 426 407 501 407" fill="none" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" class="vl"/>
-  <path d="M 501 407 l -7 -5 m 7 5 l -7 5" fill="none" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round" class="vl"/>
-  <path d="M 334 231 H 501" fill="none" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" class="al" stroke-dasharray="5 5"/>
-  <path d="M 501 231 l -7 -5 m 7 5 l -7 5" fill="none" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round" class="al"/>
-  <path d="M 374 231 C 420 231 438 281 501 281" fill="none" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" class="al" stroke-dasharray="5 5"/>
-  <path d="M 501 281 l -7 -5 m 7 5 l -7 5" fill="none" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round" class="al"/>
-  <path d="M 496 319 H 617 M 776 319 H 934" fill="none" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" class="line" stroke-dasharray="6 5"/>
-  <text x="697" y="323.4" font-size="16" font-weight="600" text-anchor="middle" class="sub">四阶截断线</text>
-  <rect x="30" y="336" width="289" height="87" rx="10" class="base"/>
-  <path d="M 48 364 H 85" fill="none" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" class="al" stroke-dasharray="5 5"/>
-  <path d="M 85 364 l -7 -5 m 7 5 l -7 5" fill="none" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round" class="al"/>
-  <text x="100" y="369.8" font-size="17" font-weight="600" text-anchor="start" class="am">从 w r 注入后继</text>
-  <path d="M 48 394 H 85" fill="none" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" class="vl"/>
-  <path d="M 85 394 l -7 -5 m 7 5 l -7 5" fill="none" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round" class="vl"/>
-  <text x="100" y="399.8" font-size="17" font-weight="600" text-anchor="start" class="vi">原后缀随整词移动</text>
+  <rect x="1" y="1" width="958" height="448" rx="14" class="frame"/>
+  <rect x="24" y="16" width="42" height="30" rx="8" class="vb"/>
+  <text x="45" y="36.5" font-size="16" font-weight="700" text-anchor="middle" class="vi">02</text>
+  <text x="80" y="38" font-size="20" font-weight="700" class="ink">拆分后多出的两层上文</text>
+  <text x="934" y="37" font-size="15.5" font-weight="500" text-anchor="end" class="sub mono">w → a b c  ·  t = 1, s = 2</text>
+  <path d="M24 60H936" class="line"/>
+
+  <text x="78" y="92" font-size="14" font-weight="600" text-anchor="middle" class="sub">原深度</text>
+  <text x="216" y="92" font-size="14" font-weight="600" text-anchor="middle" class="sub">原后缀</text>
+  <text x="536" y="92" font-size="14" font-weight="600" text-anchor="middle" class="sub">新深度</text>
+  <text x="674" y="92" font-size="14" font-weight="600" text-anchor="middle" class="sub">新后缀</text>
+  <text x="854" y="92" font-size="14" font-weight="600" text-anchor="middle" class="sub">操作</text>
+
+  <!-- Old column -->
+  <text x="78" y="131" font-size="17" font-weight="600" text-anchor="middle" class="sub mono">0</text>
+  <rect x="134" y="108" width="164" height="34" rx="8" class="base"/>
+  <text x="216" y="131" font-size="19" font-weight="700" text-anchor="middle" class="ink mono">∅</text>
+
+  <text x="78" y="179" font-size="17" font-weight="600" text-anchor="middle" class="sub mono">1</text>
+  <rect x="134" y="156" width="164" height="34" rx="8" class="base"/>
+  <text x="216" y="179" font-size="19" font-weight="700" text-anchor="middle" class="ink mono">r</text>
+
+  <text x="78" y="227" font-size="17" font-weight="600" text-anchor="middle" class="sub mono">2</text>
+  <rect x="134" y="204" width="164" height="34" rx="8" class="base"/>
+  <text x="216" y="227" font-size="19" font-weight="700" text-anchor="middle" class="ink mono">w r</text>
+
+  <text x="78" y="275" font-size="17" font-weight="600" text-anchor="middle" class="sub mono">3</text>
+  <rect x="134" y="252" width="164" height="34" rx="8" class="base"/>
+  <text x="216" y="275" font-size="19" font-weight="700" text-anchor="middle" class="ink mono">h w r</text>
+
+  <!-- New column -->
+  <text x="536" y="131" font-size="17" font-weight="600" text-anchor="middle" class="te mono">0</text>
+  <rect x="584" y="108" width="180" height="34" rx="8" class="tb"/>
+  <text x="674" y="131" font-size="19" font-weight="700" text-anchor="middle" class="te mono">∅</text>
+  <text x="854" y="131" font-size="15" font-weight="600" text-anchor="middle" class="te">保留</text>
+
+  <text x="536" y="179" font-size="17" font-weight="600" text-anchor="middle" class="te mono">1</text>
+  <rect x="584" y="156" width="180" height="34" rx="8" class="tb"/>
+  <text x="674" y="179" font-size="19" font-weight="700" text-anchor="middle" class="te mono">r</text>
+  <text x="854" y="179" font-size="15" font-weight="600" text-anchor="middle" class="te">保留</text>
+
+  <text x="536" y="227" font-size="17" font-weight="600" text-anchor="middle" class="am mono">2</text>
+  <rect x="584" y="204" width="180" height="34" rx="8" class="ab"/>
+  <text x="674" y="227" font-size="19" font-weight="700" text-anchor="middle" class="am mono">c r</text>
+  <text x="854" y="227" font-size="15" font-weight="600" text-anchor="middle" class="am">插入桥层</text>
+
+  <text x="536" y="275" font-size="17" font-weight="600" text-anchor="middle" class="am mono">3</text>
+  <rect x="584" y="252" width="180" height="34" rx="8" class="ab"/>
+  <text x="674" y="275" font-size="19" font-weight="700" text-anchor="middle" class="am mono">b c r</text>
+  <text x="854" y="275" font-size="14.5" font-weight="600" text-anchor="middle" class="am">插入桥层</text>
+
+  <!-- End of the inserted span -->
+  <path d="M506 310H612 M764 310H934" stroke-width="1.6" stroke-dasharray="6 5" class="line"/>
+  <text x="688" y="315" font-size="14" font-weight="600" text-anchor="middle" class="sub">原上文平移</text>
+
+  <text x="536" y="357" font-size="17" font-weight="600" text-anchor="middle" class="vi mono">4</text>
+  <rect x="584" y="334" width="180" height="34" rx="8" class="vb"/>
+  <text x="674" y="357" font-size="19" font-weight="700" text-anchor="middle" class="vi mono">a b c r</text>
+  <text x="854" y="357" font-size="15" font-weight="600" text-anchor="middle" class="vi">平移 +2</text>
+
+  <text x="536" y="407" font-size="17" font-weight="600" text-anchor="middle" class="vi mono">5</text>
+  <rect x="584" y="384" width="180" height="34" rx="8" class="vb"/>
+  <text x="674" y="407" font-size="19" font-weight="700" text-anchor="middle" class="vi mono">h a b c r</text>
+  <text x="854" y="407" font-size="15" font-weight="600" text-anchor="middle" class="vi">平移 +2</text>
+
+  <!-- Mapping arrows (routed cleanly right of legend box x<=386) -->
+  <path d="M304 125H504" stroke-width="2" class="tl"/>
+  <path d="M504 125 l-7 -5 m7 5 l-7 5" stroke-width="2.2" class="tl"/>
+  <path d="M304 173H504" stroke-width="2" class="tl"/>
+  <path d="M504 173 l-7 -5 m7 5 l-7 5" stroke-width="2.2" class="tl"/>
+
+  <!-- Shift +2 curves: clear x=386 before dropping below y=308 -->
+  <path d="M304 221 C416 221 414 351 504 351" stroke-width="2.4" class="vl"/>
+  <path d="M504 351 l-7 -5 m7 5 l-7 5" stroke-width="2.2" class="vl"/>
+  <path d="M304 269 C420 269 406 401 504 401" stroke-width="2.4" class="vl"/>
+  <path d="M504 401 l-7 -5 m7 5 l-7 5" stroke-width="2.2" class="vl"/>
+
+  <!-- Bridge injection dashed curves -->
+  <path d="M304 221H504" stroke-width="2.2" stroke-dasharray="5 4" class="al"/>
+  <path d="M504 221 l-7 -5 m7 5 l-7 5" stroke-width="2.2" class="al"/>
+  <path d="M348 221 C406 221 434 269 504 269" stroke-width="2.2" stroke-dasharray="5 4" class="al"/>
+  <path d="M504 269 l-7 -5 m7 5 l-7 5" stroke-width="2.2" class="al"/>
+
+  <!-- Legend -->
+  <rect x="24" y="308" width="360" height="122" rx="10" class="base"/>
+  <path d="M38 332h28" stroke-width="2.2" stroke-dasharray="5 4" class="al"/>
+  <path d="M66 332 l-6 -4 m6 4 l-6 4" stroke-width="2" class="al"/>
+  <text x="76" y="336" font-size="11.2" font-weight="600" class="am">用 w r 的后继补充桥行</text>
+
+  <path d="M38 358h28" stroke-width="2.2" class="vl"/>
+  <path d="M66 358 l-6 -4 m6 4 l-6 4" stroke-width="2" class="vl"/>
+  <text x="76" y="362" font-size="11.2" font-weight="600" class="vi">原上文中 w 的位置换成 a b c</text>
+
+  <path d="M38 377H370" class="line"/>
+  <text x="38" y="397" font-size="11.5" font-weight="700" class="bl">此处预测 h w r 后面的词，间隔为一个词 r。</text>
+  <text x="38" y="418" font-size="11.5" font-weight="600" class="sub">窗口：基座与词类为 6，启用前缀缓存时为 8。</text>
 </svg>

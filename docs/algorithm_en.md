@@ -1,566 +1,838 @@
 [Home](../README_en.md) · [Guide](guide_en.md) · **Algorithm** · [Perturbation](perturbation_en.md) · [Implementation](implementation_en.md) · [Benchmarks](benchmarks_en.md) · [Comparison](distinction_en.md) · [Changelog](CHANGELOG_en.md) · [Tests](../tests/README_en.md) &nbsp;|&nbsp; [中文](algorithm.md)
 
-# Algorithm & Mathematical Principles of any-gram
+# The mathematics of any-order language modeling
 
-Suppose the next word after “I took the” is hard to predict. Which evidence should we use from “took the” or just “the”? What if the same phrase has already appeared in this document?
+After `reads`, which is more likely: `books` or `newspapers`? We could count occurrences of `reads books`, or count the distinct words that precede that phrase. These two statistics can give opposite rankings on the very same corpus. When should we use each?
 
-Start with **one row of follower counts**. Assign some probability to observed followers and pass the rest to a shorter history. Dropping the leftmost word at each step gives a chain of suffixes. We first derive the probabilities along this chain, then show how one finite index supports every order. The remaining sections ask what changes when we exclude a document, split a token, or adapt to the current prefix, and how a word class can preserve information about a dropped neighbor.
+We start with **one row of successor probabilities**, combine contexts of different lengths, and learn how much weight to give them by making training documents predict one another. Sections 1–5 describe the base model. Sections 6–7 add evidence from the current document prefix and from word classes learned on the training set.
 
-| Reading path | Sections |
+| Reading path | Questions answered |
 | :--- | :--- |
-| Probability model | [1. From language models to MKN](#1-from-language-models-to-mkn) · [2. Shrinkage-MKN](#2-shrinkage-mkn) |
-| Index and inference | [3. Linear-space index](#3-linear-space-index) · [4. Queries and sampling](#4-queries-and-sampling) |
-| Evaluation and adaptation | [5. Document-level leave-one-out scoring](#5-document-level-leave-one-out-scoring) · [6. Deletion perturbation](#6-deletion-perturbation) · [7. Online Document Cache](#7-online-document-cache-cache) · [8. Word class learning](#8-word-class-learning-cls) |
+| [1. Interpolated backoff](#1-from-language-models-to-all-order-interpolated-backoff) · [2. Fitting discounts](#2-sharing-discounts-and-fitting-by-leave-one-out-likelihood) | How do counts become probabilities? Why does a finite table suffice at any order? |
+| [3. Suffix index](#3-linear-space-index--telescoping-interval-jumps) · [4. Queries](#4-multi-order-queries-complexity-and-ntp--gen) · [5. Exclusion](#5-document-level-leave-one-out-lootrue) | Which contexts can share statistics? What changes when we exclude a document? |
+| [6. Prefix cache](#6-document-prefix-cache-cache) · [7. Word classes](#7-word-class-modeling-cls) · [8. Checks and references](#8-verification-protocol--references) | How do we exploit repetition and share evidence across words while preserving normalization? |
 
-## 1. From language models to MKN
+## 1. From language models to all-order interpolated backoff
 
-### 1.1 Language models, $`n`$-grams, and why smoothing is needed
+### 1.1 From conditional probabilities to bits
 
-**Basic notation**: Let the vocabulary be $`\mathcal{V} = \{0, 1, \dots, V - 1\}`$ of size $`V`$, and let the training corpus consist of $`D`$ documents containing $`N`$ tokens in total. Index the tokens of a single document from 1 as $`w_1, w_2, \dots, w_L`$.
-
-A **language model** assigns a probability to a document via the chain rule:
+We refer to a tokenizer output token simply as a "word". Let the vocabulary be $`\mathcal V = \lbrace 0, 1, \dots, V - 1 \rbrace`$ of size $`V`$, and write a document of length $`L`$ as $`w_0, \dots, w_{L-1}`$. When predicting $`w_t`$, we have observed $`t`$ preceding tokens, denoted $`h = w_{0:t}`$ (half-open slice). By the chain rule of probability,
 
 $$
-P(w_1, w_2, \dots, w_L) = \prod_{i=1}^{L} P(w_i \mid w_1, \dots, w_{i-1})
+P(w_{0:L}) = \prod_{t=0}^{L-1} P(w_t \mid w_{0:t}).
 $$
 
-Two equivalent cross-entropy metrics (both lower-is-better) are commonly used to evaluate a model:
+This product is the probability of the first $`L`$ tokens. To predict the end of a document too, include an end token in the sequence. Each document starts with an empty history.
 
-- **Perplexity (PPL)**: $`2^{-\frac{1}{N_{\mathrm{eval}}} \sum \log_2 P(w_i \mid w_{ \lt i })}`$, the effective branching factor per token;
-- **Bits per byte (BPB)**: $`-\frac{1}{N_{\mathrm{bytes}}} \sum \log_2 P(w_i \mid w_{ \lt i })`$, where $`N_{\mathrm{bytes}}`$ is the total UTF-8 byte length of the held-out text. Because different tokenizers split text into different token counts, normalizing by UTF-8 bytes makes BPB directly comparable across tokenizers.
+Write $`h_j = w_{t-j:t}`$ for the last $`j`$ tokens, with $`h_0`$ empty. Distinguish three quantities: the **query order** $`n`$ sets the context limit, the **context length** $`j`$ counts the tokens used by the current layer, and the **order of the sequence** $`h_j y`$ including the candidate token $`y`$ is $`k=j+1`$. Even in a sixth-order query, a pair of history tokens followed by a candidate forms a trigram.
 
-An **$`n`$-gram model** approximates $`P(w_i \mid w_{1:i-1})`$ using only the preceding $`n-1`$ tokens. More generally, at position $`i \ge 1`$, there are $`i - 1`$ preceding tokens; denote the length-$`k`$ context suffix ($`0 \le k \le i - 1`$) by
-
-$$
-h_k = w_{i-k:i-1} \qquad (h_0 = \varepsilon \text{ is the empty context})
-$$
-
-Write $`h_k w`$ for the $`(k+1)`$-gram formed by appending $`w`$ to $`h_k`$, and $`c(s)`$ for the raw occurrence count of sequence $`s`$ in the training corpus. All sums over continuations $`w' \in \mathcal{V}`$ below count **within-document** continuations only (never crossing document boundaries).
-
-A naive maximum-likelihood estimate $`P_{\mathrm{MLE}}(w \mid h_{n-1}) = \frac{c(h_{n-1} w)}{\sum_{w' \in \mathcal{V}} c(h_{n-1} w')}`$ suffers from **zero-probability collapse**: any unseen $`n`$-gram receives probability $`0`$, sending $`-\log_2 P`$, PPL, and BPB to $`+\infty`$. As $`n`$ grows, almost every test $`n`$-gram is unseen.
-
-**Smoothing** fixes this in two steps:
-
-1. **Discounting**: shave a small amount of probability mass off every observed continuation;
-2. **Interpolated backoff**: redistribute that shaved mass to shorter contexts (stepping down from $`h_{n-1}`$ to $`h_{n-2}`$, all the way to the 1st-order base), so unseen long sequences inherit positive probability from shorter observed patterns.
-
-### 1.2 Full definition of Modified Kneser-Ney (MKN-$`n`$)
-
-Interpolated Modified Kneser-Ney (Chen & Goodman, 1998) uses frequency to decide how much probability to set aside and left-context diversity to redistribute it.
-
-#### Three-tier absolute discounting
-
-Low-count and high-count $`k`$-grams overfit differently. At each order $`k \ge 2`$, MKN maintains three non-negative discount parameters $`D_{k,1}, D_{k,2}, D_{k,3+}`$ (bounded by $`D_{k,1} \in [0,1]`$; $`D_{k,2} \in [0,2]`$; $`D_{k,3+} \in [0,3]`$) for counts 1, 2, and $`\ge 3`$, respectively, defining the order-$`k`$ **absolute discount function** $`D_k : \mathbb{Z}_{\ge 0} \to \mathbb{R}_{\ge 0}`$:
+A token assigned probability $`p`$ costs $`-\log_2 p`$ bits. For example, $`p=1/4`$ costs two bits. The implementation floors probabilities at $`10^{-300}`$ for the logarithm and clips small negative costs caused by rounding to zero. The total cost is
 
 $$
-D_k(x) = \begin{cases}
-0, & x = 0 \\
-D_{k,1}, & x = 1 \\
-D_{k,2}, & x = 2 \\
-D_{k,3+}, & x \ge 3
+\ell(P) = \max\Bigl(0,\thinspace -\log_2 \max\bigl(P,\thinspace 10^{-300}\bigr)\Bigr), \qquad \mathcal L = \sum_{d} \sum_{t=0}^{L_d - 1} \ell\bigl(P(w_{d,t} \mid w_{d,0:t})\bigr).
+$$
+
+Given $`N_{\mathrm{eval}}`$ evaluated tokens and $`N_{\mathrm{bytes}}`$ UTF-8 bytes of original text, the two standard evaluation metrics are
+
+$$
+\mathrm{PPL} = 2^{\mathcal L / N_{\mathrm{eval}}}, \qquad \mathrm{BPB} = \frac{\mathcal L}{N_{\mathrm{bytes}}}.
+$$
+
+Perplexity (`ppl()`) normalizes by token count; bits per byte (`bpb()` / `train_bpb()`) normalizes by original UTF-8 byte length so different tokenizations can be compared on identical raw text. Lower is better for both.
+
+#### A five-document example
+
+Each space separates tokens. The first two documents have identical contents and count separately. There are 11 distinct tokens and 28 occurrences.
+
+| Doc | Token sequence |
+| :---: | :--- |
+| 1 | `Wang sits down and reads books` |
+| 2 | `Wang sits down and reads books` |
+| 3 | `Li sits down and reads books` |
+| 4 | `Zhou sits down and reads newspapers` |
+| 5 | `Chen rarely reads newspapers` |
+
+Let $`c(s)`$ count occurrences of a string $`s`$ within the training documents. After `reads`, `books` occurs three times and `newspapers` twice, giving relative frequencies $`3/5`$ and $`2/5`$. Now consider `Chen`. Its only occurrence is followed by `rarely`. Applying the same estimate to `Chen reads newspapers` would assign zero probability to `reads`, even though this word occurs five times in training.
+
+Smoothing answers two questions: **How much probability should observed successors keep? How do we distribute the rest among all candidates?**
+
+### 1.2 Two counts, single-row affine maps, and the suffix chain
+
+Interpolated Modified Kneser–Ney (MKN; Chen & Goodman, 1998) separates counting from discounting. At a finite-order top level where `reads` is the full context, raw frequencies $`c(\text{reads } w)`$ measure how often each follower occurred. When backing off from an unseen longer context to `reads`, however, what matters is **how many distinct left environments each continuation appears in**. Define the **continuation count** of string $`s`$ as its number of distinct left neighbors:
+
+$$
+c^\ast(s) = \bigl|\lbrace u \in \mathcal V \cup \lbrace \mathrm{SEP} \rbrace : c(u s) \gt 0 \rbrace\bigr|.
+$$
+
+Here $`u s`$ prepends $`u`$ to $`s`$. Define $`c(\mathrm{SEP}\thinspace s)`$ as the number of documents starting with $`s`$. Document starts thus contribute a single kind of left neighbor, however many documents start with the same sequence. In our example:
+
+| String $`s`$ | Raw count $`c(s)`$ | Distinct left neighbors | Continuation count $`c^\ast(s)`$ |
+| :--- | ---: | :--- | ---: |
+| `reads books` | 3 | `and` | 1 |
+| `reads newspapers` | 2 | `and`, `rarely` | 2 |
+
+`reads books` occurs more often, but its left neighbor is always `and`. Two different words precede `reads newspapers`. A continuation row for `reads` therefore gives the latter sequence a larger count.
+
+#### Single-row affine operator and strict normalization
+
+Fix a context $`h_j`$ and write $`r_y`$ for the count of follower $`y \in \mathcal V`$ in its row (sums over followers always range over vocabulary tokens $`\mathcal V`$, excluding $`\mathrm{SEP}`$). Apply three-tier absolute discounting for counts 1, 2, and $`\ge 3`$:
+
+$$
+D(r) = \begin{cases}
+0, & r = 0, \\
+d_1, & r = 1, \\
+d_2, & r = 2, \\
+d_{3+}, & r \ge 3.
 \end{cases}
 $$
 
-Because $`0 \le D_k(x) \le x`$, we always have $`\max(x - D_k(x),\, 0) = x - D_k(x)`$ for every non-negative integer count $`x`$. Sections 1.3 and 2 specify how these discount parameters are estimated.
-
-#### Continuation counts
-
-Suppose San Francisco occurs frequently in the news. Francisco has a high count but almost always follows San. After an unfamiliar history, a model should favor words like *the* or *of*, which follow many different words.
-
-At backoff levels, we therefore replace the raw frequency of a sequence $`s`$ with its **continuation count**:
+Write $`Z = \sum_{y \in \mathcal V} r_y`$ for the row total and $`S_D = \sum_{y \in \mathcal V} D(r_y)`$ for the total discounted mass. Given the shorter-context distribution $`q`$, a nonempty row defines the **single-row affine map**:
 
 $$
-c^\ast(s) = \bigl|\lbrace u \in \mathcal{V} \cup \lbrace\langle \mathrm{s}\rangle\rbrace : c(u s) \gt 0\rbrace\bigr|
+\boxed{P(y) = R_y + \gamma q(y)}, \qquad R_y = \frac{r_y - D(r_y)}{Z}, \qquad \gamma = \frac{S_D}{Z}.
 $$
 
-where $`u s`$ prepends token $`u`$ to the left of $`s`$ and $`\langle \mathrm{s}\rangle`$ marks document starts. In words, $`c^\ast(s)`$ counts how many *distinct* tokens immediately precede $`s`$ anywhere in the training corpus (appearing at a document start counts as one left neighbor $`\langle \mathrm{s}\rangle`$).
-
-> **Why count each left neighbor only once?** Teh (2006) gives an interpretation using a hierarchical Pitman–Yor language model. Suppose each distinct word observed after a given context occupies exactly one “table.” Each table contributes one count to the next shorter context. Thus a left neighbor $`u`$ contributes 1 to $`c^\ast(s)`$ regardless of how often $`us`$ occurs. Setting the strength parameters to zero then recovers classical interpolated Kneser–Ney. MKN keeps this counting rule and varies the discount by frequency bin.
->
-> Reference: Yee Whye Teh. [*A Hierarchical Bayesian Language Model Based On Pitman-Yor Processes*](https://aclanthology.org/P06-1124/). COLING–ACL 2006, pp. 985–992. See [§5, Eqs. (12) and (15)–(16)](https://aclanthology.org/P06-1124.pdf#page=5).
-
-#### Recursion
-
-With single-`<s>` boundary truncation (contexts never cross document starts and no extra padding symbols are prepended), standard interpolated MKN-$`n`$ predicts $`w = w_i`$ (preceded by $`i - 1`$ tokens) as follows:
-
-- **Case A: Document-initial token ($`i = 1`$) or 1st-order model ($`n = 1`$)**—no context is available, so the model uses the additively smoothed empirical 1st-order distribution:
+**Proposition (normalization of a single row).** Whenever $`0 \le D(r) \le r`$ (i.e., $`d_1 \in [0, 1]`$, $`d_2 \in [0, 2]`$, $`d_{3+} \in [0, 3]`$), we have $`R_y \ge 0`$, $`\gamma \in [0, 1]`$, and for any normalized distribution $`q`$:
 
 $$
-P_{\mathrm{emp}}(w) = \frac{c(w) + \varepsilon}{N + \varepsilon V}
+\sum_{y \in \mathcal V} P(y) = \sum_{y \in \mathcal V} \frac{r_y - D(r_y)}{Z} + \frac{S_D}{Z} \sum_{y \in \mathcal V} q(y) = \frac{Z - S_D}{Z} + \frac{S_D}{Z} \cdot 1 = 1.
 $$
 
-with a small floor $`\varepsilon \gt 0`$ (default $`\varepsilon = 10^{-4}`$) ensuring strictly positive probability even for unseen tokens.
+If $`Z=0`$ (the context is absent or occurs only at document ends), take $`R_y=0,\thinspace \gamma=1`$ and return $`q`$ unchanged. In a nonempty row even an observed token receives $`\gamma q(y)`$. This is the interpolation in interpolated backoff.
 
-- **Case B: $`n \ge 2`$ with full context ($`i - 1 \ge n - 1`$)—top level (order $`n`$)**—uses raw counts $`c(h_{n-1} w)`$, the order-$`n`$ discount function $`D_n(\cdot)`$, and the top-level backoff weight $`\gamma_n(h_{n-1})`$:
+#### Two first-order bases and the full suffix chain
 
-$$
-P_{\mathrm{top}}^{(n)}(w \mid h_{n-1}) = \frac{\max\Big(c(h_{n-1} w) - D_n\big(c(h_{n-1} w)\big),\thinspace 0\Big)}{\sum_{w' \in \mathcal{V}} c(h_{n-1} w')} + \gamma_n(h_{n-1})\thinspace P_{\mathrm{cont}}(w \mid h_{n-2})
-$$
-
-where the **top-level backoff weight** $`\gamma_n(h_{n-1})`$ is uniquely determined by requiring $`\sum_{w \in \mathcal{V}} P_{\mathrm{top}}^{(n)}(w \mid h_{n-1}) = 1`$:
-
-$$
-\gamma_n(h_{n-1}) = \begin{cases}
-\dfrac{\sum_{w' \in \mathcal{V}} D_n\big(c(h_{n-1} w')\big)}{\sum_{w' \in \mathcal{V}} c(h_{n-1} w')}, & \sum_{w' \in \mathcal{V}} c(h_{n-1} w') \gt 0 \\
-1, & \sum_{w' \in \mathcal{V}} c(h_{n-1} w') = 0
-\end{cases}
-$$
-
-Check normalization: assuming $`\sum_{w \in \mathcal{V}} P_{\mathrm{cont}}(w \mid h_{n-2}) = 1`$, summing $`P_{\mathrm{top}}^{(n)}(w \mid h_{n-1})`$ over $`w \in \mathcal{V}`$ cancels the subtracted $`-D_n(\cdot)`$ terms against the numerator of $`\gamma_n(h_{n-1})`$, yielding exactly $`1`$. When $`h_{n-1}`$ has no within-document continuations (unseen or only observed at document ends, so the denominator is 0), the first term is 0 and $`\gamma_n(h_{n-1}) = 1`$, passing all probability mass unchanged to the shorter context.
-
-- **Case C: Backoff levels (orders $`2 \dots n-1`$, context length $`1 \le k \le n - 2`$), and early document positions $`2 \le i \le n - 1`$ (starting directly at $`k = i - 1`$)**—use left-continuation counts $`c^\ast(h_k w)`$, discount function $`D_{k+1}(\cdot)`$, and backoff weight $`\gamma_{k+1}(h_k)`$:
-
-$$
-P_{\mathrm{cont}}(w \mid h_k) = \frac{\max\Big(c^\ast(h_k w) - D_{k+1}\big(c^\ast(h_k w)\big),\thinspace 0\Big)}{\sum_{w' \in \mathcal{V}} c^\ast(h_k w')} + \gamma_{k+1}(h_k)\thinspace P_{\mathrm{cont}}(w \mid h_{k-1})
-$$
-
-Again, normalization $`\sum_{w \in \mathcal{V}} P_{\mathrm{cont}}(w \mid h_k) = 1`$ uniquely determines the **order-$`(k+1)`$ backoff weight** $`\gamma_{k+1}(h_k)`$:
-
-$$
-\gamma_{k+1}(h_k) = \begin{cases}
-\dfrac{\sum_{w' \in \mathcal{V}} D_{k+1}\big(c^\ast(h_k w')\big)}{\sum_{w' \in \mathcal{V}} c^\ast(h_k w')}, & \sum_{w' \in \mathcal{V}} c^\ast(h_k w') \gt 0 \\
-1, & \sum_{w' \in \mathcal{V}} c^\ast(h_k w') = 0
-\end{cases}
-$$
-
-- **Base level ($`k = 0`$, empty context $`h_0 = \varepsilon`$)**—the continuation 1st-order base floored with a tiny uniform prior $`\varepsilon / V`$ for unseen tokens:
-
-$$
-P_{\mathrm{cont}}(w \mid h_0) = (1 - \varepsilon)\thinspace\frac{c^\ast(w)}{\sum_{w' \in \mathcal{V}} c^\ast(w')} + \frac{\varepsilon}{V}
-$$
-
-By induction from $`k = 0`$ upward, every order and every context produces a strictly positive, exactly normalized distribution over $`\mathcal{V}`$.
-
-### 1.3 What happens if we naively take $`n \to \infty`$?
-
-Let $`l`$ ($`0 \le l \le i - 1`$) be the longest suffix of $`w_{1:i-1}`$ (at $`i \ge 2`$) that appears anywhere in training.
-
-- If $`l = 0`$ (the preceding token was never seen), every level $`k \ge 1`$ has $`\gamma = 1`$ and falls straight through to $`P_{\mathrm{cont}}(w_i \mid h_0)`$.
-- If $`l \ge 1`$, then for every $`n \gt l + 1`$, the top-order context $`h_{n-1}`$ is unseen ($`\gamma_n(h_{n-1}) = 1`$), as is every length above $`l`$. Therefore **the count structure has an exact, well-defined limit as $`n \to \infty`$**:
-
-$$
-P_{\mathrm{MKN}\text{-}\infty}(w_i \mid w_{1:i-1}) = P_{\mathrm{cont}}(w_i \mid h_l)
-$$
-
-i.e. pure $`c^\ast`$ backoff starting from the longest matched history suffix $`h_l`$.
-
-**The sole mathematical obstacle is discount estimation.** Standard MKN estimates discounts independently at each order $`k \ge 2`$ from "count-of-counts" statistics: let $`n_{k,r}`$ be the number of distinct $`k`$-grams whose count ($`c`$ at the top level, $`c^\ast`$ at backoff levels) equals $`r`$ (so $`n_{k,1}`$ is the number of singletons, $`n_{k,2}`$ the number of count-2 types, etc.). Chen & Goodman's Good-Turing formulas are:
+Let $`N`$ be the number of training tokens. The two unigram distributions share a constant $`\varepsilon=10^{-4}`$. It acts as a pseudocount per token type in the empirical distribution and as the weight of a uniform component in the continuation distribution.
 
 $$
 \begin{aligned}
-y_k &= \frac{n_{k,1}}{n_{k,1} + 2 n_{k,2}} \\
-D_{k,1}^{\mathrm{CG}} &= 1 - 2 y_k \frac{n_{k,2}}{n_{k,1}} \\
-D_{k,2}^{\mathrm{CG}} &= 2 - 3 y_k \frac{n_{k,3}}{n_{k,2}} \\
-D_{k,3+}^{\mathrm{CG}} &= 3 - 4 y_k \frac{n_{k,4}}{n_{k,3}}
+P_{\mathrm{emp}}(y) &= \frac{c(y) + \varepsilon}{N + \varepsilon V}, \\
+P_{\mathrm{cont}}(y \mid h_0) &= (1 - \varepsilon)\frac{c^\ast(y)}{\sum_{z \in \mathcal V} c^\ast(z)} + \frac{\varepsilon}{V}.
 \end{aligned}
 $$
 
-Boundary fallbacks (matching `any-gram`): if $`n_{k,1} = 0`$ or $`n_{k,2} = 0`$, all three discounts default to $`0.5`$; if $`n_{k,3} = 0`$, set $`D_{k,2}^{\mathrm{CG}} = D_{k,1}^{\mathrm{CG}}`$; if $`n_{k,3} = 0`$ or $`n_{k,4} = 0`$, set $`D_{k,3+}^{\mathrm{CG}} = D_{k,2}^{\mathrm{CG}}`$; if any tier leaves its valid range $`(0, 1]`$, $`(0, 2]`$, $`(0, 3]`$, all three fall back to $`y_k`$.
-
-At high orders, independent per-order estimation breaks down completely:
-
-1. **Singleton domination drives $`D_{k,1}^{\mathrm{CG}} \to 1`$**: Almost all long $`k`$-grams occur once ($`n_{k,2} / n_{k,1} \to 0`$), forcing $`y_k \to 1`$ and $`D_{k,1}^{\mathrm{CG}} \to 1`$. A singleton continuation then retains mass $`1 - D_{k,1} \to 0`$ and $`\gamma \to 1`$, wiping out the high-order match and collapsing the model back to low orders.
-2. **Small-sample oscillation**: $`n_{k,3}`$ and $`n_{k,4}`$ vanish quickly, making $`D_{k,2}^{\mathrm{CG}}`$ and $`D_{k,3+}^{\mathrm{CG}}`$ noisy.
-
-## 2. Shrinkage-MKN
-
-To give **every finite order $`n`$ and $`n \to \infty`$ one consistent, non-degenerate definition**, `any-gram` makes a single refinement to discount estimation: **each order's Chen & Goodman discounts are shrunk by effective sample size toward a corpus-wide pooled prior, and capped above by that prior.**
-
-This is the core model definition, with no fixed order cutoff or bucket. One notation convention is worth stating explicitly: all count-of-counts histograms (both backoff $`c^\ast`$ histograms $`n_{k,r}`$ and finite-order top-level raw-count histograms) are accumulated over the full separator-delimited stream $`T`$ of Section 3.1—so separator-containing $`k`$-grams are included, and stream prefixes $`T[0..p]`$ with no left neighbor are counted as singletons in $`n_{k,1}`$—whereas predicted continuations $`w'`$ and backoff weights $`\gamma`$ in Section 1.2 strictly range over within-document vocabulary tokens $`\mathcal{V}`$. For all backoff levels ($`k \ge 2`$), define the **highest evidence-bearing discount order** $`J`$ as
-
-$$
-J = \max\Big(\lbrace1\rbrace \cup \lbrace k \ge 2 : n_{k,2} + n_{k,3} + n_{k,4} \gt 0\rbrace\Big)
-$$
-
-$`J`$ is determined solely by the corpus (not a hyperparameter or a cap on matching/query order). Every order $`k \gt J`$ has $`n_{k,2} = n_{k,3} = n_{k,4} = 0`$, so the shrinkage rule below assigns $`\hat{D}_k = \bar{D}`$ identically; infinitely many orders thus require only a finite table plus a constant prior tail.
-
-### 2.1 Global prior $`\bar{D}`$
-
-Pool the per-order $`c^\ast`$ histograms $`(n_{k,1}, n_{k,2}, n_{k,3}, n_{k,4})`$ across $`2 \le k \le J`$ weighted by effective sample size $`n_{k,2}`$:
-
-$$
-N_r = \sum_{k=2}^{J} \frac{n_{k,2}}{\max_{2 \le j \le J} n_{j,2}}\thinspace n_{k,r} \qquad (r = 1, 2, 3, 4)
-$$
-
-Dividing by the maximum avoids floating-point overflow while keeping real-valued weights. If no order has $`n_{k,2} \gt 0`$, the prior defaults to $`\bar{D} = (0.5, 0.5, 0.5)`$; otherwise applying the Section 1.3 Chen & Goodman formula once to $`(N_1, N_2, N_3, N_4)`$ yields the **global prior** $`\bar{D} = (\bar{D}_1, \bar{D}_2, \bar{D}_3)`$ (subscript $`3`$ denotes the $`3+`$ bin). Because low orders (2–4) have vastly larger $`n_{k,2}`$, they naturally dominate the pool and prevent high-order singletons from pushing $`\bar{D}_1`$ toward $`1`$.
-
-### 2.2 Per-order shrinkage and prior upper bound (suffix minimum)
-
-Index the three discount bins by $`r \in \{1, 2, 3\}`$ ($`D_{k,3} \equiv D_{k,3+}`$), whose effective sample size in Chen & Goodman is $`n_{k, r+1} \in \{n_{k,2}, n_{k,3}, n_{k,4}\}`$. For every backoff order $`k \ge 2`$:
-
-$$
-D_{k,r}^{\mathrm{shr}} = \Pi_{[0,\thinspace r]}\left( \frac{n_{k,r+1}}{n_{k,r+1} + m}\thinspace D_{k,r}^{\mathrm{CG}} + \frac{m}{n_{k,r+1} + m}\thinspace \bar{D}_r \right) \qquad (r \in \lbrace1, 2, 3\rbrace)
-$$
-
-where $`\Pi_{[0,r]}(x) = \min(r, \max(0, x))`$ clips to $`[0, r]`$ and $`m \gt 0`$ is the prior strength (default $`m = 10^5`$).
-
-**Why shrinkage alone is not enough**: On multi-billion-token corpora, $`n_{k,2}`$ remains far above $`m = 10^5`$ up to high orders, so the shrinkage weight stays near $`1`$ while Good-Turing already drives $`D_{k,1}^{\mathrm{CG}}`$ toward $`1`$, creating a non-monotone hump that rises above $`\bar{D}_1`$ before dropping back once evidence runs out. This is model misspecification, not just variance: Good-Turing assumes i.i.d. draws from one fixed distribution and mistakes "a long context is rare" for "its continuation is unpredictable", whereas longer contexts usually make the next token *more* predictable.
-
-Setting $`D_{j,r}^{\mathrm{shr}} = \bar{D}_r`$ for all $`j \gt J`$, the final continuation discounts take the **suffix minimum**:
-
-$$
-\hat D_{k,r} = \min_{j \ge k} D_{j,r}^{\mathrm{shr}} \qquad (k \ge 2,\thinspace r \in \lbrace1, 2, 3\rbrace)
-$$
-
-With zero extra hyperparameters, this simultaneously guarantees:
-
-1. Because $`D_{j,r}^{\mathrm{shr}} = \bar{D}_r`$ for $`j \gt J`$, every $`\hat{D}_{k,r} \le \bar{D}_r`$—the global prior acts as both shrinkage center and ceiling, flattening the high-order hump;
-2. $`\hat{D}_{k,r}`$ is monotonically non-decreasing in $`k`$, keeping smaller discounts at low orders and smoothly approaching the prior plateau $`\bar{D}_r`$;
-3. When querying a finite order $`n \ge 2`$, the top-level raw-count ($`c`$) histogram undergoes the exact same shrinkage formula to produce $`D_{n,r}^{\mathrm{raw,shr}}`$ and is likewise capped at the global prior:
-
-$$
-\hat D_{n,r}^{\mathrm{raw}} = \min\left(\bar D_r,\thinspace D_{n,r}^{\mathrm{raw,shr}}\right) \qquad (r \in \lbrace1, 2, 3\rbrace)
-$$
-
-**Key properties**:
-
-1. **One index for all orders**: Given the training corpus and shrinkage strength, the pooled prior and continuation discounts are independent of the query order. The order selects which row uses raw counts.
-2. **Local evidence**: When $`n_{k,r+1} \gg m`$, the local estimate dominates the weighted average. The monotonicity and prior constraints still apply.
-3. **Shrinkage strength**: The local estimate and the prior receive equal weight when the evidence count is $`m`$. As the count falls toward zero, the prior dominates.
-
-### 2.3 Equivalent regularization view
-
-For each bin $`r \in \{1, 2, 3\}`$ with fixed prior $`\mu = \bar{D}_r`$, effective sample size $`s = n_{k,r+1}`$, and local estimate $`x = D_{k,r}^{\mathrm{CG}}`$, the shrinkage step is exactly the solution of the constrained quadratic problem
-
-$$
-D_{k,r}^{\mathrm{shr}} = \arg\min_{0 \le d \le r} \left[ s(d - x)^2 + m(d - \mu)^2 \right]
-$$
-
-The first term fits local evidence; the second penalizes deviation from the prior (returning $`\mu`$ when $`s = 0`$). Section 2.1 fixes the prior before solving for $`D_{k,r}^{\mathrm{shr}}`$. The suffix minimum then enforces the cross-order constraint. The shrinkage strength $`m`$ acts on the discount estimates; the backoff weight of a particular row depends on that row’s counts.
-
-## 3. Linear-space index
-
-![any-gram builds its index in parallel via suffix-tree duality and can use the online document cache at any order](assets/architecture_en.svg)
-
-All orders share one index. The [online document cache](#7-online-document-cache-cache) refines the global prediction using the current document’s prefix. Even when [leave-one-out scoring](#5-document-level-leave-one-out-scoring) excludes that document from the training counts, the cache can still use the prefix.
-
-Storing every $`k`$-gram of all lengths in a hash table would take $`O(N^2)`$ space—completely infeasible at gigabyte scale. `any-gram` uses **suffix-automaton / suffix-tree duality** and the **non-longest-suffix lemma** to compute exact $`c(s)`$ and $`c^\ast(s)`$ for arbitrary lengths in linear space $`O(M)`$ and full multi-core parallelism.
-
-### 3.1 Preliminaries: Suffix Array, Suffix Tree, and Suffix Automaton
-
-Concatenate all $`D`$ training documents using a reserved separator token $`\mathrm{SEP} = V \notin \mathcal{V}`$ into a single stream of length $`M = N + D + 1`$:
-
-$$
-T = \mathrm{SEP}\thinspace d_1\thinspace \mathrm{SEP}\thinspace d_2\thinspace \mathrm{SEP}\thinspace \cdots\thinspace d_D\thinspace \mathrm{SEP}
-$$
-
-and let $`T^R`$ be its exact reversal, $`T^R[j] = T[M - 1 - j]`$ ($`0 \le j \lt M`$).
-
-1. **Suffix Array ($`\mathrm{SA}`$) & LCP**: Sort all $`M`$ suffixes of a string lexicographically. Recording their starting positions gives the suffix array $`\mathrm{SA}[0..M-1]`$; its inverse $`\mathrm{ISA}`$ maps position $`p`$ to its sorted rank ($`\mathrm{SA}[\mathrm{ISA}[p]] = p`$); $`\mathrm{LCP}[i]`$ is the longest common prefix length between adjacent sorted suffixes $`\mathrm{SA}[i-1]`$ and $`\mathrm{SA}[i]`$. For example, `"ababa"` has sorted suffixes `"a"`, `"aba"`, `"ababa"`, `"ba"`, `"baba"` with LCP `-, 1, 3, 0, 2`. Every repeated substring occupies one contiguous interval in $`\mathrm{SA}`$.
-2. **Suffix Tree ($`\mathrm{ST}`$)**: A compressed trie of all suffixes (non-branching chains collapsed into single edges). Each **internal node $`v`$** represents a substring occurring $`\ge 2`$ times at string depth $`d`$; its leaf count is the substring's raw frequency, and its branching degree is the number of distinct characters that immediately follow it.
-3. **Suffix Automaton (SAM) & `endpos` equivalence classes**: For any non-empty substring $`s`$, let $`\mathrm{endpos}(s)`$ be the set of ending indices where $`s`$ occurs in $`T`$. Grouping all substrings that share the exact same `endpos` set produces one SAM **state $`v`$**. Those substrings form a contiguous length range $`(L_{\min}(v),\, L_{\max}(v)]`$ of suffixes of the state's longest string $`s_{L_{\max}}(v)`$ (where $`L_{\max}(v) = \mathrm{len}[v]`$). Dropping one more left token to length $`L_{\min}(v)`$ strictly enlarges `endpos`, landing in $`v`$'s **suffix link** $`\mathrm{link}[v]`$ (so $`L_{\min}(v) = \mathrm{len}[\mathrm{link}[v]]`$). A length-$`M`$ string has at most $`2M - 1`$ SAM states and $`3M - 4`$ edges—strictly linear.
-
-### 3.2 Duality: Reversed Suffix Tree $`\mathrm{ST}(T^R)`$ gives states, counts, and $`c^\ast`$ at once
-
-By a classic theorem of Blumer et al. (1985), **the suffix-link tree of the forward SAM $`F`$ over $`T`$ is strictly isomorphic to the suffix tree $`\mathrm{ST}(T^R)`$ of the reversed stream $`T^R`$**.
-
-Intuitively, sharing an ending position in $`T`$ and stripping tokens from the left (following forward suffix links) is identical to sharing a starting position in $`T^R`$ and stripping tokens from the right (climbing parent pointers in $`\mathrm{ST}(T^R)`$).
-
-Let $`\mathrm{SA}_R`$ and $`\mathrm{ISA}_R`$ be the suffix array and inverse suffix array of $`T^R`$. Rather than building two serial SAMs, `any-gram` reads all repeat-state quantities directly off $`\mathrm{ST}(T^R)`$:
-
-- **Repeated states $`S_{\mathrm{rep}}`$ ($`\mathrm{occ} \ge 2`$) $`\Longleftrightarrow`$ internal nodes of $`\mathrm{ST}(T^R)`$**:
-  - Each internal node $`v`$ corresponds to a maximal LCP interval $`[l..r]`$ of depth $`d`$ in $`\mathrm{SA}_R`$;
-  - Forward suffix link `link[v]` = parent in $`\mathrm{ST}(T^R)`$; `len[v]` = depth $`d`$; raw count `occ[v]` = $`r - l + 1`$;
-  - **Left-continuation count $`c^\ast`$ comes for free**: distinct *left* neighbors of $`s = s_{L_{\max}}(v)`$ in $`T`$ are distinct *right* neighbors of $`s^R`$ in $`T^R`$, i.e. the branching degree of $`v`$ in $`\mathrm{ST}(T^R)`$ minus at most one direct leaf reaching the end of $`T^R`$ (index $`0`$ of $`T`$, which has no left neighbor):
-
-$$
-c^\ast\big(s_{L_{\max}}(v)\big) = \deg_{\mathrm{ST}(T^R)}(v) - \mathbb{1}\big[\text{a direct leaf } i \text{ of } v \text{ satisfies } M - \mathrm{SA}_R[i] = \mathrm{len}[v]\big]
-$$
-
-- **Unique corpus prefixes ($`\mathrm{occ} = 1`$) $`\Longleftrightarrow`$ leaves of $`\mathrm{ST}(T^R)`$**: Any substring appearing once belongs to an `endpos` class whose longest string is a full stream prefix $`T[0..p]`$ ($`p = \mathrm{len}[v] - 1`$). Its sole next token is $`T[p+1]`$, and its suffix link lies inside $`S_{\mathrm{rep}}`$. These unique-prefix states are **never materialized**—we store only $`S_{\mathrm{rep}}`$ and the raw stream $`T`$, encoding any transition to a unique prefix as target ID $`S_{\mathrm{rep}} + p`$.
-
-Below, $`\mathrm{trans}_F(v, w)`$ denotes the forward transition from $`v`$ on $`w`$ ($`0`$ if absent), and $`\deg_F(v)`$ denotes the number of **non-$`\mathrm{SEP}`$** outgoing edges from $`v`$. Because the final token of $`T`$ is always $`\mathrm{SEP}`$, no within-document context can end at the very end of $`T`$, so subtracting document-final occurrences gives the exact within-document continuation sum:
-
-$$
-\sum_{w' \in \mathcal{V}} c\big(s_{L_{\max}}(v)\thinspace w'\big) = \mathrm{occ}[v] - \mathrm{occ}\big[\mathrm{trans}_F(v, \mathrm{SEP})\big]
-$$
-
-### 3.3 Parallel Virtual-Tree Weiner Links & `ISA`-Free LF Mapping
-
-To recover every forward transition $`\mathrm{trans}_F(v, w)`$ on $`S_{\mathrm{rep}}`$ directly from $`\mathrm{ST}(T^R)`$, observe that appending $`w`$ on the right of $`s`$ equals prepending $`w`$ on the left of $`s^R`$—a **Weiner link** in $`\mathrm{ST}(T^R)`$. Three exact identities allow generating all $`E_{\mathrm{rep}}`$ edges lock-free in parallel per token $`w`$:
-
-1. **Coordinate reversal & BWT**: The suffix $`T^R[p..M-1]`$ starting at $`p = \mathrm{SA}_R[i]`$ corresponds to forward prefix $`T[0..M - 1 - p]`$. For every $`p \ge 1`$, its next token in $`T`$ is the preceding character in $`T^R`$, i.e. the **Burrows–Wheeler Transform (BWT)**:
-
-$$
-w = T[M - p] = T^R[p - 1] = \mathrm{BWT}(T^R)[i]
-$$
-
-Appending $`w`$ yields prefix $`T[0..M - p]`$ (encoded as $`S_{\mathrm{rep}} + (M - p)`$ if unique). Only $`p = 0`$ (the end of $`T`$) has no right extension.
-
-2. **`ISA`-free order-preserving LF mapping**: Bucket all SA indices $`i`$ with $`p = \mathrm{SA}_R[i] \gt 0`$ by $`w = \mathrm{BWT}(T^R)[i]`$ to get an ordered list $`i_0 \lt i_1 \lt \cdots \lt i_{m_w - 1}`$ per token $`w`$, and let $`B[w]`$ be the start of bucket $`w`$ in $`\mathrm{SA}_R`$. Because prepending the *same* token $`w`$ to already-sorted suffixes strictly preserves their lexicographical order, the exact SA rank of the $`k`$-th $`w`$-preceded suffix needs no inverse suffix array `ISA`—accounting only for the single length-1 suffix $`T^R[M - 1] = T[0] = \mathrm{SEP}`$ (at rank $`r_{\mathrm{last}} = \mathrm{ISA}_R[M - 1]`$), which has no predecessor and occupies one slot inside the $`\mathrm{SEP}`$ bucket:
-
-$$
-\mathrm{LF}(w, k) = B[w] + k + \mathbb{1}\big[\thinspace w = \mathrm{SEP} \thinspace\land\thinspace B[w] + k \ge r_{\mathrm{last}}\thinspace\big]
-$$
-
-3. **Virtual-tree monotone stack & endpoint LCA**: For a fixed token $`w`$, state $`v \in S_{\mathrm{rep}}`$ has outgoing edge $`\mathrm{trans}_F(v, w)`$ iff its subtree in $`\mathrm{ST}(T^R)`$ contains at least one leaf $`i_k`$ from bucket $`w`$. Pushing $`u_k = \mathrm{parent}(i_k)`$ in SA order (DFS order of $`\mathrm{ST}(T^R)`$) onto a monotone stack implicitly builds the **virtual tree** over bucket $`w`$:
-   - Every internal node along a compressed virtual edge $`(y, x]`$ covers the exact same leaf range $`[a, b]`$ ($`0 \le a \le b \lt m_w`$) and therefore shares the same transition target $`\mathrm{dst}`$;
-   - If $`a = b`$ (single leaf), the right extension occurs once and targets unique suffix $`S_{\mathrm{rep}} + M - \mathrm{SA}_R[i_a]`$;
-   - If $`a \lt b`$ ($`\ge 2`$ leaves), order-preservation of $`\mathrm{LF}(w, \cdot)`$ implies that the leftmost and rightmost leaves of the target subtree are $`\mathrm{LF}(w, a)`$ and $`\mathrm{LF}(w, b)`$, whose **lowest common ancestor (LCA)** equals the LCA of the entire leaf set:
-
-$$
-\mathrm{dst} = \mathrm{LCA}_{\mathrm{ST}(T^R)}\Big(\mathrm{parent}\big(\mathrm{LF}(w, a)\big),\thinspace \mathrm{parent}\big(\mathrm{LF}(w, b)\big)\Big)
-$$
-
-Since each token $`w`$ has an independent virtual tree and natural corpora have average $`\mathrm{ST}(T^R)`$ depth ~3.5–4.5 (max ~150–220), a zero-memory 3-line direct-climb LCA generates all $`E_{\mathrm{rep}}`$ edges lock-free across all CPU cores; only pathological deep trees (depth exceeding $`512`$) fall back to **Heavy-Light Decomposition (HLD)** for strict $`O(\log S_{\mathrm{rep}})`$ worst-case bounds.
-
-### 3.4 Non-longest-suffix lemma & shadow-state theorem
-
-We only store `cstar[v]` for each repeated state's *longest* string $`s_{L_{\max}}(v)`$. What about shorter substrings $`s_k`$ ($`L_{\min}(v) \lt k \lt L_{\max}(v)`$) inside the same state?
-
-**Lemma (Non-longest-suffix lemma)**: Let $`s_k`$ be the length-$`k`$ suffix of $`s_{L_{\max}}(v)`$.
-
-1. **When $`L_{\min}(v) \lt k \lt L_{\max}(v)`$ (non-maximal string)**: Because $`s_k`$ and $`s_{k+1}`$ share the exact same `endpos` set, every occurrence of $`s_k`$ is immediately preceded by the *same* token (the first token of $`s_{k+1}`$). Hence for every $`w \in \mathcal{V}`$:
+An order-one query or the first position in a document uses $`P_{\mathrm{emp}}`$ directly, with $`c(y)`$ counting all positions in the corpus. Elsewhere start from $`P_{\mathrm{cont}}`$ (uniform if the continuation total is zero), then add longer contexts in turn. Set $`m_h=\min(t,n-1)`$ for finite order and $`m_h=t`$ for unbounded order.
 
 $$
 \begin{aligned}
-c^\ast(s_k w) &= \mathbb{1}\big[\mathrm{trans} _ F(v, w) \ne 0\big] \\
-\sum_{w' \in \mathcal{V}} c^\ast(s_k w') &= \deg_F(v) \\
-\gamma_{k+1}(s_k) &= \begin{cases}
-\hat{D}_{k+1,1}, & \deg_F(v) \gt 0 \\
-1, & \deg_F(v) = 0
-\end{cases}
+P_0(y) &= P_{\mathrm{cont}}(y \mid h_0), \\
+P_j(y) &= R_j(y) + \gamma_j P_{j-1}(y), \qquad 1 \le j \le m_h.
 \end{aligned}
 $$
 
-(Since every seen non-$`\mathrm{SEP}`$ edge has $`c^\ast = 1`$, the numerator of $`\gamma_{k+1}`$ is $`\deg_F(v) \hat{D}_{k+1,1}`$ and the denominator is $`\deg_F(v)`$, canceling to $`\hat{D}_{k+1,1}`$.)
+The final prediction is $`P_{m_h}`$. **Only a layer that reaches the requested finite order uses raw counts.** If the available history is shorter than $`n-1`$, every nonempty context uses continuation counts.
 
-2. **When $`k = L_{\max}(v)`$ (maximal string)**: Let $`u = \mathrm{trans}_F(v, w)`$. If $`u \in S_{\mathrm{rep}}`$ and $`\mathrm{len}[u] = L_{\max}(v) + 1`$, then $`s_{L_{\max}} w`$ is the longest string of $`u`$ and $`c^\ast(s_{L_{\max}} w) = \mathrm{cstar}[u]`$; otherwise (including unique-suffix leaves with $`\mathrm{len} \gt L_{\max}(v) + 1`$), $`s_{L_{\max}} w`$ is non-maximal in its target state and has $`c^\ast = 1`$ by part 1 (except for a unique prefix starting at index 0 of $`T`$, which has no left neighbor and $`c^\ast = 0`$).
+| Condition | Count $`r_y`$ | Discount group |
+| :--- | :--- | :--- |
+| Finite-order top level ($`j = n - 1`$) | Raw frequency $`c(h_j y)`$ | Order-$`n`$ binned discounts (§2.2) |
+| All other layers (including all layers for `order='inf'`) | Continuation count $`c^\ast(h_j y)`$ | Order-$`(j + 1)`$ binned discounts (§2.2) |
 
-3. **Shadow-state theorem for unique prefixes**: Streaming scoring and sampling track both the unique-prefix cursor `leaf_pos` (length $`l`$) and a **shadow state** $`(v_{\mathrm{rep}}, l_{\mathrm{rep}})`$ on $`S_{\mathrm{rep}}`$ (the longest *repeated* suffix of the current context). Because every `occ == 1` prefix has its suffix link strictly equal to $`v_{\mathrm{rep}}`$, the entire unique-suffix interval $`[l_{\mathrm{rep}}+1, l]`$ satisfies the non-longest-suffix lemma (with at most one outgoing edge `corpus[leaf_pos + 1]`) and is skipped in one $`O(1)`$ step directly into $`v_{\mathrm{rep}}`$.
+**Worked calculation.** To isolate the effect of counts, the hand calculations in §1 and §3 temporarily set every positive count's discount to $`1/2`$ (the fitted model uses the 84 discounts from §2). On our 5-document corpus ($`V = 11`$), both `books` and `newspapers` follow only `reads`, so $`c^\ast(\text{books}) = c^\ast(\text{newspapers}) = 1`$; summing $`c^\ast`$ across all 11 words yields 14 (including document-start $`\mathrm{SEP}`$), giving $`q_0 = P_0(\text{books}) = P_0(\text{newspapers}) = (1 - \varepsilon)/14 + \varepsilon/11`$. When the history is just `reads`:
 
-### 3.5 Backoff operator composition & $`O(1)`$ telescoping interval jumps
+| Query order | Layer counts (`books`, `newspapers`) | Row total $`Z`$ | Backoff $`\gamma`$ | $`P(\text{books})`$ | $`P(\text{newspapers})`$ |
+| :--- | :---: | ---: | :---: | :---: | :---: |
+| Order 2 (raw top level) | `(3, 2)` | 5 | $`1/5`$ | $`1/2 + q_0 / 5`$ | $`3/10 + q_0 / 5`$ |
+| Order 3+ (continuation layer) | `(1, 2)` | 3 | $`1/3`$ | $`1/6 + q_0 / 3`$ | $`1/2 + q_0 / 3`$ |
 
-Write each backoff level as the affine operator $`\mathcal{T}_h[P](w) = R_h(w) + b_h P(w)`$, where $`R_h(w)`$ is the retained probability mass at context $`h`$ and $`b_h = \gamma(h)`$ is its backoff weight ($`\sum_w R_h(w) + b_h = 1`$). Composing two adjacent levels gives
+Why does order matter with only one token of history? At order two `reads` is the requested top layer; at order three it is a backoff layer. With $`\varepsilon=10^{-4}`$, the probability of `books` is about **0.5143** and **0.1905**, respectively. Some probability also goes to words other than `books` and `newspapers`.
 
-$$
-(R_1, b_1) \circ (R_2, b_2) = (R_1 + b_1 R_2,\thinspace b_1 b_2)
-$$
+#### Why count each left neighbor just once?
 
-with an empty-continuation context acting as the identity $`(0, 1)`$. On a non-maximal interval $`[a, b]`$ ($`a = \max(1, L_{\min}(v) + 1)`$, $`b \lt L_{\max}(v)`$) of a state with $`\deg_F(v) \gt 0`$, write $`d_t = \hat{D}_{t+1,1}`$ ($`\bar{D}_1`$ for $`t + 1 \gt J`$). Every level $`t \in [a, b]`$ assigns mass $`\frac{1 - d_t}{\deg_F(v)}`$ to each seen continuation $`w`$ with backoff weight $`d_t`$, so the cumulative contribution across the entire interval collapses into a **telescoping sum**:
-
-$$
-\frac{1}{\deg_F(v)} \sum_{t=a}^{b} (1 - d_t) \prod_{j=t+1}^{b} d_j
-= \frac{1}{\deg_F(v)} \sum_{t=a}^{b} \left(\prod_{j=t+1}^{b} d_j - \prod_{j=t}^{b} d_j\right)
-= \frac{1 - \prod_{j=a}^{b} d_j}{\deg_F(v)}
-$$
-
-(with empty product $`\prod_{j=b+1}^{b} d_j = 1`$). Thus whether an interval spans 5 or 50,000 tokens, it is evaluated **exactly in $`O(1)`$ time**.
-
-To prevent floating-point underflow on very long products, the implementation caches both 32-entry block-local prefix products and high-precision log-prefix sums $`A(t) = \sum_{j=1}^{t} \log d_j`$: intra-block intervals divide two cached products, while cross-block or tiny products use
+[Teh (2006)](https://aclanthology.org/P06-1124/) derives Kneser–Ney continuation counting from a hierarchical Pitman–Yor process (HPYP). View each context $`h`$ as a restaurant where each observation of $`h w`$ is a customer ordering dish $`w`$, each table serves a single word, and opening a new table sends one request to the parent restaurant (shorter context). Letting $`t_w`$ be the number of tables serving $`w`$, $`T_\ast = \sum_w t_w`$ total tables, $`d \in [0, 1)`$ the discount, and $`\theta \gt -d`$ the concentration strength, we get
 
 $$
-\prod_{j=a}^{b} d_j = \exp\big(A(b) - A(a - 1)\big)
+P(w \mid h) = \frac{r_w - d \thinspace t_w + (\theta + d T_\ast) q(w)}{Z + \theta}.
 $$
 
-extending linearly with slope $`\log \bar{D}_1`$ beyond $`J`$.
+With one table per observed word type, $`t_w=\mathbf{1}[r_w\gt 0]`$. Each longer context $`u h`$ sends at most one observation of $`w`$ to $`h`$, regardless of how often $`u h w`$ occurs. Summing over left neighbors $`u`$ gives $`c^\ast(h w)`$. Setting $`\theta=0`$ gives the single-discount interpolated Kneser–Ney formula. The any-gram base keeps this counting rule and learns separate discounts for different count categories. Section 6 uses the same predictive equation to interpret the prefix cache weights.
 
-## 4. Queries and sampling
+### 1.3 The unbounded-order limit
 
-### 4.1 Complexity of building and scoring
-
-- **Build**: Parallel suffix-array sorting and Kasai LCP take $`O(M \log M)`$ worst-case time and $`O(M)`$ peak space. Building $`\mathrm{ST}(T^R)`$ across `lcp == 0` boundaries takes $`O(M)`$ time. Virtual-tree Weiner links use direct-climb LCA with an HLD fallback for deep trees. Full-order discount estimation takes $`O(M + J)`$ time. See [measured memory use](guide_en.md#memory-footprint--large-corpora).
-- **Scoring**: Cursor updates take amortized $`O(1)`$ time per token. Backoff visits suffix-link ancestors and evaluates each telescoping interval in $`O(1)`$ time.
-
-### 4.2 Fit once, query multiple orders
-
-The global prior, backoff discounts and repeated-state index do not depend on the query order. A finite-order query needs two additional top-level statistics from the same index.
-
-1. Order-$`n`$ raw-count histogram and $`\hat{D}_n^{\mathrm{raw}}`$: counts $`\ge 2`$ live entirely in $`S_{\mathrm{rep}}`$, while the exact number of length-$`n`$ raw singletons $`n_1^{\mathrm{raw}}(n)`$ follows from subtracting repeated-window occurrences from the $`M - n + 1`$ total length-$`n`$ windows in $`T`$:
+Fix a nonempty history $`h`$. Let $`m`$ be the length of its longest matching suffix with at least one in-vocabulary successor, or zero if no nonempty suffix qualifies. For $`j\gt m`$ the row acts as the identity. Once $`n-1\gt m`$, the only possible raw-count layer lies beyond all active rows. Every remaining layer uses the same continuation counts and discounts for all larger orders. The base prediction therefore reaches its limit at a finite order:
 
 $$
-n_1^{\mathrm{raw}}(n) = (M - n + 1) - \sum_{\substack{
-v \in S_{\mathrm{rep}} \\
-L_{\min}(v) \lt n \le L_{\max}(v)
-}} \mathrm{occ}[v]
+P^{[n]}(y\mid h)=P^{[\infty]}(y\mid h)=P_m(y), \qquad n\ge m+2.
 $$
 
-2. Sparse top-level backoff weights $`\gamma_n`$ only for repeated states covering length $`n - 1`$ (unique suffixes always have top-level backoff weight $`\hat{D}_{n,1}^{\mathrm{raw}}`$).
+Here $`P_m`$ denotes the result of starting at $`P_0`$ and applying $`m`$ continuation rows. For `reads`, $`m=1`$ and the prediction stabilizes at order three. For `reads books`, the final word occurs only at document ends, so $`m=0`$ and the prediction stabilizes at order two. An empty history uses $`P_{\mathrm{emp}}`$ at every order.
 
-### 4.3 Next-token distribution and sampling
+This result concerns the **base model**. Section 3 describes how the implementation combines consecutive layers and limits very long products. The cache in Section 6 also uses matches in the current document.
 
-Given any prefix (possibly empty) and any order $`1 \le n \le \infty`$, walking the same suffix chain accumulates all non-zero edge masses onto the $`P_{\mathrm{cont}}(\cdot \mid h_0)`$ base to return the exact normalized distribution $`P(\cdot \mid h)`$ (`next_probs()`), directly supporting greedy, exact, and temperature-rescaled sampling (`generate()`).
+## 2. Sharing discounts and fitting by leave-one-out likelihood
 
+### 2.1 What makes a good discount?
 
-## 5. Document-level leave-one-out scoring
-
-Evaluating an unbounded model ($`n = \infty`$) directly on its own training set drives BPB near $`0`$, because after a few prefix tokens the cursor enters a unique leaf (`occ == 1`) pointing to the document itself. Classical document-level leave-one-out (LOO) would refit the model $`D`$ times on $`D - 1`$ documents—infeasible for large corpora.
-
-Exploiting `any-gram`'s repeat-only suffix automaton, **a single full-corpus model (zero extra bytes in `.agm`)** can dynamically deduct any excluded document $`e`$ (length $`L_e`$) at scoring time, matching brute-force leave-one-doc-out retraining **to floating-point machine precision ($`\lt 10^{-12}`$)** under fixed global discounts $`\hat{D}_k`$ (and bit-for-bit across the `mmap`, compact in-memory, and `unpack=True` views).
-
-### 5.1 Equivalence-Class Subset Invariance & Document-Local Statistics
-
-Any two substrings $`s_1, s_2`$ belonging to a repeated state $`v \in S_{\mathrm{rep}}`$ share the exact same corpus end-position set $`\mathrm{endpos}_{\mathcal{D}}(v)`$. Intersecting with the stream indices $`P_e \subseteq \{0, \dots, M - 1\}`$ occupied by document $`e`$ preserves equality:
+Suppose a row has only one observed successor $`x`$, seen once. Write $`q`$ for the shorter-context distribution and $`d_1`$ for the singleton discount. The previous section gives
 
 $$
-\mathrm{endpos} _ e(s_1) = \mathrm{endpos} _ {\mathcal{D}}(s_1) \cap P_e = \mathrm{endpos} _ {\mathcal{D}}(s_2) \cap P_e = \mathrm{endpos} _ e(s_2)
+P(x)=1-d_1+d_1 q(x), \qquad P(y)=d_1 q(y)\quad (y\ne x).
 $$
 
-Hence every substring inside state $`v`$ also shares a single document-local occurrence count `occ_e[v]`. Moreover, because the repeated states occurring at position $`i`$ are exactly the suffix-link ancestors of its representative state $`r_i`$, a single $`O(L_e)`$ scan recording only each position's representative $`r_i`$ followed by one $`O(|T_e|)`$ bottom-up topological merge on the induced suffix-link tree suffices to compute per visited repeated state $`v`$:
+A small $`d_1`$ favors another occurrence of $`x`$ in the next document. A large $`d_1`$ reduces the loss if another word follows instead. We can learn how often each outcome occurs by predicting each document in turn. A shared discount table lets this singleton benefit from the evidence in other rows.
 
-- `occ_e[v]`: occurrences of $`v`$ in $`e`$ (if `occ_e[v] == occ[v]`, state $`v`$ vanishes and is skipped during matching/backoff);
-- `eff_e[v]` and sparse continuation edges `next_e[v]`: non-separator continuations following $`v`$ inside $`e`$ (typically 1–2 edges per state);
-- The exact corpus span $`[e_{\mathrm{beg}},\, e_{\mathrm{end}})`$ of $`e`$ when $`e`$ is unique in the corpus (located beforehand by Section 5.4's exact or overlap match; if $`e`$ appears $`\ge 2`$ times in training, none of its substrings belong to a single document's unique leaf, so no span needs locking), allowing $`O(1)`$ filtering of all unique leaves belonging to $`e`$.
-
-### 5.2 Exact Three-Way Decomposition of $`c^\ast(v)`$ Deduction
-
-For any surviving repeated state $`v`$ (longest string $`s`$, length $`L_v = \mathrm{len}[v]`$), the exact drop $`\delta_e(v)`$ in left-continuation count $`c^\ast(v)`$ upon removing $`e`$ is the sum of three disjoint cases:
-
-1. **Vanishing repeated left extensions**: In $`\mathrm{ST}(T^R)`$, each child $`u \in S_{\mathrm{rep}}`$ with $`\mathrm{link}[u] = v`$ corresponds bijectively to one distinct in-document left neighbor occurring $`\ge 2`$ times; if `occ_e[u] == occ[u]`, add $`+1`$;
-2. **Vanishing unique in-document left extensions**: At position $`i \ge L_v`$ in $`e`$, if the longest repeated match is $`v`$ (`l_rep == L_v`) and extending one token left enters a unique leaf belonging to $`e`$, that left neighbor occurs only once corpus-wide—add $`+1`$;
-3. **Vanishing document-start left neighbor $`\mathrm{SEP}`$**: Whenever the document prefix $`\mathrm{SEP} \cdot e[0 \dots i]`$ is corpus-unique (equivalently, no other training document starts with $`e[0 \dots i]`$, so the first unique index equals the longest common prefix of $`e`$ with all other training documents) while $`e[0 \dots i]`$ is the maximal string of $`v`$ ($`\mathrm{len}[v] = i + 1`$), add $`+1`$.
-
-For any surviving transition $`u = \mathrm{trans}_F(v, w)`$ at context length $`k \ge 1`$, the LOO continuation count $`c^{\ast\prime}(h_k w)`$ is therefore $`\mathrm{cstar}[u] - \delta_e(u)`$ when $`u \in S_{\mathrm{rep}}`$ and $`\mathrm{len}[u] = k + 1`$, $`1`$ for non-maximal or other-document leaf transitions, and $`0`$ if $`u`$ vanishes. At $`k = 0`$, treating the root as the length-0 context with $`u = \mathrm{root}[w]`$ yields the LOO 1st-order continuation count $`c^{\ast\prime}(w)`$ by the exact same formula.
-
-### 5.3 $`O(1)`$ Incremental Backoff-Weight Updates
-
-Only continuations $`w' \in \mathrm{next}_e[v]`$ change count when removing $`e`$, so backoff weights update differentially without rescanning all global outgoing edges:
-
-- **Top level (finite $`n \ge 2`$)** with $`C'(v) = C(v) - \mathrm{eff}_e[v]`$:
+For comparison, classical Modified Kneser–Ney can estimate discounts from a histogram of counts. Write $`n_{k,r}`$ for the number of order-$`k`$ entries with count $`r`$. Where the denominators are nonzero, Chen and Goodman give the estimate
 
 $$
-\gamma_n'(v) = \frac{\gamma_n(v)\thinspace C(v) - \sum_{w' \in \mathrm{next} _ e[v]} \Big[D_n\big(c(v, w')\big) - D_n\big(c(v, w') - c_e(v, w')\big)\Big]}{C'(v)}
+Y_k=\frac{n_{k,1}}{n_{k,1}+2 n_{k,2}},\qquad
+D_{k,r}=r-(r+1)Y_k\frac{n_{k,r+1}}{n_{k,r}}\quad(r=1,2,3).
 $$
 
-- **Maximal continuation level ($`k = \mathrm{len}[v]`$)** with
+In particular, $`D_{k,1}=Y_k`$ approaches one when doubletons are rare relative to singletons. Leave-one-out fitting evaluates the cost of predicting other documents directly. Both approaches support interpolated backoff; they use different evidence to determine the discounts.
+
+### 2.2 From one row to the discount table
+
+A separate discount for each context would leave rare contexts with little evidence from other documents. The model shares parameters along three axes. `lm.base_params` has shape `(7, 4, 3)` with zero-based indices.
+
+| Axis | Groups in array order | Selected by |
+| :--- | :--- | :--- |
+| Order | 2, 3, 4, 5, 6, 7, 8 and above | The layer order $`k=j+1`$ |
+| Row total | 1–4, 5–32, 33–256, 257 and above | The total $`Z`$ for the counts used by the layer |
+| Successor count | 1, 2, 3 and above | The positive count $`r_y`$ of this successor |
+
+For instance, at order two, the top row for `reads` has total 5 and `books` has count 3, selecting `base_params[0, 1, 2]`. At unbounded order the same row uses continuation counts. Its total is 3 and `books` has count 1, selecting `base_params[0, 0, 0]`. During LOO, choose the bins after exclusion. Orders eight and above share discounts but retain matches of their own lengths.
+
+This gives $`7\times4\times3=84`$ parameters. Each cell in the figure below shows the three indices into `base_params.ravel()`. The two discounts above have indices 5 and 0, respectively. Write $`a=1,2,3`$ for the three successor count categories and $`b`$ for the row bin. Each parameter has bounds and a reference value:
 
 $$
-T'(v) = T(v) - \sum_{w' \in \mathrm{next}_e[v]} \big(c^\ast(v, w') - c^{\ast\prime}(v, w')\big)
+d_{k,b,a}\in [\eta,a-\eta], \qquad d^{(0)}_{k,b,a}=a/2, \qquad \eta=10^{-4}.
 $$
 
-The updated backoff weight is
+The lower bound reserves positive backoff mass in each nonempty row. The upper bound retains positive direct mass for each observed successor. Starting from either unigram distribution, the base therefore assigns positive probability to every vocabulary token in real arithmetic. The bound margin $`\eta`$ has the same numerical value as the unigram smoothing constant $`\varepsilon`$ but serves a different purpose.
+
+### 2.3 How do documents predict one another?
+
+Collect the 84 parameters in $`\theta`$. To predict document $`d`$, define $`c`$ and $`c^\ast`$ on all the other documents, giving $`P^{(-d)}_\infty`$. For instance, after excluding document 4, `reads newspapers` still occurs in document 5, but its only left neighbor is `rarely`. All these predictions share the same $`\theta`$. In natural log units, the objective combines leave-one-out negative log likelihood with a quadratic penalty:
 
 $$
-\gamma_{k+1}'(v) = \frac{\gamma_{k+1}(v)\thinspace T(v) - \sum_{w' \in \mathrm{next} _ e[v]} \Big[D_{k+1}\big(c^\ast(v, w')\big) - D_{k+1}\big(c^{\ast\prime}(v, w')\big)\Big]}{T'(v)}
+\mathcal J(\theta) = -\sum_{d=1}^{N_{\mathrm{doc}}} \sum_{t=0}^{L_d - 1} \ln P_\infty^{(-d)}\bigl(w_{d,t} \mid w_{d,0:t};\thinspace \theta\bigr) + \frac{\mu}{2}\bigl\lVert\theta - \theta^{(0)}\bigr\rVert_2^2.
 $$
 
-- **Non-maximal telescoping intervals**: Subtract vanished edges in `next_e[v]` from $`\deg_F(v)`$ to get $`\deg'_F(v)`$; surviving edges still satisfy $`c^\ast = 1`$, so the interval product $`P = \prod_{j=a}^{b} \hat{D}_{j+1,1}`$ remains exact in $`O(1)`$;
-- **1st-order base**: $`P'_{\mathrm{emp}}(w) = \frac{c(w) - c_e(w) + \varepsilon}{(N - L_e) + \varepsilon V}`$, and $`P'_1(w)`$ updates similarly via single-token $`\delta_e`$.
+Here $`\mu=10^{-4}`$, and $`\theta^{(0)}`$ collects the reference values above. If no leave-one-out prediction uses a bin, only the penalty constrains its parameter. `train_bits()` reports the prediction cost in bits: the first term divided by $`\ln 2`$, subject to the numerical clipping in §1.1.
 
-To check the counts, fix the discount tables, class partition and selected rows. Recount the remaining documents explicitly and compare the token probabilities with those from exclusion. A complete refit may also change the discounts and class assignments. See the [test protocol](../tests/README_en.md) for the two comparisons.
-
-### 5.4 Selecting the document to exclude
-
-A single finite numeric parameter `loo` $`\le 1`$ unifies standard scoring, fixed-discount document-level LOO, and anti-contamination scoring (negative values, default `-1.0`, disable LOO; $`\tau \in [0, 1]`$ sets the overlap threshold):
-
-1. **Exact full-document check**: Advance from `root[SEP]` over $`d[0 \dots L - 1]`$ and trailing $`\mathrm{SEP}`$ to test whether $`\mathrm{SEP} \cdot d \cdot \mathrm{SEP}`$ occurs in `corpus`. If so, $`d \in \mathcal{D}`$ is a 100% verbatim training document (whether unique or duplicated $`\ge 2`$ times in $`\mathcal{D}`$): its overlap is $`1`$, so we set $`e = d`$ and deduct one exact copy (locking its unique span $`[e_{\mathrm{beg}},\, e_{\mathrm{end}})`$ immediately when unique);
-2. **Unique-span union coverage**: Otherwise, scan $`d`$ forward once: whenever position $`i \in \{0, \dots, L - 1\}`$ lands in a unique leaf (`occ == 1`) with match length $`l_i`$, the entire closed interval $`[i - l_i + 1,\, i]`$ matches the unique enclosing training document $`d'`$ (located via `SEP` in `corpus`). Define the **discontinuous unique overlap rate** as the union coverage of these spans:
+**How does one row contribute to the gradient?** Fix the shorter-context distribution $`q`$. Let $`m_a`$ count the successors in category $`a`$, and let $`I_a(y)`$ indicate whether the target is in that category. Increasing the discount changes both the target's direct mass and the row's backoff mass:
 
 $$
-\mathrm{overlap}(d, d') = \frac{1}{L}\left|\bigcup_{\substack{
-0 \le i \lt L \\
-\text{leaf}(i) \in d'
-}} [\thinspace i - l_i + 1,\thinspace i\thinspace]\right| \in [0, 1]
+\frac{\partial P(y)}{\partial d_a}=\frac{m_a q(y)-I_a(y)}{Z}.
 $$
 
-Because every suffix-automaton step increases match length by at most 1 ($`l_i \le l_{i-1} + 1`$), both interval endpoints $`i - l_i + 1`$ and $`i`$ are **monotonically non-decreasing**, so a single `last_end` integer per candidate document computes the exact union size in $`O(1)`$ per step. Taking $`d^\ast = \arg\max_{d'} \mathrm{overlap}(d, d')`$, we deduct $`e = d^\ast`$ iff $`\mathrm{overlap}(d, d^\ast) \gt 0`$ and $`\mathrm{overlap}(d, d^\ast) \ge \tau`$.
+In the continuation row for `reads`, the only singleton is `books`. Increasing its discount changes the probability of `books` at rate $`(q_0-1)/3`$ and that of `newspapers` at rate $`q_0/3`$. Each longer context multiplies this derivative by its own $`\gamma`$. If the same parameter occurs in several layers, sum their contributions. Finally, $`\mathrm d(-\ln P)=-\mathrm dP/P`$ converts probability derivatives to a loss gradient.
 
-The threshold has four useful regimes:
+### 2.4 When does the envelope theorem apply?
 
-- **`loo < 0`** (default `-1.0` for scoring): use the entire training corpus.
-- **`loo=0`**: after the exact-match check, any positive coverage suffices to exclude the best match.
-- **`loo=0.5`** (or any $`0 \lt \tau \lt 1`$): exclude $`d^\ast`$ when its unique spans cover at least the fraction $`\tau`$ of the query.
-- **`loo=1`**: exclude one exact match or a document covering the entire query. A short excerpt can have full coverage. If multiple training documents are identical, at most one copy is removed.
-
-## 6. Deletion perturbation
-
-`score_delete_words()` estimates how many bits a corpus would save by splitting every original occurrence of a token. Each candidate starts from the same segmentation. The left side scores the blocks replacing the source; the right side covers all other positions, including count effects in other documents. The estimated change in loss is `-(left_gain + right_gain)`.
-
-For uncached unigrams on the training corpus, the result is exact at fixed vocabulary size. Higher orders update local rows and restore at most eight downstream positions per occurrence. See [Deletion perturbations](perturbation_en.md) for a worked example, the [refit reference](perturbation_en.md#2-position-aligned-refitting), and [how to extend the model](perturbation_en.md#7-implementing-a-perturbation-for-a-new-feature).
-
-## 7. Online Document Cache (`cache`)
-
-Suppose an article repeatedly mentions a “suffix automaton”. The second time we read “suffix”, we have two clues: **“automaton” has appeared in this article**, and **it has followed “suffix”**. One clue is a token count; the other is a follower count for a particular context. The online document cache uses both to refine the global prediction.
-
-> Each document starts with an empty cache. Predict at position $`t`$ using earlier tokens only, then update the counts with the observed token. Positions here start at zero, so $`t`$ is also the prefix length.
-
-### 7.1 Which tokens have appeared in this document?
-
-Let $`h = w_{\lt t}`$ be the current prefix, $`c_t(w)`$ the number of occurrences of $`w`$ in it, and $`U_t`$ the number of distinct tokens. Along with $`P_{\mathrm{AG}}(w \mid h)`$, the global model computes $`b(h)`$, the product of the backoff weights down to order 1.
-
-At $`t = 0`$, use the global prediction directly. Otherwise each token contributes half a count on its first occurrence and one per repeat: $`a(c)=\max(c-1/2,0)`$. Weight the global prediction by the number of distinct tokens $`U_t`$ and scale the discounted document counts by $`b(h)`$:
+A small example separates **parameter changes** from **loss changes**. Let $`s`$ describe a continuous change in the data and let $`a`$ be a scalar parameter. Consider
 
 $$
-P^{(1)}(w \mid h) = \frac{U_t P_{\mathrm{AG}}(w \mid h) + b(h)a(c_t(w))}{U_t + b(h)(t-U_t/2)}.
+J(a,s)=1+s+\tfrac12(a-s)^2.
 $$
 
-At full backoff, $`b(h)=1`$, this gives Witten–Bell interpolation on discounted counts. For fixed prefix counts, a smaller $`b(h)`$ reduces the weight of the document frequencies.
+The optimum is $`a^\ast(s)=s`$. Starting at $`s=0`$, refitting increases the objective by $`s`$; freezing $`a=0`$ increases it by $`s+s^2/2`$. The parameters differ by $`s`$, yet the objectives differ by just $`s^2/2`$. The two curves on the right share a tangent at the origin.
 
-### 7.2 What has followed this context before?
+![Left: discount groups from order two through eight and above. Right: objective changes with refitted and frozen parameters in a smooth example.](assets/loo_mle_envelope_en.svg)
 
-At $`n = 1`$, the preceding section gives the final prediction. Otherwise, walk backward from the most recent token, matching suffixes of length $`1, 2, \dots`$ until the first missing suffix, the beginning of the document, or the limit $`n-1`$.
-
-**Prediction.** A suffix of length $`j=k-1`$ corresponds to a trie node $`u`$ with follower counts $`c_u(w)`$, total count $`Z_u=\sum_w c_u(w)`$ and $`U_u`$ distinct followers. A suffix match provides more specific local evidence, so use $`f_j=b(h)^{1/4}`$, setting $`f_j=1`$ at the finite-order limit $`j=n-1`$. Apply the same half-count discount as in the frequency layer:
+More generally, let $`s`$ vary the data smoothly and let $`\theta^\ast(s)`$ be a differentiable path of local optima of the same objective $`J`$ with fixed box constraints. The chain rule gives
 
 $$
-P^{(k)}(w \mid h) = \frac{U_u P^{(k-1)}(w \mid h) + f_j a(c_u(w))}{U_u + f_j(Z_u-U_u/2)}.
+\frac{\mathrm d}{\mathrm ds}J(\theta^\ast(s),s)
+=\partial_s J(\theta^\ast(s),s)
++\nabla_\theta J(\theta^\ast(s),s)^\top\frac{\mathrm d\theta^\ast(s)}{\mathrm ds}.
 $$
 
-**Update.** After reading $`w_t`$, update the document counts and the followers of all matched nodes. Create at most one node at the first missing edge, with $`w_t`$ as its first follower. A length-$`L`$ document therefore adds at most $`L`$ nodes. A node counts followers from its creation onward; it does not revisit earlier positions.
+Interior coordinates have zero partial derivative by first-order optimality. Coordinates pinned to the same bound have zero parameter derivative. The last term therefore vanishes, so the frozen and refitted objectives have equal first derivatives. If both curves have bounded second derivatives locally, their difference is $`O(s^2)`$.
 
-**Normalization.** Each distinct follower loses half a count exactly once, so the discounted counts sum to $`t-U_t/2`$ and $`Z_u-U_u/2`$, respectively. If the previous prediction sums to one, so does the next. This gives the distribution used by `next_probs()` and `generate()`.
+**Which objective are we scoring?** For the base model, $`J`$ can be the regularized LOO objective. At an interior solution the prediction term alone has gradient $`-\mu(\theta^\ast-\theta^{(0)})`$, which can leave a residual. Finite-order scoring, turning off LOO, and composing separately fitted extensions each require a fresh check of stationarity. A discrete edit may also change bins, alter successor sets, or trigger reclustering. [Replacement perturbation](perturbation_en.md) measures the approximation error and the effect of refitting separately.
 
-**Leave-one-out.** The deduction in Section 5 affects the global prediction and backoff mass, not the document prefix. In fixed-discount tests, per-token differences from removing the training document, refitting, and enabling the cache were below $`10^{-11}`$.
+### 2.5 Full-corpus objective and numerical solution
 
-#### Connection to the Pitman–Yor process
+The objective sums over documents. Permuting the documents preserves each prefix, the counts in all other documents, and the total objective. Changing word order within a document or moving document boundaries changes the prediction problem. The solver uses the training token count $`N`$ to select a strategy:
 
-Both cache layers mix local counts with the previous prediction $`q(w)`$. The frequency layer uses $`q=P_{\mathrm{AG}}`$ and $`f=b(h)`$; a suffix layer uses $`q=P^{(k-1)}`$ and $`f=f_j`$. Write $`c_w,Z,U`$ for the local count of token $`w`$, the total count and the number of distinct tokens.
+| Base training size | Solution strategy |
+| :--- | :--- |
+| $`0\lt N\le 2{,}500{,}000`$ | Record the backoff layers after exclusion on a `PartTape` and reuse it for up to 30 box-constrained Newton iterations, with step-size checks and backtracking. |
+| $`N\gt 2{,}500{,}000`$ | When starting from scratch, initialize on documents selected by content fingerprint. Stream the full corpus for the objective and gradient, simplifying the curvature contribution of less influential layers. A refit may start from existing discounts. |
 
-Under the one-table-per-type approximation from Section 1.2, token $`w`$ occupies $`t_w=\mathbf{1}[c_w\gt 0]`$ tables, giving $`U`$ tables in total. Set the discount to $`d=1/2`$ in [Teh (2006), Eq. (12)](https://aclanthology.org/P06-1124.pdf#page=5). For a nonempty layer with $`f\gt 0`$, set the strength to $`\theta=U(1/f-1/2)`$. Multiplying the numerator and denominator by $`f`$ gives the cache formula exactly:
+Initialization compares a 64-bit content fingerprint to a threshold. Documents sharing a fingerprint are selected or skipped together. This makes selection independent of input position and requires no random draws. The final steps use the entire corpus. The finite iteration budget means that initialization, stopping criteria and floating-point reduction order can affect the solution.
 
-$$
-P(w)=\frac{c_w-\tfrac12 t_w+(\theta+U/2)q(w)}{Z+\theta}
-=\frac{f\thinspace a(c_w)+Uq(w)}{U+f(Z-U/2)}.
-$$
+**Reconstruct one row using learned discounts.** Section 1 used a constant discount to keep the arithmetic simple. Encode our five documents with `7` for `reads`, `8` for `books`, and `9` for `newspapers`. We can reconstruct the predicted probability of `books` after `reads` directly from the fitted parameters:
 
-This identity explains the gate: each distinct token loses half a count exactly once, while a smaller $`f`$ raises the effective strength $`\theta`$ and gives the previous prediction more weight. If $`f=0`$ or the layer is empty, return $`q(w)`$ directly. The correspondence is at the level of a single predictive update; `any-gram` computes the weights directly from the current prefix and global backoff mass.
+```python
+import numpy as np
+from any_gram import AnyGram
 
-### 7.3 How does splitting a token affect the cache?
+docs = [[u, 4, 5, 6, 7, y] for u, y in [(0, 8), (0, 8), (1, 8), (2, 9)]]
+docs.append([3, 10, 7, 9])
+with AnyGram().fit(docs) as lm:
+    eps = 1e-4
+    q = (1 - eps) / 14 + eps / 11
+    d1, d2, _ = lm.base_params[0, 0]
+    p = (1 - d1 + (d1 + d2) * q) / 3
+    assert np.isclose(p, lm.ntp([7], order='inf')[8])
+    print(f'{p:.6f}')  # 0.333305
+```
 
-A split changes both global probability and the backoff mass used for gating. Replay the edited suffix path with the new pair, then account for changes in document hits, prefix length and distinct token count. For finite differences, interval sums of prefix gradients and interaction checks, see [Deletion perturbations §6](perturbation_en.md#6-online-document-cache).
+## 3. Linear-space index & telescoping interval jumps
 
-Check each candidate by replacing its occurrences and refitting separately. Compare the change in loss, the rank of the candidate and the final decision to keep or delete it. A small error can reverse the decision when the estimated gain is close to zero. See the [test protocol](../tests/README_en.md).
+A stream of length $`M`$ has $`M(M+1)/2`$ nonempty substring intervals. The recursion in §1 seems to call for one row per distinct context. Start with a smaller question: what can `and reads`, `down and reads`, and `sits down and reads` share?
 
-## 8. Word class learning (`cls`)
+### 3.1 `endpos` equivalence classes
 
-Suppose the corpus contains “Beijing's subway” and “Shanghai's subway”. When predicting the word after “Shenzhen's”, backing off to the possessive marker alone loses the fact that it follows a city name. Can we retain that clue?
-
-**Which words should we group?** Let $`g(w)`$ be the class of word $`w`$. [Brown et al. (1992)](https://aclanthology.org/J92-4003.pdf#page=5) first predict a class from the preceding classes, then choose a word from that class. For a bigram model,
-
-$$
-P_{\mathrm{B}}(y\mid x)=P(g(y)\mid g(x))\thinspace P(y\mid g(y)).
-$$
-
-If “subway” and “bus” share a class, changing the history can change the probability of that class, but the odds of “subway” versus “bus” stay fixed. `any-gram` uses the class of the word about to drop out of the history. When backing off from “Shenzhen's” to the possessive marker, the information that Shenzhen is a city can still help distinguish individual followers.
-
-**Learn from bigram types.** Let $`X,Y`$ be adjacent words. Brown et al. count occurrences and show that in the long-text limit the maximum-likelihood bigram class partition maximizes $`I(g(X);g(Y))`$ ([Eq. (9)](https://aclanthology.org/J92-4003.pdf#page=5)). Following the continuation counting rule, `any-gram` gives each distinct within-document bigram one vote and seeks to maximize $`I(g(X);Y)`$. For a common distribution and partition, the chain rule gives
-
-$$
-I(g(X);Y)=I(g(X);g(Y))+I(g(X);Y\mid g(Y)).
-$$
-
-The second term measures how much the preceding class tells us about **which word within the next class** to choose. We equivalently minimize $`H(Y\mid g(X))`$. Sort by decreasing number of distinct followers, breaking ties by token ID. Seed up to 64 classes, assign the remaining words greedily, then remove and reassign each word once. Words without followers start in class zero. All orders share the partition.
-
-**Partition the left extensions.** When backing off from $`xh`$ to $`h`$, keep the words in $`h`$ and pool evidence by $`a=g(x)`$. If the three cities share a class, Beijing and Shanghai each cast one vote for “subway” after the possessive marker. In general,
+Concatenate all $`N_{\mathrm{doc}}`$ training documents with a reserved separator $`\mathrm{SEP} = V \notin \mathcal V`$ into one stream of length $`M = N + N_{\mathrm{doc}} + 1`$:
 
 $$
-C(y)=\left|\lbrace x':g(x')=a,\quad c(x'hy)\gt 0\rbrace\right|,\qquad Z=\sum_y C(y),\qquad U=\left|\lbrace y:C(y)\gt0\rbrace\right|.
+T = \mathrm{SEP}\thinspace d_1\thinspace \mathrm{SEP}\thinspace d_2\thinspace \mathrm{SEP}\thinspace \cdots\thinspace d_{N_{\mathrm{doc}}}\thinspace \mathrm{SEP}.
 $$
 
-Count only within-document types. Even if “Beijing's subway” occurs ten times, Beijing still casts just one vote for this follower.
+Index positions from 0, and let $`E(s) = \mathrm{endpos}(s)`$ be the set of ending positions of $`s`$ in $`T`$. On our 5-document corpus ($`M = 34`$):
 
-**How much weight should the class receive?** In [Brown et al.'s trigram experiment](https://aclanthology.org/J92-4003.pdf#page=10), the word and class models had perplexities of 244 and 271 on the Brown corpus. Interpolating them brought perplexity down to 236. `any-gram` weights the class evidence separately for each row. The first vote discovers a follower. The remaining $`Z-U`$ votes confirm previous discoveries. Keep the word model when $`Z=U`$. Otherwise the repeated votes determine the class weight, and a half-count discount determines the distribution over followers:
+| String $`s`$ | End-position set $`E(s)`$ | Raw count $`c(s)`$ |
+| :--- | :--- | ---: |
+| `reads` | 5, 12, 19, 26, 31 | 5 |
+| `and reads` | 5, 12, 19, 26 | 4 |
+| `down and reads` | 5, 12, 19, 26 | 4 |
+| `sits down and reads` | 5, 12, 19, 26 | 4 |
+| `Wang sits down and reads` | 5, 12 | 2 |
+
+A suffix automaton (SAM) groups substrings with the same set of end positions into one state $`v`$. The diagram shifts each selected position one step to the right to get the end of the extended string. Positions 5, 12, and 19 are followed by `books`; position 26 is followed by `newspapers`.
+
+![Three contexts share four end positions and raw successor counts, but the longest has different continuation counts.](assets/suffix_rows_en.svg)
+
+Two properties explain why one set of transitions suffices:
+- **Contiguous lengths**: Every member of state $`v`$ is a suffix of its longest string (length $`L_v = \mathrm{len}[v]`$). Dropping leftmost tokens can only enlarge $`E(s)`$; letting $`p(v) = \mathrm{link}[v]`$ be the parent state where $`E(s)`$ strictly enlarges for the first time ($`L_0 = 0`$), state $`v`$ covers the exact contiguous length interval $`L_{p(v)} \lt j \le L_v`$.
+- **Identical right extensions**: Appending $`w`$ selects positions in $`E(s)`$ followed by $`w`$ and shifts them by $`+1`$, depending solely on $`E(s)`$ and $`w`$.
+
+The illustrated state covers lengths 2, 3, and 4. Its parent is `reads` (length 1), since dropping `and` adds end position 31. For $`M\ge 3`$, a standard suffix automaton has at most $`2M-1`$ states and $`3M-4`$ transitions, giving a linear-size index. The last two columns raise a further question: **why can identical raw counts give different continuation counts?** Section 3.4 answers it by examining left neighbors.
+
+### 3.2 From end positions to the reversed suffix tree
+
+Reverse the stream: $`T^R[i]=T[M-1-i]`$. String $`s`$ ends at $`p`$ in $`T`$ exactly when $`s^R`$ starts at $`M-1-p`$ in $`T^R`$. Finding equal end-position sets thus amounts to finding **prefixes shared by the same set of reversed suffixes**.
+
+Build a trie of the nonempty suffixes of the reversed stream, mark the end of each suffix, then compress paths with no intermediate branch or endpoint. Along a compressed edge, the set of covered suffixes stays fixed. It changes at a branch or a suffix endpoint. This is the duality between the suffix-link tree and the reversed suffix tree. In practice, lexicographically sorting the suffixes gives the suffix array $`\mathrm{SA}_R`$. Longest common prefix lengths (LCPs) of adjacent suffixes determine the branch depths. Each subtree covers a contiguous rank interval $`[l,r]`$:
+
+| Forward SAM state $`v`$ | Reversed suffix tree $`\mathrm{ST}(T^R)`$ counterpart |
+| :--- | :--- |
+| Maximal string length $`L_v`$ | Root-to-node string depth |
+| Raw frequency $`\mathrm{occ}[v]`$ | Number of suffixes in the interval, $`r-l+1`$ |
+| Continuation count `cstar[v]` of the longest string | Number of distinct next symbols below the node. A suffix ending exactly here has no next symbol. |
+
+A right neighbor after reversal is a left neighbor in the original stream. Thus $`\mathrm{SEP}`$ counts as a left neighbor at document starts. When predicting a successor, only vocabulary tokens receive mass. Subtract occurrences at document ends from the raw total for each nonempty context of vocabulary tokens, counting a missing transition as zero:
 
 $$
-\lambda=\frac{Z-U}{Z},\qquad Q(y)=\frac{\max(C(y)-1/2,0)}{Z-U/2}.
+Z_{\mathrm{raw}}(v) = \mathrm{occ}[v] - \mathrm{occ}\bigl[\mathrm{trans}(v, \mathrm{SEP})\bigr].
 $$
 
-For empty $`h`$, refine the continuation base to $`(1-\lambda)P_1+\lambda Q`$. For nonempty $`h`$, let $`R(y)`$ and $`\gamma`$ denote the direct mass and backoff weight of its continuation row. Replace only the direct term:
+Rare substrings can be represented by their positions. For a 32-bit index, let $`B`$ denote `leaf_base`. Lengths and frequencies refer to the training stream.
+
+| State ID range | Representation | Where the information comes from |
+| :--- | :--- | :--- |
+| $`[0,n_{\mathrm{hot}})`$ | `FlatNode24` | Root and regular explicit nodes, each using 24 bytes for a suffix link, row statistics, and edge information. |
+| $`[n_{\mathrm{hot}},n_{\mathrm{states}})`$ | `ColdNode12` | Explicit nodes whose lengths, frequencies, successor statistics, and other fields fit the narrow encoding. |
+| $`[n_{\mathrm{states}},B)`$ | `Pair2` | Two occurrences. Store both end positions and read neighbors from the stream. |
+| $`[B,B+M)`$ | `Leaf` | One occurrence. Encode end position $`p`$ as $`B+p`$ and read $`T[p+1]`$ when a successor exists. |
+
+Strings occurring at least three times use explicit nodes. A 64-bit index uses 64-byte `FlatNode` entries and wider positions in `Pair2`. The vocabulary size and the range of destination IDs jointly determine whether edges use 5, 6, or 8 bytes. See [Implementation](implementation_en.md) for details.
+
+### 3.3 How do reversed suffixes yield forward transitions?
+
+Extending $`s\mapsto s w`$ on the right corresponds to extending $`s^R\mapsto w s^R`$ on the left, a Weiner link. We derive the transition from suffix-array ranks below. Readers interested in scoring can go directly to §3.4.
+
+**Step 1: group ranks by successor.** Let the suffix at rank $`i`$ start at $`p=\mathrm{SA}_R[i]`$. Its forward end position is $`M-1-p`$. For $`p\gt 0`$, the forward successor is the token immediately before the reversed suffix:
 
 $$
-R'(y)=(1-\lambda)R(y)+\lambda(1-\gamma)Q(y).
+w=T[M-p]=T^R[p-1].
 $$
 
-Both distributions allocate mass $`1-\gamma`$, preserving normalization and the backoff mass used by the cache. Keep higher-order rows only when their leave-one-type-out gain pays for the coding budget. Document starts and unigram queries use the empirical base. Document exclusion freezes labels, row selection and discounts, removing a vote when the last occurrence of its type disappears.
+This is the preceding-character operation of the Burrows–Wheeler transform (BWT), skipping $`p=0`$ to avoid wrapping around. Group ranks by $`w`$, preserving the order $`i_0\lt i_1\lt\cdots`$ within a bucket.
 
-> Reference: Peter F. Brown, Vincent J. Della Pietra, Peter V. deSouza, Jenifer C. Lai, and Robert L. Mercer. [*Class-Based n-gram Models of Natural Language*](https://aclanthology.org/J92-4003/). Computational Linguistics 18(4), 1992, pp. 467–480. See [§3, Eq. (9)](https://aclanthology.org/J92-4003.pdf#page=5) and the [interpolation experiment on p. 476](https://aclanthology.org/J92-4003.pdf#page=10).
+**Step 2: rank the left extensions.** Prepending $`w`$ to every suffix in a bucket preserves lexicographic order. Let $`B[w]`$ be the first rank of a suffix starting with $`w`$. Entry $`a`$ in the bucket, counted from zero, would ordinarily map to $`B[w]+a`$. One position must be skipped: the single-token suffix consisting of the final $`\mathrm{SEP}`$ cannot arise by prepending to a nonempty suffix. Writing its rank as $`r_{\mathrm{last}}`$ gives
+
+$$
+\mathrm{LF}(w,a)=B[w]+a+\mathbf{1}\bigl[w=\mathrm{SEP}\thinspace\land\thinspace B[w]+a\ge r_{\mathrm{last}}\bigr].
+$$
+
+The special rank and the bucket offsets suffice to compute this mapping during edge construction.
+
+**Step 3: identify the destination.** Intersect the source node's suffix-array interval with the ranks in bucket $`w`$. An empty intersection means there is no edge. Otherwise the selected entries form a contiguous bucket range $`[a,b]`$:
+
+- One entry: the unique end position after extension is $`M-\mathrm{SA}_R[i_a]`$.
+- Two entries: store both end positions in `Pair2`.
+- Three or more entries: the first and last extended suffixes determine the longest common prefix of the whole range. Their lowest common ancestor (LCA) in the reversed suffix tree is the destination.
+
+A monotone stack maintains the relevant nodes and their common ancestors in rank order, forming a virtual tree. One virtual edge can span several source states. Those covering the same bucket range share a destination. The implementation climbs parent pointers for trees of depth at most 512 and uses heavy-light decomposition for deeper trees.
+
+### 3.4 Non-longest-suffix lemma and shadow states
+
+Return to the three contexts in §3.1. The continuation count depends on the left neighbors of the context **with its successor appended**. Changing the length of the context moves the position where we look for the left neighbor.
+
+| Context | Left neighbors when followed by `books` | Left neighbors when followed by `newspapers` |
+| :--- | :--- | :--- |
+| `and reads` (len 2) | `down` | `down` |
+| `down and reads` (len 3) | `sits` | `sits` |
+| `sits down and reads` (len 4, maximal) | `Wang`, `Li` | `Zhou` |
+
+Every live edge at non-maximal lengths has continuation count exactly 1; only the maximal string can exceed 1.
+
+**Lemma (non-longest suffix).** Let $`s_j`$ be a length-$`j`$ substring in state $`v`$ with $`L_{p(v)} \lt j \lt L_v`$. Then every occurrence of $`s_j`$ has the exact same left neighbor, and for every $`w \in \mathcal V`$,
+
+$$
+c^\ast(s_j w) = \mathbf{1}\bigl[c(s_j w) \gt 0\bigr].
+$$
+
+**Proof.** Because $`j \lt L_v`$, state $`v`$ also contains a length-$`(j + 1)`$ string $`u s_j`$ with $`E(u s_j) = E(s_j)`$. Every occurrence of $`s_j`$ in $`T`$ is therefore immediately preceded by the same token $`u`$. Restricting to occurrences followed by $`w`$ selects a subset of $`E(s_j)`$, whose sole left neighbor remains $`u`$. Thus $`c^\ast(s_j w) = 1`$ whenever $`c(s_j w) \gt 0`$, and $`0`$ otherwise. Q.E.D.
+
+Let $`A_v`$ be the set of vocabulary followers of state $`v`$ and $`g_v = |A_v|`$ its out-degree. At any non-maximal length with $`g_v \gt 0`$, the row total is $`g_v`$, every live edge has count 1, the row bin is $`b = \mathrm{rbin}(g_v)`$, and the discount sum is $`g_v d_{j+1, b, 1}`$. Canceling $`g_v`$ gives
+
+$$
+\gamma_j = d_{j+1, b, 1}, \qquad R_j(w) = \frac{1 - d_{j+1, b, 1}}{g_v}\thinspace \mathbf{1}[w \in A_v].
+$$
+
+This formula applies to continuation layers. Handle the raw-count top layer of a finite-order query separately.
+
+**Counting left neighbors at the longest length.** Let $`s`$ have length $`j=L_v`$. To look up $`c^\ast(s w)`$, follow the edge labeled $`w`$. For an existing edge there are three cases:
+
+| Destination | Computing $`c^\ast(s w)`$ |
+| :--- | :--- |
+| Explicit node $`u`$ | If $`j+1=L_u`$, read `cstar[u]`. If $`j+1\lt L_u`$, the lemma applied to the destination gives 1. |
+| `Pair2` | Read $`T[p-j-1]`$ at each of the two end positions $`p`$ and count the distinct left neighbors. |
+| `Leaf` | A within-document string with a single occurrence has one left neighbor, possibly the separator. |
+
+`reads newspapers` ends at positions 27 and 32. Positions 25 and 30 contain `and` and `rarely`, so this `Pair2` gives a continuation count of **2**. Both occurrences of `Wang` start a document, so they share a left neighbor and the count is **1**.
+
+**Backing off from rare matches.** The cursor tracks three lengths: the longest match $`l`$, the longest match occurring at least twice $`l_2`$, and the longest occurring at least three times $`l_3`$. From long to short the chain traverses a unique span $`(l_2,l]`$, a two-occurrence span $`(l_3,l_2]`$, then explicit suffix links. The shorter matches advance with the cursor as shadow states.
+
+### 3.5 Affine composition and telescoping interval jumps
+
+Writing each layer as an affine pair $`(R, \gamma)`$, composing a longer context $`(R_1, \gamma_1)`$ on top of a shorter context $`(R_2, \gamma_2)`$ obeys
+
+$$
+(R_1, \gamma_1) \circ (R_2, \gamma_2) = (R_1 + \gamma_1 R_2,\thinspace \gamma_1 \gamma_2),
+$$
+
+with empty rows acting as identity $`(0, 1)`$. Over a contiguous non-maximal interval $`j = a, \dots, b`$ of state $`v`$ ($`g_v \gt 0`$), let $`U_v(w) = \mathbf{1}[w \in A_v]/g_v`$ and $`d_j = d_{j+1, \mathrm{rbin}(g_v), 1}`$. Each layer satisfies $`P_j = (1 - d_j) U_v + d_j P_{j-1}`$; subtracting $`U_v`$ from both sides gives
+
+$$
+P_j - U_v = d_j (P_{j-1} - U_v).
+$$
+
+Iterating from $`a`$ to $`b`$ collapses the entire span into the **telescoping interval jump**:
+
+$$
+\boxed{P_b = (1 - \Pi_{a:b}) U_v + \Pi_{a:b} P_{a-1}}, \qquad \Pi_{a:b} = \prod_{j=a}^{b} d_j.
+$$
+
+**From identity to implementation.** The equation above follows exactly from the layer recursion. Shared discounts from order eight onward allow a short-range table, prefix products and tail powers to evaluate one product in $`O(1)`$ time. For an implicit span, `Discounts::product` uses up to 64 factors starting at the short end. Let this product be $`\widetilde\Pi`$. The resulting probability difference relative to the full product is exactly
+
+$$
+\widetilde P_b(w)-P_b(w)=(\widetilde\Pi-\Pi_{a:b})\bigl(P_{a-1}(w)-U_v(w)\bigr).
+$$
+
+The two computations agree on spans of up to 64 layers. For longer spans the capped product retains more mass from shorter contexts. For example, 100 factors of 0.99 give about 0.3660, versus 0.5256 for the first 64. This limit applies to **the interpolation weight of a single span**. The index still matches longer contexts.
+
+**Worked calculation: from `reads` to `sits down and reads`.** Keeping half-count discounts at unbounded order, let $`p_j = P_j(\text{books})`$. From §1.2, $`p_1 = 1/6 + q_0/3`$. Lengths 2 and 3 form one non-maximal interval with $`g_v = 2`$ (`books`, `newspapers`) and combined product $`\Pi_{2:3} = 1/4`$. Length 4 is maximal with continuation counts `(2, 1)`, $`Z = 3`$, $`S_D = 1`$, $`\gamma_4 = 1/3`$, and $`R_4(\text{books}) = 1/2`$:
+
+$$
+\begin{aligned}
+p_3 &= \Bigl(1 - \frac{1}{4}\Bigr)\cdot \frac{1}{2} + \frac{1}{4}\thinspace p_1 = \frac{3}{8} + \frac{1}{4}\thinspace p_1, \\
+p_4 &= \frac{1}{2} + \frac{1}{3}\thinspace p_3 = \frac{23}{36} + \frac{1}{36}\thinspace q_0.
+\end{aligned}
+$$
+
+With $`\varepsilon = 10^{-4}`$, $`P(\text{books})`$ rises from `0.1905` (after `reads` alone) to `0.6409`, while the cumulative backoff mass reaching the unigram base is $`b(h) = (1/3)(1/4)(1/3) = 1/36`$, which feeds directly into the prefix-cache gate in §6.
+
+## 4. Multi-order queries, complexity, and `ntp` / `gen`
+
+### 4.1 Where do space and time go?
+
+Let $`M`$ be the stream length including separators and $`V`$ the vocabulary size. The number of suffix automaton states and transitions is $`O(M)`$. Root transitions and unigram distributions use $`O(V)`$ space. The **base index** therefore uses $`O(M+V)`$ space. Peak training memory also includes construction buffers and solver workspace.
+
+| Operation | What determines the work? |
+| :--- | :--- |
+| Build the suffix array and LCPs | Prefix doubling takes at most $`O(\log M)`$ rounds, refining unresolved buckets in each round. Scans yield the LCPs and compressed tree. |
+| Construct forward edges | Bucket the reversed suffixes and merge targets on virtual trees. On deep trees an LCA query takes $`O(\log S)`$ time for $`S`$ explicit nodes. |
+| Fit discounts | Each evaluation visits token positions and compressed backoff layers. Small corpora can reuse recorded layers; large ones are processed in batches (§2.5). |
+| Score an observed token with the base | Probe the target edge at each visited explicit node and process a constant number of low-frequency spans. For $`s`$ nodes of maximum degree $`D`$, binary edge searches cost $`O(s\log(2+D))`$. Counting a finite-order top row for the first time costs up to an additional $`O(D)`$. |
+| Exclude a document | Each worker also needs a temporary table sized according to the nodes and edges touched by the document (§5). |
+
+### 4.2 What can queries at different orders reuse?
+
+All orders share the index and the discount table built by `fit()`. At finite order $`n\ge2`$, the top layer of length $`n-1`$ uses raw counts. Even when that length falls inside a compressed interval, the top layer has to be evaluated separately from the continuation layers.
+
+When $`L_{p(v)}\lt n-1\le L_v`$, the top layer falls in the interval of node $`v`$. All lengths in this interval share the same raw counts. Let $`b_1,b_2,b_{3+}`$ count successors seen once, twice, and at least three times, respectively. Then
+
+$$
+S_D=b_1 d_1+b_2 d_2+b_{3+}d_{3+}.
+$$
+
+`raw_buckets` computes these three counts on demand and retains them for rows with many outgoing edges. Changing orders then only requires substituting the appropriate discounts. For LOO, move each affected successor to its new count bucket after removing the document, then select discounts using the remaining row total. The other successors retain their contributions to the bucket counts even when the row total crosses a bin boundary.
+
+`bits()`, `train_bits()`, `bpb()`, and `train_bpb()` accept an order sequence. Repeated orders are evaluated once and the results retain the requested order. If the longest document has $`L`$ tokens, a prediction can use at most $`L-1`$ preceding tokens. Orders $`n\gt L`$ can therefore share a result: none reaches the raw-count layer. For example, if the longest document has five tokens, `bits(docs, order=[2, 6, 2, 'inf'])` needs just the order-two and unbounded totals to return four entries. On the training corpus, these high finite orders share a cache entry and the unbounded training total is stored separately.
+
+### 4.3 From one candidate to a vocabulary distribution
+
+For an observed token it suffices to look up its edges on the suffix chain. `ntp()` returns $`V`$ probabilities. To avoid traversing the same chain once per word, expand the recursion of §1. For a base prediction with $`m`$ layers, let $`A_j`$ be the mass passed down by the longer contexts:
+
+$$
+A_j=\prod_{i=j+1}^{m}\gamma_i,\qquad A_m=1,\qquad
+P_m(w)=A_0 P_0(w)+\sum_{j=1}^{m} A_j R_j(w).
+$$
+
+All candidates share the $`A_j`$. Compute them from long contexts to short, write the scaled unigram distribution, then add $`A_j R_j(w)`$ along the outgoing edges of each active row. Given the prefix cursor, expanding the base takes $`O(V+s+E_h)`$ work for $`s`$ compressed steps and $`E_h`$ enumerated edges. The quantity $`A_0`$ is precisely $`b(h)`$ from §3.5.
+
+`gen()` advances the cursor and optional prefix cache within a single call. After computing the next probability vector, temperature $`\tau=0`$ selects the smallest ID among the maximizers. Positive temperatures sample in proportion to $`P(w)^{1/\tau}`$. `seed` initializes the random number sequence.
+
+## 5. Document-level leave-one-out (`loo=True`)
+
+`Zhou` occurs only once, in document 4. When predicting `sits` after `Zhou`, an in-sample query can use the successor recorded from the very same position. Leave-one-out scoring asks: **How well do the other documents predict this one after its counts are removed?** We keep the learned parameters and vocabulary fixed while adjusting the statistics for each document.
+
+### 5.1 `endpos` subset invariance and topological aggregation
+
+Let $`P_e`$ be the stream index set occupied by document $`e`$ (length $`L_e`$). For any two substrings $`s_1, s_2`$ in the same repeated state $`v`$, $`E(s_1) = E(s_2)`$ immediately implies
+
+$$
+E_e(s_1) = E(s_1) \cap P_e = E(s_2) \cap P_e = E_e(s_2).
+$$
+
+Thus all within-document strings in a state also have equal counts inside $`e`$. After removing $`P_e`$, previously distinct states may have identical remaining positions. We can still use the original states separately and compute counts on the surviving positions.
+
+**Aggregating from longer to shorter contexts.** As we scan the document, credit each position to its longest matching explicit node. Every suffix-link ancestor of that node also deserves the credit. Instead of walking the entire chain at each position, collect the touched nodes and ancestors, count their unprocessed children, then use a Kahn topological traversal:
+
+1. Enqueue all nodes with no unprocessed children.
+2. Pop a node and add its accumulated count to its parent. For finite-order raw counts also merge successor counts by token.
+3. Decrement the parent's unprocessed child count, enqueuing the parent when it reaches zero.
+
+Each node leaves the queue once and each parent edge carries one total. For a temporary tree of $`S_e`$ nodes, aggregating these totals takes $`O(S_e)`$ time. Merging successor statistics also depends on the edge entries processed. `ExclTable` records the following quantities as needed:
+
+| Notation | Meaning |
+| :--- | :--- |
+| $`c_e(s)`$ | Occurrences of $`s`$ in $`e`$. If this equals $`c(s)`$, the string vanishes after exclusion. |
+| $`c_e(s w)`$ | Occurrences of $`s`$ followed immediately by $`w`$ in $`e`$. |
+| $`\sum_{w\in\mathcal V}c_e(s w)`$ | Occurrences in $`e`$ with an in-vocabulary successor, excluding the document end. |
+
+For `Pair2` and `Leaf`, compare one or two end positions with the document interval. The unigram base needs only the token frequencies in this document.
+
+### 5.2 When do we lose a left neighbor?
+
+Raw counts subtract directly: $`c'(s)=c(s)-c_e(s)`$. A continuation count falls only when the **last joint occurrence** of a left neighbor and $`s`$ disappears. Let $`c_e(\mathrm{SEP}\thinspace s)`$ indicate whether $`s`$ is a prefix of $`e`$. Then
+
+$$
+\delta_e(s) = \sum_{u \in \mathcal V \cup \lbrace \mathrm{SEP} \rbrace} \mathbf{1}\bigl[c(u s) = c_e(u s) \gt 0\bigr], \qquad c^{\ast\prime}(s) = c^\ast(s) - \delta_e(s).
+$$
+
+Classify the left neighbor and the number of occurrences to get three update rules:
+
+| Left neighbor $`u`$ | Condition for losing one distinct neighbor |
+| :--- | :--- |
+| Vocabulary token, $`c(u s)\ge 2`$ | Every occurrence of $`u s`$ lies in this document. Count the neighbor once however many occurrences are removed. |
+| Vocabulary token, $`c(u s)=1`$ | The sole occurrence lies in this document, which can be checked by position. |
+| Document separator | This document begins with $`s`$ and no other document does. |
+
+For the first case, consider a corpus of `a b a b` and `c b`. Excluding the first document removes two occurrences of `a b` but only one left neighbor of `b`, namely `a`.
+
+**Worked example.** Removing document 4 (`Zhou sits down and reads newspapers`) leaves `reads newspapers` alive in document 5, but its extension `and reads newspapers` occurs only in document 4 (Case 2), so left neighbor `and` vanishes and $`c^\ast(\text{reads newspapers})`$ drops from 2 to 1. Conversely, removing document 1 (`Wang sits down and reads books`) lowers $`c(\text{reads books})`$ from 3 to 2, yet `and reads books` still survives in documents 2 and 3, so $`c^\ast(\text{reads books})`$ stays 1.
+
+### 5.3 Which discounts apply after exclusion?
+
+**Subtract counts, then select bins.** Still excluding document 4, look at the two rows for `reads`:
+
+| Counts for `books`, `newspapers` | Before | After | Row-total bin |
+| :--- | :--- | :--- | :--- |
+| Raw top layer at order two | `(3, 2)` | `(3, 1)` | 5 → 4, moving from the second bin to the first |
+| Continuation layer at unbounded order | `(1, 2)` | `(1, 1)` | 3 → 2, staying in the first bin |
+
+The raw count of `books` is still three, but its discount changes with the row. If $`m_1',m_2',m_3'`$ count the successors in the updated categories, select discounts using the new total $`Z'`$ and compute
+
+$$
+\gamma'=\frac{m_1' d_1'+m_2' d_2'+m_3' d_{3+}'}{Z'}\quad(Z'\gt0).
+$$
+
+For an empty row take $`\gamma'=1`$. At the unigram continuation base, removing document 4 eliminates the document-start link to `Zhou` and the pair `Zhou sits`, so the total falls from 14 to 12. The word `newspapers` still has one left neighbor, `reads`. Combining these steps, we can reconstruct the second-order LOO probability of the last token in document 4 using the fitted discounts:
+
+```python
+import numpy as np
+from any_gram import AnyGram
+
+docs = [[u, 4, 5, 6, 7, y] for u, y in [(0, 8), (0, 8), (1, 8), (2, 9)]]
+docs.append([3, 10, 7, 9])
+with AnyGram().fit(docs) as lm:
+    d1, _, d3 = lm.base_params[0, 0]
+    eps = 1e-4
+    q = (1 - eps) / 12 + eps / 11
+    p = (1 - d1 + (d1 + d3) * q) / 4
+    costs = lm.bits([docs[3]], order=2, loo=True, token_wise=True)[0]
+    assert np.isclose(-np.log2(p), costs[-1])
+    print(f'{p:.6f}  {costs[-1]:.6f}')  # 0.249979  2.000120
+```
+
+**Document starts and duplicates.** Once a prefix of $`e`$ uniquely identifies a training document by its beginning, every longer prefix does too. `leaf_from` records the last index of the first such prefix. If none exists, the boundary can be treated as the document length. A duplicate or a longer document starting with all of $`e`$ can supply the same start-of-document neighbor. `loo=True` excludes one copy for a whole-document match. Identifying that match also requires checking the end boundary.
+
+## 6. Document-prefix cache (`cache`)
+
+After the prefix `reads books reads`, the longest suffix found by the base is `reads`. In this document, however, we have already seen `books` follow `reads` once. `cache=True` brings this local evidence into the prediction.
+
+**Predict, then update.** When predicting $`w_i`$, the cache contains only $`w_{0:i}`$ from the current document. Use the global distribution for the first token, update the counts after every observation, and reset at the next document. With `loo=True`, one copy of the document is excluded from the training statistics. Tokens already read in this document remain available.
+
+### 6.1 Causal two-tier structure and 16-parameter encoding map
+
+**Two kinds of counts.** Let $`d`$ denote match depth. Depth zero counts tokens in the current prefix. At depth $`d\ge1`$, look for earlier occurrences of the last $`d`$ tokens in the same document, counting only those whose successor has already been observed. Let $`c(y)`$ count successor $`y`$, $`Z`$ count all successors, and $`U`$ count distinct successors. For `reads books reads`:
+
+| Depth | Context | Observed successors and counts | $`Z`$ | $`U`$ |
+| ---: | :--- | :--- | ---: | ---: |
+| 0 | Empty | `reads` twice, `books` once | 3 | 2 |
+| 1 | `reads` | `books` once | 1 | 1 |
+| 2 | `books reads` | None | 0 | 0 |
+
+**One update rule.** Write $`p`$ for the incoming distribution, initially the global prediction $`p_{\mathrm{glob}}`$. Set $`b=\max(b_{\mathrm{glob}},10^{-12})`$, where $`b_{\mathrm{glob}}`$ is the mass reaching the unigram base in §4.3, or one at order one. All cache layers at a given position share this $`b`$. Choose parameter group $`r`$ by depth and set $`f_r=\alpha_r b^{\beta_r}`$.
+
+- The unigram layer uses $`U_{\mathrm{eff}}=U+u_0`$ and no recency bonus ($`a=0`$).
+- Suffix layers use $`U_{\mathrm{eff}}=U`$. With $`U\ge2`$, give the most recent successor $`y_{\mathrm{last}}`$ an additional $`a=\eta`$ votes. With just one successor type, set $`a=0`$.
+
+For a nonempty row, $`M`$ is the discounted mass, $`q`$ the local distribution, and $`k`$ the fraction of the input distribution retained:
+
+$$
+\begin{aligned}
+M &= Z-\delta_r U+a, \\
+q(y) &= \frac{\max(c(y)-\delta_r,0)+a\thinspace\mathbf{1}[y=y_{\mathrm{last}}]}{M}, \\
+k &= \frac{U_{\mathrm{eff}}}{U_{\mathrm{eff}}+f_r M}, \\
+p'(y)&=k p(y)+(1-k)q(y).
+\end{aligned}
+$$
+
+Skip empty rows. Holding the local counts fixed, a smaller $`b`$ gives a larger $`k`$, so the cache intervenes less. The backoff mass measures how much the global model relies on shorter contexts.
+
+**From short to long.** Depth zero gives $`p_{\mathrm{uni}}`$. Apply matched suffix rows in increasing depth to obtain $`p_{\mathrm{suf}}`$. The depth limit is $`\min(i,64,n-1)`$, or $`\min(i,64)`$ at unbounded order. A compressed trie looks up contexts from right to left. If $`m`$ consecutive depths share a row and a parameter group, the repeated update is equivalent to replacing $`k`$ by $`K=k^m`$.
+
+Whenever a suffix matches, reserve some mass for the unigram prediction:
+
+$$
+P_{\mathrm{cache}}=\varepsilon_f p_{\mathrm{uni}}+(1-\varepsilon_f)p_{\mathrm{suf}}.
+$$
+
+With no suffix match, return $`p_{\mathrm{uni}}`$ directly. This lets even an order-one query use prefix token frequencies.
+
+**Parameter reference.** `cache_params` returns 16 optimization coordinates. Write $`\sigma(x)=1/(1+e^{-x})`$ and $`\mathrm{pos\_exp}(x)=\exp(\min(12,\max(-12,x)))`$. The solver constrains the coordinates to $`[-10,10]`$.
+
+| Parameter index | Symbol | Encoding & range | Layer / role |
+| :--- | :--- | :--- | :--- |
+| $`\theta_0, \theta_1, \theta_2`$ | $`\alpha_0, \beta_0, \delta_0`$ | $`\mathrm{pos\_exp}(\theta_0)`$, $`2\sigma(\theta_1) \in (0, 2)`$, $`0.999\sigma(\theta_2) \in (0, 0.999)`$ | Bin 0 document unigram gate & discount |
+| $`\theta_3, \theta_4, \theta_5`$ | $`\alpha_1, \beta_1, \delta_1`$ | Same | Bin 1 suffix depth $`d = 1`$ |
+| $`\theta_6, \theta_7, \theta_8`$ | $`\alpha_2, \beta_2, \delta_2`$ | Same | Bin 2 suffix depth $`d = 2`$ |
+| $`\theta_9, \theta_{10}, \theta_{11}`$ | $`\alpha_3, \beta_3, \delta_3`$ | Same | Bin 3 suffix depth $`d \in [3, 5]`$ |
+| $`\theta_{12}`$ | $`\alpha_4`$ | $`\mathrm{pos\_exp}(\theta_{12})`$ (shares $`\beta_4 = \beta_3,\thinspace \delta_4 = \delta_3`$) | Bin 4 suffix depth $`d \in [6, 64]`$ |
+| $`\theta_{13}`$ | $`\varepsilon_f`$ | $`0.5\sigma(\theta_{13}) \in (0, 0.5)`$ | Unigram floor weight when a suffix matches |
+| $`\theta_{14}`$ | $`u_0`$ | $`\mathrm{pos\_exp}(\theta_{14})`$ | Bin 0 diversity offset $`U_{\mathrm{eff}} = U_0 + u_0`$ |
+| $`\theta_{15}`$ | $`\eta`$ | $`\mathrm{pos\_exp}(\theta_{15})`$ | Suffix recency bonus (active when $`U \ge 2`$) |
+
+**Why does this normalize?** Since $`0\lt\delta_r\lt1`$, exactly $`U`$ positive counts each lose $`\delta_r`$. At most one successor receives the bonus. The numerators sum to $`M`$, so $`q`$ is a probability distribution. Each layer and the final blend preserve normalization by convex combination.
+
+### 6.2 Worked example: predicting `books` after `reads books reads`
+
+Start with the hand calculation in §1.2: discount every positive count by $`1/2`$, giving $`p_{\mathrm{glob}}\approx0.1905`$ and $`b=1/3`$. For simple arithmetic, take $`\alpha_0=1`$, $`\alpha_1=3`$, $`\beta_0=\beta_1=1`$, $`\delta_0=\delta_1=1/2`$, $`u_0=1`$, and $`\varepsilon_f=0.1`$.
+
+| Update | Quantities | Probability of `books` |
+| :--- | :--- | :--- |
+| Unigram | $`M=2,\thinspace U_{\mathrm{eff}}=3,\thinspace q=1/4,\thinspace k=9/11`$ | $`(9p_{\mathrm{glob}}+2/4)/11\approx0.2013`$ |
+| Suffix `reads` | $`M=1/2,\thinspace U=1,\thinspace q=1,\thinspace k=2/3`$ | $`(2p_{\mathrm{uni}}+1)/3\approx0.4675`$ |
+| Final blend | 10% unigram, 90% suffix | $`0.4409`$ |
+
+**Using fitted parameters.** Return to the five documents of §2.5. The global continuation counts after `reads` are `(1, 2)`, so the backoff mass is the sum of the two discounts divided by three. The local suffix has only one observed successor, so the bonus is zero.
+
+```python
+import numpy as np
+from any_gram import AnyGram
+
+
+def sigmoid(x):
+    return 1 / (1 + np.exp(-x))
+
+
+docs = [[u, 4, 5, 6, 7, y] for u, y in [(0, 8), (0, 8), (1, 8), (2, 9)]]
+docs.append([3, 10, 7, 9])
+with AnyGram().fit(docs) as lm:
+    prefix = [7, 8, 7]
+    p = lm.ntp(prefix)[8]
+    b = lm.base_params[0, 0, :2].sum() / 3
+    t = lm.cache_params
+    a0, a1 = np.exp(t[[0, 3]])
+    b0, b1 = 2 * sigmoid(t[[1, 4]])
+    d0, d1 = 0.999 * sigmoid(t[[2, 5]])
+    floor, offset = 0.5 * sigmoid(t[13]), np.exp(t[14])
+
+    mass = 3 - 2 * d0
+    k0 = (2 + offset) / (2 + offset + a0 * b**b0 * mass)
+    uni = k0 * p + (1 - k0) * (1 - d0) / mass
+    k1 = 1 / (1 + a1 * b**b1 * (1 - d1))
+    suffix = k1 * uni + (1 - k1)
+    final = floor * uni + (1 - floor) * suffix
+    assert abs(final - lm.ntp(prefix, cache=True)[8]) < 1e-12
+    print(f'{p:.7f}  {final:.7f}')  # 0.3333048  0.3333214
+```
+
+The two probabilities are close. The learned backoff mass is about $`6.67\times10^{-5}`$, giving the local observations little weight in this case.
+
+**Connection to the Pitman–Yor predictive distribution.** With the recency bonus set to zero, the update becomes
+
+$$
+p'(y)=\frac{\max(c(y)-\delta_r,0)+(U_{\mathrm{eff}}/f_r)p(y)}{Z-\delta_r U+U_{\mathrm{eff}}/f_r}.
+$$
+
+Compare the one-table-per-type expression in §1.2 with concentration $`U_{\mathrm{eff}}/f_r-\delta_r U`$. The correspondence is algebraic: this value depends on the data and can lie outside the domain allowed by a Pitman–Yor process. The recency bonus changes the numerator of the latest successor directly.
+
+### 6.3 Fitting the cache weights
+
+Hold the base fixed and exclude each training document in turn. At each position, use its global probability, backoff mass and the prefix counts available at that point. The objective sums prediction costs in bits and adds $`10^{-3}\lVert\theta\rVert_2^2/2`$. On first use, the solver reuses intermediate results as follows:
+
+- For up to two million training tokens, record the computation for all documents and reuse it across iterations. The records store global probabilities and log backoff masses in single precision, flooring stored probabilities at $`10^{-35}`$.
+- On larger corpora, initialize on roughly two million tokens selected by whole fingerprint groups and then update on the full corpus. If whole groups exceed four million tokens, go directly to the full-corpus solver.
+
+Both paths use box-constrained Levenberg–Marquardt iterations. All orders can reuse the same parameters with word classes on or off.
+
+## 7. Word-class modeling (`cls`)
+
+Backing off from `Shenzhen ’s` to `’s` loses the name of the city. Suppose `Beijing ’s subway` and `Shanghai ’s subway` occur in training. Can we borrow that evidence if the model assigns these cities to the same class?
+
+Write the context as $`x h`$. When backing off to $`h`$, **word-class modeling** retains the literal tokens of $`h`$ and represents the preceding token by its class $`g(x)`$. These classes reflect similarities in successor distributions. First we derive the grouping criterion, then we examine when a class row can affect a prediction.
+
+### 7.1 Why group only the left neighbors?
+
+Let $`g(w)`$ denote the class of word $`w`$. The classical bigram class model of Brown et al. (1992) predicts the next class from the previous class and then emits a word from that class:
+
+$$
+P_{\mathrm{B}}(y \mid x) = P\bigl(g(y) \mid g(x)\bigr)\thinspace P\bigl(y \mid g(y)\bigr).
+$$
+
+In the long-text limit, maximum likelihood in this model is related to maximizing the mutual information between classes, $`I(g(X);g(Y))`$; see [Brown et al. (1992)](https://aclanthology.org/J92-4003/). In the formula above, if `subway` and `bus` belong to the same class, their odds depend only on the second factor, independently of the preceding class.
+
+The any-gram model retains the token ID of the successor $`Y`$ and measures grouping quality by the one-sided mutual information $`I(g(X);Y)`$. Give each distinct within-document bigram $`(x,y)`$ one vote across the whole training corpus. Evaluating all terms under the **same empirical distribution** of votes, the chain rule gives
+
+$$
+I\bigl(g(X); Y\bigr) = I\bigl(g(X); g(Y)\bigr) + I\bigl(g(X); Y \mid g(Y)\bigr).
+$$
+
+The second term captures precisely the extra information that the predecessor's class provides for **choosing among words inside the next class**. Since $`H(Y)`$ is fixed, maximizing $`I(g(X); Y)`$ is equivalent to minimizing conditional entropy $`H\bigl(Y \mid g(X)\bigr)`$.
+
+### 7.2 From mutual information to hierarchical classes
+
+**Moving a word.** Let $`C_a(y)`$ count the votes from class $`a`$ to successor $`y`$, $`Z_a=\sum_y C_a(y)`$, and $`Z=\sum_a Z_a`$. Define $`\phi(u)=u\ln u`$ with $`\phi(0)=0`$. When at least one bigram exists, the conditional entropy is
+
+$$
+Z H(Y\mid g(X))=\sum_a\phi(Z_a)-\sum_{a,y}\phi(C_a(y)).
+$$
+
+Moving one word changes only two class totals and the entries for its successors. As $`Z`$ is fixed for the corpus, we can compare moves directly using the change in the right-hand side.
+
+**Building up to 256 fine classes.**
+
+1. Sort words with successors by decreasing distinct successor count, breaking ties by increasing ID. On the first pass, seed one coarse class per word for up to 64 words, then assign the rest greedily. On the second pass, consider removing each word and putting it back into each candidate class. Choose the lowest conditional entropy. Words with no successors use label 0. This is a finite greedy search.
+2. For each coarse class with $`m\ge4`$ members that have successors, apply the same procedure within the class, starting with $`\min(4,\lfloor m/2\rfloor)`$ subclasses. The number retained depends on the partition. The notation “256 → 64” describes the direction of backoff from fine to coarse classes.
+3. The coarse class count must be strictly between one and the vocabulary size for class prediction to be active. When the fine count is strictly between the coarse count and the vocabulary size, `cls_labels` encodes $`4\cdot\mathrm{coarse}(x)+\mathrm{sub}(x)`$. Otherwise it stores coarse labels. The interpretation of a label thus depends on the hierarchy in use.
+
+**Retaining the literal context.** At the bottom, $`h`$ is empty and the votes are the bigram counts defined above. For nonempty $`h`$, hold its tokens fixed and pool only the left neighbors that share a class. Suppressing the dependence on $`h`$, write
+
+$$
+C_a(y) = \bigl|\lbrace x' : g(x') = a,\thinspace c(x' h y) \gt 0 \rbrace\bigr|, \qquad Z_a = \sum_{y \in \mathcal V} C_a(y), \qquad U_a = \bigl|\lbrace y \in \mathcal V : C_a(y) \gt 0 \rbrace\bigr|.
+$$
+
+Ten occurrences of `Beijing ’s subway` and one of `Shanghai ’s subway` still give only two votes to `subway` from these cities. The separator has no word class. During LOO scoring the vote for $`x' h y`$ disappears only when no occurrence survives. Class assignments and the selection of rows remain fixed during scoring.
+
+**Which higher-order rows are worth storing?** The bottom layer counts all successors by class. At higher orders, only selected explicit continuation rows are stored. For stream length $`M`$ from §3, set a cost threshold $`C=\ln(32M)`$. First screen for non-inline nodes with continuation total at least $`\lfloor e C\rfloor+1`$, then require at least as many eligible votes. For a candidate row, estimate the sum of log gains against a reference distribution when holding out one vote at a time. Keep the row if the sum exceeds $`C`$. Coarse rows use all left neighbors as the reference. Fine rows use their retained coarse row when available. This screening selects sparse rows; continuous weights still use document-level exclusion.
+
+### 7.3 Which parameters are shared across layers?
+
+`cls_params` holds 24 coordinates constrained to $`[-10,10]`$ during optimization. The table gives indices in the order $`(d,\rho,\alpha,\kappa,\beta,\tau)`$. Decode the corresponding coordinate $`t`$ as $`0.01+0.98\sigma(t)`$ for the discount, $`e^t`$ for each of the three positive coefficients, $`2\sigma(t)`$ for the diversity exponent, and $`2\tanh(t/2)`$ for the backoff adjustment.
+
+| Regime | Level & granularity | Parameter indices $`(d, \rho, \alpha, \kappa, \beta, \tau)`$ | Sharing & freezing rules |
+| :--- | :--- | :--- | :--- |
+| `reg[0]` | `root_c` ($`h = \emptyset`$, coarse) | `(0, 1, 2, 3, 4, —)` | Bottom level has no $`\tau`$ modulation |
+| `reg[1]` | `k1_c` ($`\vert h \vert = 1`$, coarse) | `(5, 6, 7, 8, 9, 10)` | Full 6 independent parameters |
+| `reg[2]` | `k2+_c` ($`\vert h \vert \ge 2`$, coarse) | `(11, 12, 13, 14, 9, 15)` | Shares $`\beta`$ (index 9) with `k1_c` |
+| `reg[3]` | `root_f` ($`h = \emptyset`$, fine) | `(16, 17, 18, 19, 4, —)` | Shares $`\beta`$ (index 4) with `root_c`; auto-frozen if no fine sub-classes exist |
+| `reg[4]` | `k1+_f` ($`\vert h \vert \ge 1`$, fine) | `(20, 21, 7, 22, 9, 23)` | Shares $`\alpha`$ (7) and $`\beta`$ (9); auto-frozen if no fine sub-classes exist |
+
+Coordinates 0–4 serve the bottom coarse layer. Higher coarse rows (5–15), the fine bottom layer (16–19), and higher fine rows (20–23) activate their coordinates according to the available rows and levels. With the base, labels, and row selection fixed, the solver fits active coordinates using unbounded-order document-level LOO bits plus a quadratic penalty. Its coefficient matches the cache penalty, with the initial class vector as reference.
+
+### 7.4 Class distributions and backoff weights
+
+**Measuring shared evidence.** In a row of $`Z`$ votes for $`U`$ distinct successors, setting aside the first vote for each leaves $`E=Z-U`$ votes. They represent repeated support for the same successor from different left neighbors. For a missing row or $`E=0`$, set the mixing weight $`\lambda=0`$ and skip the row. Otherwise define
+
+$$
+\lambda = \frac{E}{(1 + \rho) E + \alpha + \kappa U^\beta}, \qquad Q(y) = \frac{\max(C(y) - d,\thinspace 0)}{Z - d U}.
+$$
+
+Since $`0\lt d\lt1`$ and exactly $`U`$ counts are positive, the numerators in $`Q`$ sum to $`Z-dU`$. The denominator term $`(1+\rho)E`$ keeps $`\lambda`$ below one. The term $`\alpha+\kappa U^\beta`$ reduces the class weight when evidence is sparse.
+
+**Bottom layer.** Use subscripts $`c,f`$ for coarse and fine classes. Given an input distribution $`p`$, mix in the coarse distribution first and the fine distribution second. Write this as an operator:
+
+$$
+\mathcal M(p)=(1-\lambda_f)\bigl[(1-\lambda_c)p+\lambda_c Q_c\bigr]+\lambda_f Q_f.
+$$
+
+For document starts and order-one queries use the empirical unigram distribution directly. Elsewhere take the previous token as $`x`$ and replace the continuation unigram base by $`\mathcal M(P_0)`$. Each use of $`\mathcal M`$ takes the distributions and weights of its own context.
+
+**Worked example: predicting `sits` after `Zhou`.** In our five documents, `sits` is the only successor of `Wang`, `Li`, and `Zhou`. The three IDs share a coarse class. The bottom row has $`Z=3`$ votes and $`U=1`$ distinct successor, giving $`E=2`$ and $`Q(\text{sits})=1`$. Mix the base distribution first, then apply the singleton continuation row for `Zhou`:
+
+```python
+import numpy as np
+from any_gram import AnyGram
+
+docs = [[u, 4, 5, 6, 7, y] for u, y in [(0, 8), (0, 8), (1, 8), (2, 9)]]
+docs.append([3, 10, 7, 9])
+with AnyGram().fit(docs) as lm:
+    labels = lm.cls_labels
+    assert labels[0] == labels[1] == labels[2]
+    rho, alpha, kappa = np.exp(lm.cls_params[1:4])
+    weight = 2 / (2 * (1 + rho) + alpha + kappa)
+    eps = 1e-4
+    q = (1 - eps) * 3 / 14 + eps / 11
+    bottom = (1 - weight) * q + weight
+    d1 = lm.base_params[0, 0, 0]
+    p = 1 - d1 + d1 * bottom
+    assert abs(p - lm.ntp([2], cls=True)[4]) < 1e-12
+    print(f'{lm.ntp([2])[4]:.7f}  {p:.7f}')  # 0.9999214  0.9999997
+```
+
+**Higher layers.** When backing off from $`x h`$ to nonempty $`h`$, a selected class row can change both where the direct mass goes and how much mass passes to shorter contexts. This applies to explicit continuation layers. The finite-order raw top layer follows §1.2.
+
+Suppose the layer has direct mass $`R(y)`$ and backoff weight $`\gamma\lt1`$. The direct mass sums to $`1-\gamma`$, so divide by this amount before mixing. Set $`u=\tau_c\lambda_c+\tau_f\lambda_f`$. Then
+
+$$
+\begin{aligned}
+\tilde R &= \mathcal M\left(\frac{R}{1-\gamma}\right), \\
+\gamma' &= \frac{\gamma}{\gamma+(1-\gamma)e^u}, \\
+P_{\mathrm{out}}(y)&=(1-\gamma')\tilde R(y)+\gamma' P_{\mathrm{low}}(y).
+\end{aligned}
+$$
+
+The operator $`\mathcal M`$ preserves normalization. Thus $`\tilde R`$ is a probability distribution, and the final line is another convex combination. Expressing the change in terms of odds gives
+
+$$
+\frac{1-\gamma'}{\gamma'}=e^u\frac{1-\gamma}{\gamma}.
+$$
+
+Positive $`u`$ favors the current layer over shorter contexts; negative $`u`$ increases backoff. When both class weights are zero we recover the ordinary word layer. The implementation also uses the word layer for $`\gamma\ge1-10^{-15}`$ to avoid division by a tiny number.
+
+### 7.5 How do word classes and the prefix cache interact?
+
+![Word classes operate inside the global chain. The prefix cache uses both the resulting distribution and the backoff mass.](assets/three_tier_flow_en.svg)
+
+The two extensions are fitted separately on top of the fitted base. At prediction time word classes adjust the bottom distribution and selected backoff weights inside the global chain. The prefix cache then receives the global distribution $`p_{\mathrm{glob}}`$ and the product of backoff weights $`b_{\mathrm{glob}}`$. This product includes the adjusted $`\gamma'`$ at higher layers. The bottom class mixtures are already part of the base distribution, so their $`1-\lambda`$ factors do not enter $`b_{\mathrm{glob}}`$.
+
+The switches are independent, but their effects can interact. Compare all four configurations with fixed tokenization, document boundaries, and query order. See [Benchmarks](benchmarks_en.md).
+
+## 8. Verification protocol & references
+
+### Checking the formulas
+
+The examples in §§2, 5, 6, and 7 reconstruct a base, leave-one-out, prefix-cache, and word-class prediction from the public parameters. The [test suite](../tests/test_any_gram.py) checks three related questions:
+
+| Question | Test and criterion |
+| :--- | :--- |
+| Do token costs agree with next-token predictions? | `test_ntp_four_quadrants_exactness` enumerates the vocabulary and compares the last token cost against `ntp`. It allows at most $`10^{-12}`$ bits of discrepancy and $`10^{-13}`$ error in the sum of probabilities. |
+| What happens when documents are reordered? | `test_order_invariance_base_cache_and_cls` compares three permutations, checking labels element by element and testing parameters and held-out total bits to numerical tolerances. |
+| Do the class-model LOO interfaces agree? | `test_cls_loo_replace_saveload_and_class_section_tamper` compares `train_bits()`, `bits(docs, loo=True)`, and the sum of per-token costs. It also checks results after saving and reloading. |
+
+These checks compare different paths through the same model. Editing the corpus and refitting introduces a different comparison; see [Perturbation](perturbation_en.md) and [Testing](../tests/README_en.md).
+
+### References
+
+1. Stanley F. Chen and Joshua Goodman. *An Empirical Study of Smoothing Techniques for Language Modeling*. Harvard University, Technical Report TR-10-98, 1998. (§§1–2: Interpolated Modified Kneser–Ney, continuation counts, and three-tier discounting)
+2. A. Blumer, J. Blumer, D. Haussler, A. Ehrenfeucht, M. T. Chen, and J. Seiferas. *The Smallest Automaton Recognizing the Subwords of a Text*. Theoretical Computer Science 40, 1985, pp. 31–55. (§3: Suffix automaton `endpos` equivalence classes and reversed-suffix-tree duality)
+3. Yee Whye Teh. [*A Hierarchical Bayesian Language Model Based On Pitman-Yor Processes*](https://aclanthology.org/P06-1124/). COLING–ACL 2006, pp. 985–992. (§§1, 6: Hierarchical Pitman–Yor predictive distribution and the one-table-per-type approximation)
+4. Peter F. Brown, Vincent J. Della Pietra, Peter V. deSouza, Jenifer C. Lai, and Robert L. Mercer. [*Class-Based n-gram Models of Natural Language*](https://aclanthology.org/J92-4003/). Computational Linguistics 18(4), 1992, pp. 467–480. (§7: Class-based n-grams, mutual-information objective, and word-class interpolation)

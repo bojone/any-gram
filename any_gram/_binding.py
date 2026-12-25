@@ -1,156 +1,203 @@
-"""Minimal ctypes binding for the C++17 any-gram engine.
+"""Python 3.8+ ctypes bindings for the C++17 any-gram engine."""
 
-Prefers the prebuilt ``any_gram._core`` extension (installed via pip / setup.py);
-falls back to compiling ``_core.cpp`` on the fly when running from a source checkout.
-"""
-
-from __future__ import annotations
-
-import ctypes
+import ctypes as c
+from functools import lru_cache
+import hashlib
 import os
+from pathlib import Path
+import platform
+import re
+import shlex
 import shutil
 import subprocess
 import sys
 import sysconfig
 import tempfile
-from pathlib import Path
 
-import numpy as np
+try:
+    import fcntl
+except ImportError:
+    fcntl = None
 
-SRC_PATH = Path(__file__).resolve().parent / '_core.cpp'
-U32P = np.ctypeslib.ndpointer(dtype=np.uint32, flags='C_CONTIGUOUS')
+Handle = c.c_void_p
+Index = c.c_uint32
+Size = c.c_size_t
+Real = c.c_double
 
 
-def _prebuilt_path() -> Path | None:
-    pkg_dir = SRC_PATH.parent
+def _so_name(source):
+    h12 = hashlib.sha256(source.read_bytes()).hexdigest()[:12]
+    plat = re.sub(r'[^A-Za-z0-9_.-]+', '_', f'{sys.platform}-{platform.machine()}')
+    return f'_core.{plat}.{h12}.so'
+
+
+def _prebuilt_path(source):
+    pkg_dir = source.parent
     ext_suffix = sysconfig.get_config_var('EXT_SUFFIX')
     candidates = [pkg_dir / f'_core{ext_suffix}'] if ext_suffix else []
-    candidates += sorted(pkg_dir.glob('_core*.so')) + sorted(pkg_dir.glob('_core*.pyd'))
-    # pip refreshes mtimes in extraction order on wheel install; only rebuild on mtime in git checkouts.
-    in_source_tree = (pkg_dir.parent / '.git').exists()
-    for p in candidates:
-        if p.exists() and (not in_source_tree or p.stat().st_mtime >= SRC_PATH.stat().st_mtime):
-            return p
+    candidates += [pkg_dir / '_core.so', pkg_dir / '_core.pyd']
+    src_mtime = source.stat().st_mtime
+    for candidate in candidates:
+        if candidate.exists() and candidate.stat().st_mtime >= src_mtime:
+            return candidate
     return None
 
 
-def _compile_fallback() -> Path:
-    pkg_dir = SRC_PATH.parent
-    ext = '.pyd' if sys.platform == 'win32' else '.so'
-    target_dir = pkg_dir if os.access(pkg_dir, os.W_OK) else Path(tempfile.gettempdir())
-    uid = os.getuid() if hasattr(os, 'getuid') else 0
-    target = target_dir / f'_any_gram_core_{uid}{ext}'
-    if target.exists() and target.stat().st_mtime >= SRC_PATH.stat().st_mtime:
-        return target
-    tmp = target.with_name(f'{target.stem}_{os.getpid()}{ext}')
+def _cache_dirs(source_dir):
+    dirs = [source_dir]
+    xdg = os.environ.get('XDG_CACHE_HOME', '').strip()
+    if xdg:
+        dirs.append(Path(xdg) / 'any-gram')
     try:
-        if sys.platform == 'win32':
-            subprocess.run(['cl', '/O2', '/std:c++17', '/EHsc', '/LD',
-                            str(SRC_PATH), f'/Fe:{tmp}'],
-                           check=True)
-        else:
-            cxx = os.environ.get('CXX') or shutil.which('g++') or shutil.which('clang++')
-            if not cxx:
-                raise RuntimeError(
-                    'No C++17 compiler found. Install g++/clang++ or run `pip install any-gram`.')
-            subprocess.run([
-                cxx, '-O3', '-std=c++17', '-Wall', '-shared', '-fPIC', '-pthread',
-                str(SRC_PATH), '-o',
-                str(tmp)
-            ],
-                           check=True)
-        os.replace(tmp, target)
-    finally:
-        if tmp.exists():
-            tmp.unlink()
-    return target
+        dirs.append(Path.home() / '.cache' / 'any-gram')
+    except RuntimeError:
+        pass
+    uid = os.getuid() if hasattr(os, 'getuid') else 'cache'
+    dirs.append(Path(tempfile.gettempdir()) / f'any-gram-{uid}')
+    return dirs
 
 
-def load_lib() -> ctypes.CDLL:
-    so_path = _prebuilt_path() or _compile_fallback()
-    lib = ctypes.CDLL(str(so_path))
-    lib.ag_fit.argtypes = [
-        U32P, U32P, ctypes.c_size_t, ctypes.c_uint32, ctypes.c_int32, ctypes.c_double,
-        ctypes.c_double, ctypes.c_int, ctypes.c_int
+def _is_writable_dir(path):
+    try:
+        path.mkdir(parents=True, exist_ok=True)
+        fd, probe = tempfile.mkstemp(prefix='.ag_probe_', dir=str(path))
+        os.close(fd)
+        os.unlink(probe)
+        return True
+    except OSError:
+        return False
+
+
+def _resolve_target(source):
+    prebuilt = _prebuilt_path(source)
+    if prebuilt is not None:
+        return prebuilt, False
+    so_name = _so_name(source)
+    candidates = _cache_dirs(source.parent)
+    for directory in candidates:
+        candidate = directory / so_name
+        if candidate.exists():
+            return candidate, False
+    for directory in candidates:
+        if _is_writable_dir(directory):
+            return directory / so_name, True
+    raise PermissionError(f'no writable directory available to compile {so_name}')
+
+
+def _compile_core(source, target):
+    cxx = os.environ.get('CXX', '').strip()
+    if cxx:
+        cxx_cmd = shlex.split(cxx)
+    else:
+        found = shutil.which('g++') or shutil.which('clang++')
+        if not found:
+            raise RuntimeError(
+                'no C++17 compiler found; install g++ or clang++, or set CXX'
+            )
+        cxx = found
+        cxx_cmd = [found]
+    if os.environ.get('ANY_GRAM_QUIET') != '1':
+        print(
+            f'[any-gram] compiling {source.name} with {cxx} ...',
+            file=sys.stderr,
+            flush=True,
+        )
+    cmd = cxx_cmd + [
+        '-std=c++17',
+        '-O3',
+        '-fPIC',
+        '-shared',
+        '-pthread',
+        '-fvisibility=hidden',
+        '-fvisibility-inlines-hidden',
     ]
-    lib.ag_fit.restype = ctypes.c_void_p
-    lib.ag_fit_trainer.argtypes = lib.ag_fit.argtypes
-    lib.ag_fit_trainer.restype = ctypes.c_void_p
-    lib.ag_score_delete_words.argtypes = [
-        ctypes.c_void_p,
-        U32P,
-        U32P,
-        ctypes.c_size_t,
-        U32P,
-        U32P,
-        U32P,
-        ctypes.c_size_t,
-        ctypes.c_int32,
-        ctypes.c_double,
-        ctypes.c_int,
-        np.ctypeslib.ndpointer(dtype=np.float64, flags='C_CONTIGUOUS'),
-        np.ctypeslib.ndpointer(dtype=np.float64, flags='C_CONTIGUOUS'),
-        np.ctypeslib.ndpointer(dtype=np.uint64, flags='C_CONTIGUOUS'),
+    if sys.platform != 'darwin':
+        cmd.append('-Wl,-s')
+    with tempfile.TemporaryDirectory(dir=str(target.parent)) as folder:
+        build = Path(folder) / target.name
+        subprocess.run(cmd + [str(source), '-o', str(build)], check=True)
+        build.replace(target)
+
+
+def _check(message, fn, args):
+    if message is not None:
+        raise ValueError(message.decode('utf-8', 'replace'))
+
+
+@lru_cache(maxsize=1)
+def library():
+    """Load (compiling on first use if needed) and bind the native C ABI library."""
+    source = Path(__file__).with_name('_core.cpp')
+    target, need_build = _resolve_target(source)
+    if need_build and not target.exists():
+        lock_path = target.parent / f'.{target.name}.lock'
+        if fcntl is not None:
+            with open(lock_path, 'a+') as lf:
+                locked = False
+                try:
+                    fcntl.flock(lf.fileno(), fcntl.LOCK_EX)
+                    locked = True
+                except OSError:
+                    locked = False
+                try:
+                    if not target.exists():
+                        _compile_core(source, target)
+                finally:
+                    if locked:
+                        try:
+                            fcntl.flock(lf.fileno(), fcntl.LOCK_UN)
+                        except OSError:
+                            pass
+        elif not target.exists():
+            _compile_core(source, target)
+
+    lib = c.CDLL(str(target))
+    lib.ag_new.argtypes = [Handle, Handle, Size, Index, Index, c.POINTER(Handle)]
+    lib.ag_bits.argtypes = [
+        Handle, Handle, Handle, Size, Index, c.c_bool, c.c_bool, c.c_bool, Handle, c.POINTER(Real),
     ]
-    lib.ag_score_delete_words.restype = ctypes.c_int
-    lib.ag_score_delete_words_cache.argtypes = lib.ag_score_delete_words.argtypes
-    lib.ag_score_delete_words_cache.restype = ctypes.c_int
-    lib.ag_free.argtypes = [ctypes.c_void_p]
-    lib.ag_save.argtypes = [ctypes.c_void_p, ctypes.c_char_p]
-    lib.ag_save.restype = ctypes.c_int
-    lib.ag_load.argtypes = [ctypes.c_char_p]
-    lib.ag_load.restype = ctypes.c_void_p
-    lib.ag_load_threads.argtypes = [ctypes.c_char_p, ctypes.c_int]
-    lib.ag_load_threads.restype = ctypes.c_void_p
-    lib.ag_unpack.argtypes = [ctypes.c_void_p, ctypes.c_int]
-    lib.ag_unpack.restype = None
-    lib.ag_get_vocab_size.argtypes = [ctypes.c_void_p]
-    lib.ag_get_vocab_size.restype = ctypes.c_uint32
-    lib.ag_get_m_prior.argtypes = [ctypes.c_void_p]
-    lib.ag_get_m_prior.restype = ctypes.c_double
-    lib.ag_get_eps.argtypes = [ctypes.c_void_p]
-    lib.ag_get_eps.restype = ctypes.c_double
-    lib.ag_get_global_discount.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_double)]
-    lib.ag_score.argtypes = [
-        ctypes.c_void_p, U32P, U32P, ctypes.c_size_t, ctypes.c_int32, ctypes.c_int, ctypes.c_void_p
-    ]
-    lib.ag_score.restype = ctypes.c_double
-    lib.ag_score_loo.argtypes = [
-        ctypes.c_void_p, U32P, U32P, ctypes.c_size_t, ctypes.c_int32, ctypes.c_double, ctypes.c_int,
-        ctypes.c_void_p
-    ]
-    lib.ag_score_loo.restype = ctypes.c_double
-    lib.ag_score_cache.argtypes = lib.ag_score_loo.argtypes
-    lib.ag_score_cache.restype = ctypes.c_double
-    lib.ag_next_probs.argtypes = [
-        ctypes.c_void_p, U32P, ctypes.c_size_t, ctypes.c_int32, ctypes.c_int, ctypes.c_void_p
-    ]
-    lib.ag_next_probs.restype = ctypes.c_int
-    lib.ag_next_probs_cache.argtypes = lib.ag_next_probs.argtypes
-    lib.ag_next_probs_cache.restype = ctypes.c_int
+    lib.ag_next_probs.argtypes = [Handle, Handle, Size, Index, c.c_bool, c.c_bool, Handle]
     lib.ag_generate.argtypes = [
-        ctypes.c_void_p, U32P, ctypes.c_size_t, ctypes.c_size_t, ctypes.c_int32, ctypes.c_double,
-        ctypes.c_int64, ctypes.c_uint64, ctypes.c_int, U32P
+        Handle, Handle, Size, Size, Index, Real, c.c_int64, c.c_uint64,
+        c.c_bool, c.c_bool, Handle, c.POINTER(Size),
     ]
-    lib.ag_generate.restype = ctypes.c_int64
-    lib.ag_generate_cache.argtypes = lib.ag_generate.argtypes
-    lib.ag_generate_cache.restype = ctypes.c_int64
-    lib.ag_score_ex.argtypes = [*lib.ag_score_loo.argtypes, ctypes.c_int]
-    lib.ag_score_ex.restype = ctypes.c_double
-    lib.ag_score_delete_words_ex.argtypes = [*lib.ag_score_delete_words.argtypes, ctypes.c_int]
-    lib.ag_score_delete_words_ex.restype = ctypes.c_int
-    lib.ag_sample_ex.argtypes = [
-        *lib.ag_generate.argtypes[:-1], ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int
+    lib.ag_base_params.argtypes = [Handle, Handle]
+    lib.ag_cache_params.argtypes = [Handle, Handle]
+    lib.ag_cls_params.argtypes = [Handle, Handle]
+    lib.ag_cls_labels.argtypes = [Handle, Handle]
+    lib.ag_replace.argtypes = [Handle, Handle, Size, Handle, Size, c.POINTER(Size)]
+    lib.ag_delta_bits.argtypes = [
+        Handle, Handle, Handle, Size, Index, c.c_bool, c.c_bool, c.c_bool, c.c_bool, Handle,
     ]
-    lib.ag_sample_ex.restype = ctypes.c_int64
+    lib.ag_save.argtypes = [Handle, c.c_char_p, c.c_int32, c.c_int32]
+    lib.ag_load.argtypes = [
+        c.c_char_p, Index, c.c_bool, c.POINTER(Handle),
+        c.POINTER(Index), c.POINTER(Size),
+    ]
+
+    for fn in (
+        lib.ag_new,
+        lib.ag_bits,
+        lib.ag_next_probs,
+        lib.ag_generate,
+        lib.ag_base_params,
+        lib.ag_cache_params,
+        lib.ag_cls_params,
+        lib.ag_cls_labels,
+        lib.ag_replace,
+        lib.ag_delta_bits,
+        lib.ag_save,
+        lib.ag_load,
+    ):
+        fn.restype = c.c_char_p
+        fn.errcheck = _check
+
+    lib.ag_num_base_params.argtypes = []
+    lib.ag_num_base_params.restype = Size
+    lib.ag_num_cache_params.argtypes = []
+    lib.ag_num_cache_params.restype = Size
+    lib.ag_num_cls_params.argtypes = []
+    lib.ag_num_cls_params.restype = Size
+    lib.ag_free.argtypes = [Handle]
+    lib.ag_free.restype = None
     return lib
-
-
-_LIB = None
-
-
-def get_lib() -> ctypes.CDLL:
-    global _LIB
-    if _LIB is None:
-        _LIB = load_lib()
-    return _LIB

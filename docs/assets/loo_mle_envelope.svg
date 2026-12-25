@@ -1,0 +1,154 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="960" height="434" viewBox="0 0 960 434" role="img" aria-labelledby="title desc">
+  <title id="title">84 个折扣与冻结参数的局部误差</title>
+  <desc id="desc">左边列出二阶到八阶及以上、四档行总数对应的参数下标。右边比较一个光滑例子中重新拟合和冻结参数的目标增量，两曲线在零点相切。</desc>
+  <style>
+    text { font-family: "DejaVu Sans", "PingFang SC", "Noto Sans CJK SC", "Microsoft YaHei", sans-serif; fill: #16233b; }
+    .mono { font-family: "DejaVu Sans Mono", "SFMono-Regular", Consolas, monospace; }
+    .frame { fill: #ffffff; stroke: #d6dee9; }
+    .panel { fill: #f7f9fc; stroke: #d6dee9; }
+    .card { fill: #ffffff; stroke: #d6dee9; }
+    .line { fill: none; stroke: #d6dee9; }
+    .axis { fill: none; stroke: #8a9bb0; stroke-width: 1.4; }
+    .sub { fill: #53647b; }
+    .ink { fill: #16233b; }
+    .vi { fill: #6136bd; }
+    .vb { fill: #f3efff; stroke: #d1c0ff; }
+    .vl { fill: none; stroke: #6946b6; }
+    .cell-lo { fill: #f3efff; stroke: #d8caff; }
+    .cell-mid { fill: #e9e2ff; stroke: #c6b3f9; }
+    .cell-hi { fill: #e2f5f1; stroke: #9fd9cd; }
+    .te { fill: #066f65; }
+    .tb { fill: #e6f8f3; stroke: #a3dfd1; }
+    .tl { fill: none; stroke: #118c7d; }
+    .am { fill: #a44c08; }
+    .al { fill: none; stroke: #c4731d; }
+    @media (prefers-color-scheme: dark) {
+      text, .ink { fill: #edf2fc; }
+      .frame { fill: #151c29; stroke: #354158; }
+      .panel { fill: #1c2536; stroke: #37475f; }
+      .card { fill: #151c29; stroke: #37475f; }
+      .line { stroke: #37475f; }
+      .axis { stroke: #7b8fa8; }
+      .sub { fill: #b5c3d9; }
+      .vi { fill: #d2baff; }
+      .vb { fill: #31274c; stroke: #60478d; }
+      .vl { stroke: #b291ff; }
+      .cell-lo { fill: #292242; stroke: #4b3d75; }
+      .cell-mid { fill: #332954; stroke: #5f4c91; }
+      .cell-hi { fill: #143639; stroke: #28635b; }
+      .te { fill: #80e7d6; }
+      .tb { fill: #143639; stroke: #28635b; }
+      .tl { stroke: #51cbbb; }
+      .am { fill: #ffc983; }
+      .al { stroke: #ebb368; }
+    }
+  </style>
+  <rect x="1" y="1" width="958" height="432" rx="14" class="frame"/>
+  <text x="24" y="36" font-size="20" text-anchor="start" font-weight="700" class="ink">84 个折扣与冻结参数的局部误差</text>
+  <text x="936" y="35" font-size="15" text-anchor="end" font-weight="700" class="vi mono">LOO-MLE</text>
+  <path d="M24 53H936" class="line" stroke-width="1"/>
+  <rect x="22" y="68" width="450" height="347" rx="12" class="panel"/>
+  <rect x="488" y="68" width="450" height="347" rx="12" class="panel"/>
+  <text x="40" y="95" font-size="16" text-anchor="start" font-weight="700" class="ink">折扣表的下标</text>
+  <text x="452" y="95" font-size="14" text-anchor="end" font-weight="700" class="vi mono">7 × 4 × 3</text>
+  <text x="40" y="118" font-size="13" text-anchor="start" font-weight="400" class="sub">行：阶数 k　列：行总数 Z　格内：三个折扣的连续下标</text>
+  <text x="142" y="149" font-size="13" text-anchor="middle" font-weight="600" class="sub mono">1–4</text>
+  <text x="230" y="149" font-size="13" text-anchor="middle" font-weight="600" class="sub mono">5–32</text>
+  <text x="318" y="149" font-size="13" text-anchor="middle" font-weight="600" class="sub mono">33–256</text>
+  <text x="406" y="149" font-size="13" text-anchor="middle" font-weight="600" class="sub mono">257+</text>
+  <text x="63" y="149" font-size="13" text-anchor="middle" font-weight="600" class="sub mono">k</text>
+  <text x="63" y="174" font-size="14" text-anchor="middle" font-weight="600" class="ink mono">2</text>
+  <rect x="101" y="158" width="82" height="22" rx="4" class="vb"/>
+  <text x="142" y="173.5" font-size="13" text-anchor="middle" font-weight="600" class="vi mono">0–2</text>
+  <rect x="189" y="158" width="82" height="22" rx="4" class="tb"/>
+  <text x="230" y="173.5" font-size="13" text-anchor="middle" font-weight="600" class="te mono">3–5</text>
+  <rect x="277" y="158" width="82" height="22" rx="4" class="card"/>
+  <text x="318" y="173.5" font-size="13" text-anchor="middle" font-weight="400" class="ink mono">6–8</text>
+  <rect x="365" y="158" width="82" height="22" rx="4" class="card"/>
+  <text x="406" y="173.5" font-size="13" text-anchor="middle" font-weight="400" class="ink mono">9–11</text>
+  <text x="63" y="200" font-size="14" text-anchor="middle" font-weight="600" class="ink mono">3</text>
+  <rect x="101" y="184" width="82" height="22" rx="4" class="card"/>
+  <text x="142" y="199.5" font-size="13" text-anchor="middle" font-weight="400" class="ink mono">12–14</text>
+  <rect x="189" y="184" width="82" height="22" rx="4" class="card"/>
+  <text x="230" y="199.5" font-size="13" text-anchor="middle" font-weight="400" class="ink mono">15–17</text>
+  <rect x="277" y="184" width="82" height="22" rx="4" class="card"/>
+  <text x="318" y="199.5" font-size="13" text-anchor="middle" font-weight="400" class="ink mono">18–20</text>
+  <rect x="365" y="184" width="82" height="22" rx="4" class="card"/>
+  <text x="406" y="199.5" font-size="13" text-anchor="middle" font-weight="400" class="ink mono">21–23</text>
+  <text x="63" y="226" font-size="14" text-anchor="middle" font-weight="600" class="ink mono">4</text>
+  <rect x="101" y="210" width="82" height="22" rx="4" class="card"/>
+  <text x="142" y="225.5" font-size="13" text-anchor="middle" font-weight="400" class="ink mono">24–26</text>
+  <rect x="189" y="210" width="82" height="22" rx="4" class="card"/>
+  <text x="230" y="225.5" font-size="13" text-anchor="middle" font-weight="400" class="ink mono">27–29</text>
+  <rect x="277" y="210" width="82" height="22" rx="4" class="card"/>
+  <text x="318" y="225.5" font-size="13" text-anchor="middle" font-weight="400" class="ink mono">30–32</text>
+  <rect x="365" y="210" width="82" height="22" rx="4" class="card"/>
+  <text x="406" y="225.5" font-size="13" text-anchor="middle" font-weight="400" class="ink mono">33–35</text>
+  <text x="63" y="252" font-size="14" text-anchor="middle" font-weight="600" class="ink mono">5</text>
+  <rect x="101" y="236" width="82" height="22" rx="4" class="card"/>
+  <text x="142" y="251.5" font-size="13" text-anchor="middle" font-weight="400" class="ink mono">36–38</text>
+  <rect x="189" y="236" width="82" height="22" rx="4" class="card"/>
+  <text x="230" y="251.5" font-size="13" text-anchor="middle" font-weight="400" class="ink mono">39–41</text>
+  <rect x="277" y="236" width="82" height="22" rx="4" class="card"/>
+  <text x="318" y="251.5" font-size="13" text-anchor="middle" font-weight="400" class="ink mono">42–44</text>
+  <rect x="365" y="236" width="82" height="22" rx="4" class="card"/>
+  <text x="406" y="251.5" font-size="13" text-anchor="middle" font-weight="400" class="ink mono">45–47</text>
+  <text x="63" y="278" font-size="14" text-anchor="middle" font-weight="600" class="ink mono">6</text>
+  <rect x="101" y="262" width="82" height="22" rx="4" class="card"/>
+  <text x="142" y="277.5" font-size="13" text-anchor="middle" font-weight="400" class="ink mono">48–50</text>
+  <rect x="189" y="262" width="82" height="22" rx="4" class="card"/>
+  <text x="230" y="277.5" font-size="13" text-anchor="middle" font-weight="400" class="ink mono">51–53</text>
+  <rect x="277" y="262" width="82" height="22" rx="4" class="card"/>
+  <text x="318" y="277.5" font-size="13" text-anchor="middle" font-weight="400" class="ink mono">54–56</text>
+  <rect x="365" y="262" width="82" height="22" rx="4" class="card"/>
+  <text x="406" y="277.5" font-size="13" text-anchor="middle" font-weight="400" class="ink mono">57–59</text>
+  <text x="63" y="304" font-size="14" text-anchor="middle" font-weight="600" class="ink mono">7</text>
+  <rect x="101" y="288" width="82" height="22" rx="4" class="card"/>
+  <text x="142" y="303.5" font-size="13" text-anchor="middle" font-weight="400" class="ink mono">60–62</text>
+  <rect x="189" y="288" width="82" height="22" rx="4" class="card"/>
+  <text x="230" y="303.5" font-size="13" text-anchor="middle" font-weight="400" class="ink mono">63–65</text>
+  <rect x="277" y="288" width="82" height="22" rx="4" class="card"/>
+  <text x="318" y="303.5" font-size="13" text-anchor="middle" font-weight="400" class="ink mono">66–68</text>
+  <rect x="365" y="288" width="82" height="22" rx="4" class="card"/>
+  <text x="406" y="303.5" font-size="13" text-anchor="middle" font-weight="400" class="ink mono">69–71</text>
+  <text x="63" y="330" font-size="14" text-anchor="middle" font-weight="600" class="ink mono">8+</text>
+  <rect x="101" y="314" width="82" height="22" rx="4" class="card"/>
+  <text x="142" y="329.5" font-size="13" text-anchor="middle" font-weight="400" class="ink mono">72–74</text>
+  <rect x="189" y="314" width="82" height="22" rx="4" class="card"/>
+  <text x="230" y="329.5" font-size="13" text-anchor="middle" font-weight="400" class="ink mono">75–77</text>
+  <rect x="277" y="314" width="82" height="22" rx="4" class="card"/>
+  <text x="318" y="329.5" font-size="13" text-anchor="middle" font-weight="400" class="ink mono">78–80</text>
+  <rect x="365" y="314" width="82" height="22" rx="4" class="card"/>
+  <text x="406" y="329.5" font-size="13" text-anchor="middle" font-weight="400" class="ink mono">81–83</text>
+  <text x="40" y="363" font-size="14" text-anchor="start" font-weight="600" class="ink">预测「读」后的「书」</text>
+  <text x="40" y="389" font-size="13" text-anchor="start" font-weight="600" class="vi">续接行：下标 0</text>
+  <text x="248" y="389" font-size="13" text-anchor="start" font-weight="600" class="te">二阶顶层：下标 5</text>
+  <text x="506" y="95" font-size="16" text-anchor="start" font-weight="700" class="ink">一个光滑的例子</text>
+  <text x="506" y="118" font-size="14" text-anchor="start" font-weight="400" class="sub mono">J(a, s) = 1 + s + (a − s)² / 2</text>
+  <rect x="503" y="131" width="420" height="214" rx="8" class="card"/>
+  <text x="548" y="313" font-size="12" text-anchor="end" font-weight="400" class="sub mono">0</text>
+  <path d="M558 256.5H890" class="line" stroke-width="1" stroke-dasharray="4 4"/>
+  <text x="548" y="260.5" font-size="12" text-anchor="end" font-weight="400" class="sub mono">0.5</text>
+  <path d="M558 204H890" class="line" stroke-width="1" stroke-dasharray="4 4"/>
+  <text x="548" y="208" font-size="12" text-anchor="end" font-weight="400" class="sub mono">1</text>
+  <path d="M558 151.5H890" class="line" stroke-width="1" stroke-dasharray="4 4"/>
+  <text x="548" y="155.5" font-size="12" text-anchor="end" font-weight="400" class="sub mono">1.5</text>
+  <path d="M558 309v5" class="axis" stroke-width="1"/>
+  <text x="558" y="332" font-size="12" text-anchor="middle" font-weight="400" class="sub mono">0</text>
+  <path d="M724 309v5" class="axis" stroke-width="1"/>
+  <text x="724" y="332" font-size="12" text-anchor="middle" font-weight="400" class="sub mono">0.5</text>
+  <path d="M890 309v5" class="axis" stroke-width="1"/>
+  <text x="890" y="332" font-size="12" text-anchor="middle" font-weight="400" class="sub mono">1</text>
+  <path d="M558 142V309H905" class="axis" stroke-width="1.5"/>
+  <text x="515" y="191" font-size="13" text-anchor="middle" font-weight="700" class="ink mono">ΔJ</text>
+  <text x="912" y="313" font-size="13" text-anchor="middle" font-weight="700" class="ink mono">s</text>
+  <path d="M558 309Q724 256.5 890 151.5" class="vl" stroke-width="2.8"/>
+  <path d="M558 309L890 204" class="tl" stroke-width="2.8" stroke-dasharray="8 4"/>
+  <path d="M885 151.5h10 M890 151.5V204 M885 204h10" class="al" stroke-width="1.8"/>
+  <path d="M575 167h25" class="vl" stroke-width="2.8"/>
+  <path d="M575 193h25" class="tl" stroke-width="2.8" stroke-dasharray="8 4"/>
+  <text x="612" y="172" font-size="13" text-anchor="start" font-weight="600" class="vi">冻结：s + s²/2</text>
+  <text x="612" y="198" font-size="13" text-anchor="start" font-weight="600" class="te">重估：s</text>
+  <text x="713" y="369" font-size="14" text-anchor="middle" font-weight="600" class="ink">零点处，两条曲线的斜率都是 1。</text>
+  <text x="713" y="393" font-size="13" text-anchor="middle" font-weight="600" class="am">差值为 s²/2；当 s = 1 时，相差 0.5。</text>
+</svg>

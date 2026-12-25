@@ -1,0 +1,125 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="860" height="420" viewBox="0 0 860 420" role="img" aria-labelledby="title desc">
+  <title id="title">Held-out BPB at unbounded order · 300M word-level and byte100M byte-level</title>
+  <desc id="desc">BPB-inf across four settings (Base, +cls, +cache, +both) on 300M ev10k (1.7813 down to 1.3227, -25.7%) and byte100M 24 MB zh/en/code/Total (1.8438 down to 1.4326, -22.3%).</desc>
+  <style>
+    svg { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "DejaVu Sans", Helvetica, Arial, sans-serif; font-size: 14px; font-variant-numeric: tabular-nums; fill: #303e55; }
+    .paper { fill: #fafbfe; stroke: #dfe4ef; }
+    .grid { fill: none; stroke: #dce2ee; }
+    .highlight { fill: #edf2fa; }
+    .muted { fill: #586983; font-size: 12.5px; }
+    .subh { fill: #586983; font-size: 11px; font-weight: 500; }
+    .sec { fill: #4c607c; font-size: 11px; font-weight: 700; letter-spacing: 0.3px; }
+    .heading { font-size: 13px; font-weight: 700; }
+    .strong { font-weight: 700; }
+    .cls { fill: #ad5709; }
+    .cache { fill: #2b66b8; }
+    .both { fill: #08766c; }
+    .bars { font-size: 11.5px; font-weight: 600; }
+    .bars rect { fill-opacity: .92; }
+    @media (prefers-color-scheme: dark) {
+      svg { fill: #e4e8f1; }
+      .paper { fill: #171c27; stroke: #333c51; }
+      .grid { stroke: #394257; }
+      .highlight { fill: #232e42; }
+      .muted, .sec, .subh { fill: #b5c1d4; }
+      .cls { fill: #ffb769; }
+      .cache { fill: #7bb3ff; }
+      .both { fill: #65d9c5; }
+    }
+  </style>
+  <rect class="paper" x=".5" y=".5" width="859" height="419" rx="12"/>
+  <text class="strong" x="24" y="32" font-size="17.5">Held-out BPB  ·  Unbounded order</text>
+  <text class="muted" x="404" y="31">Lower is better</text>
+  <text class="muted" x="836" y="31" text-anchor="end">(cache, cls)  ·  16 threads</text>
+  <path class="grid" d="M24 46H836 M24 89H836 M516.0 110V156 M516.0 190V385 M578.0 110V156 M578.0 190V385 M640.0 110V156 M640.0 190V385 M702.0 110V156 M702.0 190V385 M764.0 110V156 M764.0 190V385"/>
+  <g class="heading" text-anchor="middle">
+    <text x="24" y="72" text-anchor="start">Dataset / Domain</text>
+    <text x="192" y="66">Base</text><text class="subh" x="192" y="81">(F, F)</text>
+    <text class="cls" x="278" y="66">+ cls</text><text class="subh" x="278" y="81">(F, T)</text>
+    <text class="cache" x="366" y="66">+ cache</text><text class="subh" x="366" y="81">(T, F)</text>
+    <text class="both" x="454" y="66">+ both</text><text class="subh" x="454" y="81">(T, T)</text>
+    <text x="516" y="72" text-anchor="start">BPB reduction from base (F,F)</text>
+  </g>
+  <text class="sec" x="24" y="106">300M WORD-LEVEL  ·  V = 97,541  ·  10,000 held-out docs</text>
+  <rect class="highlight" x="14" y="111" width="832" height="46" rx="8"/>
+  <g transform="translate(0 134)">
+    <text class="strong" x="24" y="5">ev10k (300M)</text>
+    <g text-anchor="middle" class="strong">
+      <text x="192" y="5">1.7813</text>
+      <text class="cls" x="278" y="5">1.6625</text>
+      <text class="cache" x="366" y="5">1.3901</text>
+      <text class="both strong" x="454" y="5">1.3227</text>
+    </g>
+    <g class="bars">
+      <g class="cls"><rect x="516.0000" y="-16" width="41.3312" height="8" rx="2.5"/><text x="564.33" y="-9">6.7%</text></g>
+      <g class="cache"><rect x="516.0000" y="-4" width="136.1401" height="8" rx="2.5"/><text x="659.14" y="3">22.0%</text></g>
+      <g class="both"><rect x="516.0000" y="8" width="159.6146" height="8" rx="2.5"/><text x="682.61" y="15">25.7%</text></g>
+    </g>
+  </g>
+  <path class="grid" d="M24 166H836"/>
+  <text class="sec" x="24" y="184">byte100M BYTE-LEVEL  ·  V = 256  ·  24 MB evaluation set</text>
+  <g transform="translate(0 214)">
+    <text x="24" y="5">Chinese (zh)</text>
+    <g text-anchor="middle">
+      <text x="192" y="5">2.0519</text>
+      <text class="cls" x="278" y="5">2.0509</text>
+      <text class="cache" x="366" y="5">1.7388</text>
+      <text class="both strong" x="454" y="5">1.7357</text>
+    </g>
+    <g class="bars">
+      <g class="cls"><rect x="516.0000" y="-16" width="0.2951" height="8" rx="2.5"/><text x="523.30" y="-9">0.05%</text></g>
+      <g class="cache"><rect x="516.0000" y="-4" width="94.5948" height="8" rx="2.5"/><text x="617.59" y="3">15.3%</text></g>
+      <g class="both"><rect x="516.0000" y="8" width="95.5475" height="8" rx="2.5"/><text x="618.55" y="15">15.4%</text></g>
+    </g>
+  </g>
+  <g transform="translate(0 263)">
+    <text x="24" y="5">English (en)</text>
+    <g text-anchor="middle">
+      <text x="192" y="5">1.8159</text>
+      <text class="cls" x="278" y="5">1.8159</text>
+      <text class="cache" x="366" y="5">1.5608</text>
+      <text class="both strong" x="454" y="5">1.5604</text>
+    </g>
+    <g class="bars">
+      <g class="cls"><rect x="515.9984" y="-16" width="0.0016" height="8" rx="2.5"/><text x="523.00" y="-9">−0.00025%</text></g>
+      <g class="cache"><rect x="516.0000" y="-4" width="87.0849" height="8" rx="2.5"/><text x="610.08" y="3">14.0%</text></g>
+      <g class="both"><rect x="516.0000" y="8" width="87.2113" height="8" rx="2.5"/><text x="610.21" y="15">14.1%</text></g>
+    </g>
+  </g>
+  <g transform="translate(0 312)">
+    <text x="24" y="5">Code (code)</text>
+    <g text-anchor="middle">
+      <text x="192" y="5">1.6633</text>
+      <text class="cls" x="278" y="5">1.6620</text>
+      <text class="cache" x="366" y="5">1.0019</text>
+      <text class="both strong" x="454" y="5">1.0013</text>
+    </g>
+    <g class="bars">
+      <g class="cls"><rect x="516.0000" y="-16" width="0.4501" height="8" rx="2.5"/><text x="523.45" y="-9">0.07%</text></g>
+      <g class="cache"><rect x="516.0000" y="-4" width="246.5286" height="8" rx="2.5"/><text x="769.53" y="3">39.8%</text></g>
+      <g class="both"><rect x="516.0000" y="8" width="246.7577" height="8" rx="2.5"/><text x="769.76" y="15">39.8%</text></g>
+    </g>
+  </g>
+  <rect class="highlight" x="14" y="338" width="832" height="46" rx="8"/>
+  <g transform="translate(0 361)">
+    <text class="strong" x="24" y="5">Total (Mixed)</text>
+    <g text-anchor="middle" class="strong">
+      <text x="192" y="5">1.8438</text>
+      <text class="cls" x="278" y="5">1.8431</text>
+      <text class="cache" x="366" y="5">1.4340</text>
+      <text class="both strong" x="454" y="5">1.4326</text>
+    </g>
+    <g class="bars">
+      <g class="cls"><rect x="516.0000" y="-16" width="0.2443" height="8" rx="2.5"/><text x="523.24" y="-9">0.04%</text></g>
+      <g class="cache"><rect x="516.0000" y="-4" width="137.7894" height="8" rx="2.5"/><text x="660.79" y="3">22.2%</text></g>
+      <g class="both"><rect x="516.0000" y="8" width="138.2535" height="8" rx="2.5"/><text x="661.25" y="15">22.3%</text></g>
+    </g>
+  </g>
+  <g class="muted" text-anchor="middle">
+    <text x="516.0" y="405">0%</text>
+    <text x="578.0" y="405">10%</text>
+    <text x="640.0" y="405">20%</text>
+    <text x="702.0" y="405">30%</text>
+    <text x="764.0" y="405">40%</text>
+  </g>
+</svg>

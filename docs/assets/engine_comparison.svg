@@ -1,10 +1,10 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="860" height="400" viewBox="0 0 860 400" role="img" aria-labelledby="title desc">
-  <title id="title">Any-Gram 0.2.0 and KenLM 0.3.0 · 900 MB · BytePiece 100k</title>
-  <desc id="desc">Lower BPB and file size are better. Higher throughput is better. All Any-Gram rows share a single model. BPB uses the full held-out set; speed uses the same 24 MB sample in every row.</desc>
+<svg xmlns="http://www.w3.org/2000/svg" width="960" height="510" viewBox="0 0 960 510" role="img" aria-labelledby="title desc">
+  <title id="title">KenLM and any-gram · 900 MB training corpus, 100k vocabulary</title>
+  <desc id="desc">Full held-out bits per byte, file size, opening time, and scoring throughput for ten configurations. KenLM uses a separate binary per order and layout. Three any-gram orders share the base file; the last three rows share one full file. Open measurements use distinct loading protocols.</desc>
   <style>
-    text { font: 15px 'DejaVu Sans', sans-serif; font-variant-numeric: tabular-nums; fill: #33435d; }
+    text { font: 14px 'DejaVu Sans', sans-serif; font-variant-numeric: tabular-nums; fill: #33435d; }
     .label { font-weight: bold; }
-    .note { font-size: 13px; fill: #556881; }
+    .note { font-size: 12px; fill: #556881; }
     .paper { fill: #fafbfe; stroke: #dce3ed; }
     .rule { stroke: #d8e1ed; }
     .group { fill: #eef3fa; }
@@ -16,55 +16,128 @@
       .rule { stroke: #495970; } .group { fill: #222d43; }
       .word .bar { fill: #b39df4; } .feature .bar { fill: #58c1b6; }
     }
-  </style>
-  <rect class="paper" x="0.5" y="0.5" width="859" height="399" rx="12"/>
-  <text x="24" y="31" class="label">900 MB  ·  BytePiece 100k</text>
-  <text x="836" y="31" text-anchor="end" class="note">Any-Gram 0.2.0  /  KenLM 0.3.0</text>
-  <rect class="group" x="13" y="157" width="834" height="80" rx="6"/>
-  <path class="rule" d="M24 77H836 M24 360H836" fill="none"/>
-  <g class="label"><text x="24" y="62">Model / order</text><text x="282" y="62" text-anchor="end">BPB ↓</text>
-    <text x="313" y="62">File (GB) ↓</text><text x="487" y="62">1T (MB/s) ↑</text><text x="665" y="62">32T (MB/s) ↑</text></g>
-  <g class="kenlm" transform="translate(0 97)">
-    <text x="24" y="5">KenLM-6 · probing</text><text x="282" y="5" text-anchor="end">1.7237</text>
-    <rect class="bar" x="313" y="-5" width="75.01" height="10" rx="3"/><text x="454" y="5" text-anchor="end">11.689</text>
-    <rect class="bar" x="487" y="-5" width="74.37" height="10" rx="3"/><text x="628" y="5" text-anchor="end">14.49</text>
-    <rect class="bar" x="665" y="-5" width="101.86" height="10" rx="3"/><text x="836" y="5" text-anchor="end">361.7</text>
+    </style>
+  <rect class="paper" x="0.5" y="0.5" width="959" height="509" rx="12"/>
+  <rect class="group" x="12" y="225" width="936" height="109" rx="6"/>
+  <path class="rule" d="M24 50H936 M24 84H936 M24 446H936" fill="none"/>
+  <text x="24" y="33" text-anchor="start" class="label" style="font-size:18px">900 MB · BytePiece 100k</text>
+  <text x="936" y="32" text-anchor="end" class="note" style="font-size:14px">KenLM 0.3.0   /   any-gram 0.2.0</text>
+  <text x="24" y="73" text-anchor="start" class="label">Engine / order</text>
+  <text x="270" y="73" text-anchor="end" class="label">BPB ↓</text>
+  <text x="296" y="73" text-anchor="start" class="label">File (GB) ↓</text>
+  <text x="554" y="73" text-anchor="end" class="label">Open (ms)</text>
+  <text x="590" y="73" text-anchor="start" class="label">1T (MB/s) ↑</text>
+  <text x="770" y="73" text-anchor="start" class="label">32T (MB/s) ↑</text>
+  <g class="kenlm">
+  <text x="24" y="107" text-anchor="start" class="">KenLM-3 · probing</text>
+  <text x="270" y="107" text-anchor="end" class="">1.8044</text>
+  <text x="554" y="107" text-anchor="end" class="">78.0</text>
+    <rect x="296" y="97" width="14.43" height="10" class="bar" rx="2"/>
+  <text x="433" y="107" text-anchor="end" class="">2.410</text>
+    <rect x="590" y="97" width="84.00" height="10" class="bar" rx="2"/>
+  <text x="734" y="107" text-anchor="end" class="">27.17</text>
+    <rect x="770" y="97" width="104.00" height="10" class="bar" rx="2"/>
+  <text x="936" y="107" text-anchor="end" class="">692.5</text>
   </g>
-  <g class="kenlm" transform="translate(0 137)">
-    <text x="24" y="5">KenLM-6 · trie-q8</text><text x="282" y="5" text-anchor="end">1.7244</text>
-    <rect class="bar" x="313" y="-5" width="15.15" height="10" rx="3"/><text x="454" y="5" text-anchor="end">2.362</text>
-    <rect class="bar" x="487" y="-5" width="28.07" height="10" rx="3"/><text x="628" y="5" text-anchor="end">5.47</text>
-    <rect class="bar" x="665" y="-5" width="42.77" height="10" rx="3"/><text x="836" y="5" text-anchor="end">151.9</text>
+  <g class="kenlm">
+  <text x="24" y="143" text-anchor="start" class="">KenLM-3 · trie-q8</text>
+  <text x="270" y="143" text-anchor="end" class="">1.8056</text>
+  <text x="554" y="143" text-anchor="end" class="">19.3</text>
+    <rect x="296" y="133" width="2.70" height="10" class="bar" rx="2"/>
+  <text x="433" y="143" text-anchor="end" class="">0.451</text>
+    <rect x="590" y="133" width="38.64" height="10" class="bar" rx="2"/>
+  <text x="734" y="143" text-anchor="end" class="">12.50</text>
+    <rect x="770" y="133" width="51.57" height="10" class="bar" rx="2"/>
+  <text x="936" y="143" text-anchor="end" class="">343.4</text>
   </g>
-  <g class="word" transform="translate(0 177)">
-    <text x="24" y="5">any-gram · 6</text><text x="282" y="5" text-anchor="end">1.7238</text>
-    <rect class="bar" x="313" y="-5" width="18.52" height="10" rx="3"/><text x="454" y="5" text-anchor="end">2.887</text>
-    <rect class="bar" x="487" y="-5" width="69.85" height="10" rx="3"/><text x="628" y="5" text-anchor="end">13.61</text>
-    <rect class="bar" x="665" y="-5" width="84.07" height="10" rx="3"/><text x="836" y="5" text-anchor="end">298.5</text>
+  <g class="kenlm">
+  <text x="24" y="179" text-anchor="start" class="">KenLM-6 · probing</text>
+  <text x="270" y="179" text-anchor="end" class="">1.7237</text>
+  <text x="554" y="179" text-anchor="end" class="">331.1</text>
+    <rect x="296" y="169" width="70.00" height="10" class="bar" rx="2"/>
+  <text x="433" y="179" text-anchor="end" class="">11.689</text>
+    <rect x="590" y="169" width="60.35" height="10" class="bar" rx="2"/>
+  <text x="734" y="179" text-anchor="end" class="">19.52</text>
+    <rect x="770" y="169" width="64.37" height="10" class="bar" rx="2"/>
+  <text x="936" y="179" text-anchor="end" class="">428.6</text>
   </g>
-  <g class="word" transform="translate(0 217)">
-    <text x="24" y="5">any-gram · ∞</text><text x="282" y="5" text-anchor="end">1.7110</text>
-    <rect class="bar" x="313" y="-5" width="18.52" height="10" rx="3"/><text x="454" y="5" text-anchor="end">2.887</text>
-    <rect class="bar" x="487" y="-5" width="68.32" height="10" rx="3"/><text x="628" y="5" text-anchor="end">13.31</text>
-    <rect class="bar" x="665" y="-5" width="90.92" height="10" rx="3"/><text x="836" y="5" text-anchor="end">322.9</text>
+  <g class="kenlm">
+  <text x="24" y="215" text-anchor="start" class="">KenLM-6 · trie-q8</text>
+  <text x="270" y="215" text-anchor="end" class="">1.7244</text>
+  <text x="554" y="215" text-anchor="end" class="">61.7</text>
+    <rect x="296" y="205" width="14.14" height="10" class="bar" rx="2"/>
+  <text x="433" y="215" text-anchor="end" class="">2.362</text>
+    <rect x="590" y="205" width="23.03" height="10" class="bar" rx="2"/>
+  <text x="734" y="215" text-anchor="end" class="">7.45</text>
+    <rect x="770" y="205" width="33.32" height="10" class="bar" rx="2"/>
+  <text x="936" y="215" text-anchor="end" class="">221.9</text>
   </g>
-  <g class="feature" transform="translate(0 257)">
-    <text x="47" y="5">+ cls</text><text x="282" y="5" text-anchor="end">1.6357</text>
-    <rect class="bar" x="313" y="-5" width="18.52" height="10" rx="3"/><text x="454" y="5" text-anchor="end">2.887</text>
-    <rect class="bar" x="487" y="-5" width="51.61" height="10" rx="3"/><text x="628" y="5" text-anchor="end">10.05</text>
-    <rect class="bar" x="665" y="-5" width="61.43" height="10" rx="3"/><text x="836" y="5" text-anchor="end">218.2</text>
+  <g class="word">
+  <text x="24" y="251" text-anchor="start" class="">any-gram · 3</text>
+  <text x="270" y="251" text-anchor="end" class="">1.8027</text>
+  <text x="554" y="251" text-anchor="end" class="">13.8</text>
+    <rect x="296" y="241" width="10.08" height="10" class="bar" rx="2"/>
+  <text x="433" y="251" text-anchor="end" class="">1.684</text>
+    <rect x="590" y="241" width="35.74" height="10" class="bar" rx="2"/>
+  <text x="734" y="251" text-anchor="end" class="">11.56</text>
+    <rect x="770" y="241" width="52.57" height="10" class="bar" rx="2"/>
+  <text x="936" y="251" text-anchor="end" class="">350.1</text>
   </g>
-  <g class="feature" transform="translate(0 297)">
-    <text x="47" y="5">+ cache</text><text x="282" y="5" text-anchor="end">1.3519</text>
-    <rect class="bar" x="313" y="-5" width="18.52" height="10" rx="3"/><text x="454" y="5" text-anchor="end">2.887</text>
-    <rect class="bar" x="487" y="-5" width="50.13" height="10" rx="3"/><text x="628" y="5" text-anchor="end">9.77</text>
-    <rect class="bar" x="665" y="-5" width="48.57" height="10" rx="3"/><text x="836" y="5" text-anchor="end">172.5</text>
+  <g class="word">
+  <text x="24" y="287" text-anchor="start" class="">any-gram · 6</text>
+  <text x="270" y="287" text-anchor="end" class="">1.7166</text>
+  <text x="554" y="287" text-anchor="end" class="">13.8</text>
+    <rect x="296" y="277" width="10.08" height="10" class="bar" rx="2"/>
+  <text x="433" y="287" text-anchor="end" class="">1.684</text>
+    <rect x="590" y="277" width="32.79" height="10" class="bar" rx="2"/>
+  <text x="734" y="287" text-anchor="end" class="">10.60</text>
+    <rect x="770" y="277" width="52.96" height="10" class="bar" rx="2"/>
+  <text x="936" y="287" text-anchor="end" class="">352.6</text>
   </g>
-  <g class="feature" transform="translate(0 337)">
-    <text x="47" y="5">+ cls + cache</text><text x="282" y="5" text-anchor="end">1.3106</text>
-    <rect class="bar" x="313" y="-5" width="18.52" height="10" rx="3"/><text x="454" y="5" text-anchor="end">2.887</text>
-    <rect class="bar" x="487" y="-5" width="39.05" height="10" rx="3"/><text x="628" y="5" text-anchor="end">7.61</text>
-    <rect class="bar" x="665" y="-5" width="40.47" height="10" rx="3"/><text x="836" y="5" text-anchor="end">143.7</text>
+  <g class="word">
+  <text x="24" y="323" text-anchor="start" class="">any-gram · ∞</text>
+  <text x="270" y="323" text-anchor="end" class="">1.7061</text>
+  <text x="554" y="323" text-anchor="end" class="">13.8</text>
+    <rect x="296" y="313" width="10.08" height="10" class="bar" rx="2"/>
+  <text x="433" y="323" text-anchor="end" class="">1.684</text>
+    <rect x="590" y="313" width="31.77" height="10" class="bar" rx="2"/>
+  <text x="734" y="323" text-anchor="end" class="">10.28</text>
+    <rect x="770" y="313" width="55.29" height="10" class="bar" rx="2"/>
+  <text x="936" y="323" text-anchor="end" class="">368.2</text>
   </g>
-  <text class="note" x="24" y="384">One Any-Gram file for all five queries.   BPB: full 900 MB holdout.   Throughput: 24 MB of whole documents.</text>
+  <g class="feature">
+  <text x="40" y="359" text-anchor="start" class="">∞ + cls</text>
+  <text x="270" y="359" text-anchor="end" class="">1.6232</text>
+  <text x="554" y="359" text-anchor="end" class="">255.0</text>
+    <rect x="296" y="349" width="10.89" height="10" class="bar" rx="2"/>
+  <text x="433" y="359" text-anchor="end" class="">1.818</text>
+    <rect x="590" y="349" width="23.71" height="10" class="bar" rx="2"/>
+  <text x="734" y="359" text-anchor="end" class="">7.67</text>
+    <rect x="770" y="349" width="37.87" height="10" class="bar" rx="2"/>
+  <text x="936" y="359" text-anchor="end" class="">252.2</text>
+  </g>
+  <g class="feature">
+  <text x="40" y="395" text-anchor="start" class="">∞ + cache</text>
+  <text x="270" y="395" text-anchor="end" class="">1.3368</text>
+  <text x="554" y="395" text-anchor="end" class="">255.0</text>
+    <rect x="296" y="385" width="10.89" height="10" class="bar" rx="2"/>
+  <text x="433" y="395" text-anchor="end" class="">1.818</text>
+    <rect x="590" y="385" width="25.30" height="10" class="bar" rx="2"/>
+  <text x="734" y="395" text-anchor="end" class="">8.18</text>
+    <rect x="770" y="385" width="39.82" height="10" class="bar" rx="2"/>
+  <text x="936" y="395" text-anchor="end" class="">265.1</text>
+  </g>
+  <g class="feature">
+  <text x="40" y="431" text-anchor="start" class="">∞ + cls + cache</text>
+  <text x="270" y="431" text-anchor="end" class="">1.2901</text>
+  <text x="554" y="431" text-anchor="end" class="">255.0</text>
+    <rect x="296" y="421" width="10.89" height="10" class="bar" rx="2"/>
+  <text x="433" y="431" text-anchor="end" class="">1.818</text>
+    <rect x="590" y="421" width="18.68" height="10" class="bar" rx="2"/>
+  <text x="734" y="431" text-anchor="end" class="">6.04</text>
+    <rect x="770" y="421" width="29.88" height="10" class="bar" rx="2"/>
+  <text x="936" y="431" text-anchor="end" class="">199.0</text>
+  </g>
+  <text x="24" y="470" text-anchor="start" class="note" style="font-size:13px">BPB: 900 MB evaluation set.    Speed: 24 MB subset, median of 3 passes.    Last 3 rows: same file, different settings.</text>
+  <text x="24" y="492" text-anchor="start" class="note" style="font-size:13px">Open: one KenLM load with its default page policy; median of 3 any-gram loads after warm-up, verify=False.</text>
 </svg>

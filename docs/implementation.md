@@ -2,260 +2,400 @@
 
 # 代码实现解析
 
-从一次 `fit()` 到一次 `score()`，数据依次经过 Python 接口、C 绑定和 C++ 引擎。下表按调用顺序列出源码入口。公式与证明见[算法原理](algorithm.md)。
+调用 `replace()` 后，马上就能从 `total_tokens` 读到更新后的词数，下一次 `save()` 却可能花上一次训练的时间。要解释这个现象，需要区分**当前语料**和**由它构建的索引**。本篇沿着一次调用追踪二者的生命周期，再用一个真实的 `.agm` 文件算出每张表占多少字节。
 
-## 1. 模块地图与核心基础设施
+[算法原理](algorithm.md)解释每个概率怎样得到；[替换微扰](perturbation.md)讨论怎样在修改语料前估计代价。若只想查看文件格式，可直接读[第 5 节](#5-agmle1-v4-文件格式)。
 
-| 源码 | 入口 | 职责 |
+## 1. 从两次替换读懂模型的生命周期
+
+![fit 或 load 建立可查询的模型；有效替换暂存新语料，下次需要索引时重建](assets/architecture.svg)
+
+```python
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from any_gram import AnyGram
+
+docs = [[0, 1, 2], [2, 0], [0, 1, 2, 2], [1, 0]]
+with TemporaryDirectory() as folder:
+    path = Path(folder) / "example.agm"
+    with AnyGram().fit(docs, vocab_size=4) as lm:
+        print(lm.total_tokens)                      # 11
+        _ = lm.bits([[0, 1]], cache=True)
+        print(lm.replace([0, 1], [3]), lm.total_tokens)     # 2 9
+        print(lm.replace([3], [4, 5]), lm.vocab_size)       # 2 6
+        lm.save(path)
+    with AnyGram.load(path, verify=True) as restored:
+        print(restored.total_tokens, restored.vocab_size)  # 11 6
+```
+
+1. **建模与查询。** `fit()` 得到持有索引和 84 个折扣的 `FittedState`。第一次带 `cache=True` 打分还会拟合 16 个前缀缓存参数。
+2. **编辑语料。** 第一次替换将两个 `0, 1` 各合并为 `3`。`Session::apply` 将改写后的词流和篇长存入 `PendingWords`，保留折扣作下一次拟合的初值，释放旧索引及扩展，清空训练分数。第二次直接在新词流上拆分 `3`。两个新 ID 是 `4, 5`，因此词表扩至 6。未命中时返回 0；若两侧相同，返回匹配次数。这两种情况都保留已有索引。
+3. **重建与保存。** 这里首次需要新索引的是 `save()`。`Session::fitted()` 在两次编辑后只重建一次。此时只有新基座，默认保存的文件也只有基座。若需要连同前缀缓存一起保存，把这一行换成 `lm.save(path, cache=True)`。
+4. **重新打开。** `load()` 通过只读内存映射（`mmap`）访问文件中的大数组，重建少量派生表，回到 `FittedState`。要在另一进程中使用相同模型，只需提供模型文件及相同的 token 编码约定。
+
+### 1.1 Python 怎样调用 C++？
+
+| 文件 | 入口 | 在上例中的作用 |
 | :--- | :--- | :--- |
-| [`core.py`](../any_gram/core.py) | `AnyGram` | 校验参数，整理输入，管理资源。 |
-| [`_binding.py`](../any_gram/_binding.py) | `ctypes` | 加载匹配当前 Python 环境的动态库，必要时从源码编译。 |
-| [`_core.cpp`](../any_gram/_core.cpp) | `AG_API`、`fit_dispatch` | 实现 C++17 引擎，封装为 C 接口。 |
+| [`__init__.py`](../any_gram/__init__.py) | `AnyGram`, `MAX_VOCAB`, `__version__` | 定义包的公开名称，词表大小上限为 $`2^{23}-1`$。 |
+| [`core.py`](../any_gram/core.py) | `AnyGram` | `_pack()` 将文档整理成连续的 token ID 和篇长数组，校验参数，管理原生句柄。 |
+| [`_binding.py`](../any_gram/_binding.py) | `library()` | 载入共享库，用 `ctypes` 绑定 C 接口，转换错误信息。 |
+| [`_core.cpp`](../any_gram/_core.cpp) | `ag_new` 等 | C++17 引擎。句柄指向 `Session`，由它管理语料、索引和训练分数。 |
 
-### 单文件阅读路线
+`bits(docs)` 与 `train_bits()` 共用 `ag_bits`。前者传入篇长指针，经 `eval_bits` 打分；后者传空指针，进入 `Session::training`，按阶数、`loo`、`cache`、`cls` 的组合查训练总分，未命中时调用 `train_bits`。因此反复计时同一次 `train_bits()` 时，后续调用可能只是在查表。
 
-在 `_core.cpp` 中搜索 `// [章号]` 或 `// [章号.节号]`，可以沿三条路线阅读：
+无穷阶留一打分时，若只用基座或再加前缀缓存，`training_pass` 可以复用拟合时的遍历器 `for_docs_loo_pb`。有位置表时直接读取各位置的匹配状态，否则分批计算。打分采用最终参数，先逐词求比特数，再按篇汇总。
 
-- **一行概率怎样变成一次预测？** 从 `[3.2]` 的 `CountRow → MknRow → Affine → Prediction` 读到 `[7.2]` 的 `score_step`。打分与生成共用 `walk_rows`。
-- **一张类别票怎样参与预测？** `[5.7]` 的 `partition` 给词分组，`[5.8]` 的 `ClassIndex` 保存票数。留一时 `[6.6]` 的 `ClassFold` 扣票，预测时 `[7.2]` 的 `ClassRows` 分配概率。可对照[词类公式](algorithm.md#8-词类学习cls)。
-- **拆词怎样改变损失？** 从 `[8.7]` 的 `DeletionScan::run` 看扫描顺序，再比较 `WordEdits` 和 `ClassEdits` 如何修正基底。
+### 1.2 按问题定位源码
 
-| 源码章节 | 主要问题 | 入口 |
-| :--- | :--- | :--- |
-| `[1]` 基础设施 | 如何分配、映射和并行处理数据？ | `Vec`、`FlatMap`、`parallel_for` |
-| `[2]` 后缀索引 | 如何从反向语料构建正向自动机？ | `parallel_sa_lcp`、`build_suffix_tree`、`build_weiner_links` |
-| `[3]` 概率 | 如何估计折扣并逐层回退？ | `DiscountBuckets`、`CountRow`、`MknRow`、`Affine` |
-| `[4]` 文档缓存 | 怎样利用当前文档已读到的部分？ | `CacheMix`、`PairRow`、`PrefixCache` |
-| `[5]` 模型与训练 | 如何拟合、存取和切换物理布局？ | `fit_impl`、`SuffixTreeView`、`AnyGramModel`、`View` |
-| `[6]` 统计与留一 | 当前上下文和当前折的计数是多少？ | `Statistics`、`Cursor`、`ExclTable` |
-| `[7]` 预测 | 打分和采样如何共用一条回退链？ | `WordRows`、`walk_rows`、`score_step`、`sample_impl` |
-| `[8]` 删词微扰 | 拆词如何改变源位置和后文的损失？ | `WordEdits`、`del_score_step`、`del_score_restored`、`DeletionScan` |
-| `[9]` 对外接口 | 如何选择位宽并调用引擎？ | `fit_dispatch`、`ag_fit`、`ag_score_ex` |
+从 `_core.cpp` 文件头的 Section Map 查行号，或直接搜索下表的区段标记与符号。[文档检查脚本](../tests/check_docs.py)会核对区段号和行号。
 
-### 通用组件
-
-| 组件 | 职责与实现要点 |
+| 想查什么？ | 从哪里读起？ |
 | :--- | :--- |
-| `Vec<T>` | 构建期持有 `std::vector<T>`，加载期零拷贝绑定 `mmap` 只读指针 `ptr + len`；`map()` 严格校验长度与 8 字节对齐防越界；`own()` 用于 `unpack=True` 时拷贝脱离 `mmap`。 |
-| `MMapFile` | 跨平台只读内存映射封装（POSIX `open + fstat + mmap(PROT_READ, MAP_PRIVATE)`；Windows `CreateFileA + CreateFileMappingA + MapViewOfFile`），析构自动释放。 |
-| `worker_count` / `parallel_for` / `parallel_dynamic` | `worker_count(size_t n, int req)` 全程以 `size_t` 比较任务量，避免状态数超过 $`2^{31}-1`$ 时窄化退化为单线程；`clamp_threads` 限幅 `[1, 256]`；`parallel_dynamic` 用无锁 `atomic<size_t>` 块窃取消除长文档或大状态拖尾。 |
-| `parallel_bucket_sort` | 通用多线程计数桶排（`key_of(i) < 0` 自动跳过），当桶数超过 $`262144`$ 时自动将线程数上限收至 8 以防每线程直方图过大；被 `parallel_sa_lcp` 1-gram 分桶与 `fit_impl` BWT 分桶共用。 |
-| `RankBits` | Poppy 两级秩位图：1 bit/元素存 `bits` + 每 8 个 64-bit 字（512 位）存一个 24 字节 `RankBlock{uint64_t base; uint16_t sub[8];}`，实现 $`O(1)`$ `contains(i)` 与 `rank(i)`，空间仅约 1.375 bit/元素。 |
-| `SparseU8<WideT>` | 窄主表 + 有序溢出表：值小于 $`255`$（`OV = 255`）直接存 1 字节 `main[i]`；极少数 $`\ge 255`$ 的项标为 `255` 并按下标升序存入 `(ov_idx, ov_val)`，查询时二分查找。 |
-| `CompactCSR` | 每 256 个状态存 1 个 64 位基址 `blk_off`，块内每状态存 `uint16_t` 偏移 `local[v]`（约 2.03 B/状态）；极少数跨度 $`\ge 65536`$ 条边的重块在位图 `heavy_blk` 中标 1，其 257 个精确 64 位偏移存入 `heavy_off`。 |
-| `FlatNode<IdxT>` | `fit(..., compact=False)` 和 `load(..., unpack=True)` 将同一状态的边起点、后缀链接、长度、次数、续接统计和回退权重放在一起。32 位索引用 32 字节，64 位索引用 64 字节。 |
+| 句柄何时切换状态？ | `[7]` `Session::apply`、`fitted`、`save` 和 `ag_*` |
+| 语料怎样变成索引？ | `[5.11]` `build_model_dispatch` → `[2]` 后缀树与 Weiner 链 → `[5.10]` `repack_hot_nodes` |
+| 留一时怎样扣除文档？ | `[5.4]` `ExclTable`、`Statistics`、`Cursor` → `[5.5]` 批量计算 → `[3]` `Discounts` 与求解器 |
+| 两种扩展怎样进入打分？ | `[4]` 前缀缓存、`[4b]` 词类公式、`[5.1]` `ClsIndex`；在 `[5.8]`、`[5.9]` 分别拟合，在 `[5.6]` 组合 |
+| 怎样预测或生成下一个词？ | `[5.3]` 节点与边访问器 → `[5.7]` `build_base_plan`、`predict_next_probs`、`generate` |
+| 哪些规则可以一起计算？ | `[7]` `Session::delta_bits` → `[6]` 批量微扰，查边加速见 `[5.2]` |
+| 哪些数组写入文件？ | `[5.10]` `save_model`、`load_from_mmap` → `[1b]` 段目录与容器；内存和线程管理见 `[1]` |
 
-## 2. 索引结构与内存布局
+## 2. 一个上下文占多少空间？
 
-### 2.1 按字段选择位宽
+设有 $`D`$ 篇文档、$`N`$ 个 token，词表大小为 $`V`$。索引用 `SEP = V` 隔开文档，首尾也各放一个 `SEP`。非空语料的符号数为 $`M=N+D+1`$，例如 `[[0, 1], [2]]` 编成 `SEP 0 1 SEP 2 SEP`。`doc_starts` 存分隔符的位置 `0, 3, 5`。若所有文档都为空，专用分支令 $`M=0`$，各篇起点均为 0。
 
-`fit_dispatch` 分别选择位置与计数（`PosT`）、重复状态编号（`StateT`）和边偏移（`EdgeT`）的位宽。`U40` 用 5 个字节存储一个无符号整数，避免单个字段溢出时把所有数组都升到 64 位。
+### 2.1 从状态编号找到记录
 
-设 $`M=N+D+1`$，其中 $`N`$ 是训练 token 数，$`D`$ 是文档数。`fit_dispatch` 从上到下取第一个满足条件的初始档位。下表数字为位数。
+[算法原理第 3 节](algorithm.md#3-线性空间索引与区间望远镜跳跃)说明了结束位置集合相同的串如何共用一个状态。记 `S = n_states`（显式节点数，含根），`H = n_hot`，`P = n_pair2`，`L = leaf_base = S + P`。判断一个目标编号 `dst` 属于哪个区间，就知道下一次该读哪张表：
 
-| 档位 | 初选条件 | `IdxT` | `PosT` | `StateT` | `EdgeT` |
-| :--- | ---: | ---: | ---: | ---: | ---: |
-| 0 | $`M \lt 2^{31}-64`$ | 32 | 32 | 32 | 32 |
-| 1 | $`M \lt 2^{32}-64`$ | 64 | 32 | 32 | 40 |
-| 2 | $`M \lt 11\times10^9`$ | 64 | 40 | 32 | 40 |
-| 3 | $`M \lt 2^{40}-64`$ | 64 | 40 | 40 | 40 |
+| 编号区间 | 类型 | 每项字节（32 / 64 位索引） | 怎样取值？ |
+| :--- | :--- | ---: | :--- |
+| `[0, H)` | 热节点 `FlatNode` | 24 / 64 | 根为 0。其余为未压入冷段的重复状态。数组末尾另有一个哨兵，给最后一行出边定界。 |
+| `[H, S)` | 冷节点 `ColdNode12` | 12 / — | 只在 32 位索引中出现，按 `dst - H` 取记录。 |
+| `[S, L)` | 双现状态 `Pair2` | 8 / 16 | `pair2[dst - S]` 给出两个结束位置，按需查看其邻词。 |
+| `[L, L + M)` | 隐式叶子 | 0 / 0 | `dst - L` 就是语料位置，无须另存节点。 |
 
-若第 0 或第 2 档构建时报告溢出，会提升一档重试。最终文件头 `flags` 的最低位记录 `IdxT` 位宽；链接、根转移、边和原始 token 的存盘宽度由第 0 块单独给出。
+`build_model_dispatch` 在 $`N+D+1\lt 2^{30}`$ 时先试 32 位，遇到可重试的索引溢出则改用 64 位。这个选择阈值和目标编号的位宽是两件事。例如，加载器还要检查 `L + M`：32 位时至多为 `UINT32_MAX`，64 位时至多为 $`2^{40}`$。
 
-### 2.2 状态与转移
+### 2.2 热节点与冷节点怎样编码？
 
-- **打包转移边与词表上限 $`V \lt 2^{23}`$**：`SAM<IdxT>` 将每条出边打包为单个 `uint64_t`：`pack_edge(w, dst) = (uint64_t(w) << TOK_SHIFT) | uint64_t(dst)`，其中 `TOK_SHIFT` 在 32 位模式下为 32、64 位模式下为 40（支持最高 $`2^{40}`$ 个状态，留给 token ID 高 24 位；扣除分隔符 `SEP = V` 与安全余量后，词表上限为 $`V \lt 2^{23}`$ ≈ 838 万）。因为 `tok` 在高位，直接按 `uint64_t` 升序排序即按 token 排序；边表内查询在出度 $`\le 8`$ 时线性扫描，更大出度二分查找。
-- **显式状态与隐式位置**：根和重复状态使用显式编号。只出现一次的前缀由原始流中的结束位置 `pos` 标识，转移目标编码为 `S_rep + pos`。原始流以 `SEP` 分隔文档，词表大小低于 65,535 时使用 `uint16_t`，否则使用 `uint32_t`。
-- **回退权重**：`compact_from` 只需为一部分状态保存显式的 `gamma_cont`。若有后继且 `tot == deg`，各后继的续接计数均为 1；若 `deg == 1`，整行只有一个后继。两种情形均可由 `closed_gamma` 重建。仅当重建值等于原值时才省去存储，例外由 `gamma_idx` 定位到 `gamma_vals`。
+`occ` 是出现次数，`len` 是该状态代表的最长串长度，`cstar` 是该串不同左邻的数量。`tot_cs` 汇总非 `SEP` 后继的续接计数；其中计数等于 2 和至少为 3 的后继数分别记为 `b1`、`b2`。由非 `SEP` 出度减去两者，就得到计数为 1 的后继数。
 
-### 2.3 折扣、缓存与访问视图
+**热节点。** `FlatNode<uint32_t>` 按 4 字节对齐。其 24 字节分配如下：
 
-- **折扣表与区间乘积**：`D_cont[k - 2]` 对应第 `k` 阶，末行是全局先验 `D_glob`，更高阶复用末行。`prepare_products` 每 32 项重启前缀积，同时保存对数前缀和。`interval_product` 在同一块内用商，跨块或可能下溢时使用对数差。这两组前缀量在加载时重建。
-- **懒加载有限阶顶层缓存**：`top_idx`（`RankBits`）、`top_vals` 与 `D_top[3]` 不序列化，仅当首次以有限阶 `q_order >= 2` 查询时由 `prepare_top(q_order)` 在 `S_rep` 上按需构建。
-- **大数组操作系统直管分配与零拷贝输入**：单块 $`\ge 1`$ MiB 的构建期临时数组与持久化容器 `Vec<T>`（`BigVec`）通过 `mmap`（Linux/macOS）或 `VirtualAlloc`（Windows）直接向操作系统申请，释放时立即 `munmap` / `VirtualFree` 归还内核，避免滞留在多线程 `malloc` arena 中推高进程峰值 RSS；Linux 下通过 `madvise(MADV_HUGEPAGE)` 自动启用透明大页（THP），降低大数组扫描与随机后缀跳转的 TLB 缺失与缺页开销。Python 输入层对连续的 `int32` token 数组（如 BytePiece `encode_batch_flat` 的直接输出）通过 `view(np.uint32)` 零拷贝复用，负值与越界均由 `vocab_size` 上界校验严格拦截。
-- **统一编译期访问视图 `View<Compact>`**：`Compact = true` 读取 `mmap` 紧凑容器，`Compact = false` 读取 `FlatNode` 平铺数组；所有查询/打分/采样代码写一套模板，零运行时分支开销。
+| 偏移 | 字段 | 解释 |
+| ---: | :--- | :--- |
+| `0..7` | `edge_begin`, `link` | 出边起点、后缀链接，各 4 B |
+| `8..11` | `occ_flags` | 第 31 位 `has_sep`，第 30 位 `is_inl`，低 30 位 `occ` |
+| `12..15` | `len16`, `cstar16` | 各 2 B |
+| `16..23` | `full` 或 `inl` | 普通行：`tot_cs` 4 B，`b1_16`、`b2_16` 各 2 B。内联行：边占 6 B，`tot_cs16` 占 2 B。 |
 
-## 3. 构建流程（`ag_fit` → `fit_impl`）
+`len16`、`cstar16`、`b1_16`、`b2_16` 遇到 `0xFFFF`，按键 `4 * v + field` 查有序溢出表 `OvTable`。其中 `v` 为节点号，`field` 按上述顺序取 0 至 3。64 位索引的 `FlatNode<uint64_t>` 大小和对齐均为 64 B，两个标志放在 `cstar` 的最高两位。
 
-![一次训练，按查询选择阶数、留一、词类和缓存](assets/architecture.svg)
+**冷节点。** `repack_hot_nodes` 将长度为 2 至 128、出现 3 至 15 次且 `1 <= cstar <= occ` 的节点列为候选。普通行还要求边数和 `tot_cs` 各至多 15，`b1`、`b2` 各至多 7；内联行要求无 `SEP` 边且 `tot_cs == cstar`。满足条件时，只需三个 32 位字：`link`、`w0` 和 `w1`。普通行的 `w0` 存出边起点；内联行用 `w0` 和 `w1` 的低 16 位共同存一条边。
 
-打分时，各线程共享训练好的索引。开启[在线文档缓存](#44-在线文档缓存)后，各线程独立复用自己的 `PrefixCache`，在每篇文档开始时清空计数。
+| `w1` 位段 | 位数 | 常规态（`is_inl = 0`） | 内联单边态（`is_inl = 1`） |
+| :--- | ---: | :--- | :--- |
+| `31` | 1 | `is_inl = 0` | `is_inl = 1` |
+| `30..24` | 7 | `len - 1` | `len - 1` |
+| `23..20` | 4 | `occ` | `occ` |
+| `19..16` | 4 | `cstar`（$`1 \dots 15`$） | `cstar`（且 `tot_cs == cstar`） |
+| `15` | 1 | `has_sep` | `w1[15..0]` 与 `w0` 拼成 48 位槽 |
+| `14..11` | 4 | `edge_cnt`（出边数 $`0 \dots 15`$，`w0` 为 `edge_begin`） | 同上 |
+| `10..7` | 4 | `tot_cs`（$`0 \dots 15`$） | 同上 |
+| `6..4` / `3..1` / `0` | 3 / 3 / 1 | `b1`（$`0 \dots 7`$）/ `b2`（$`0 \dots 7`$）/ 保留 `0` | 同上 |
 
-`Documents` 统一表示训练和查询批次。`offsets[d]` 是文档在输入数组中的起点；训练流在开头和每篇文末插入 `SEP`，对应的 `corpus_begin(d)` 为 `offsets[d] + d + 1`。`fit_impl` 并行校验全部 `tokens[i] < vocab_size`。若 `N + n_docs == 0`，直接建立单根模型并调用 `compact_from`。一般情形分六步：
+### 2.3 每条边占 5、6 还是 8 字节？
 
-### 3.1 反转流与并行后缀数组 + Kasai LCP（`parallel_sa_lcp`）
+`EdgeStore` 将一个节点的出边按 token ID 排序。默认至多 12 条时顺序查找，更长的行用二分查找。若只有一条边、标签不是 `SEP`，且边与计数都放得下，就可以把它直接写入节点。32 位节点的内联槽只有 6 B，放不下 `Raw8`。
 
-- 多线程并行将文档倒序写入反转流 $`T^R`$（所有值偏移 `+1`，末尾补 8 个 `0` 哨兵；词表 $`V \lt 65535`$ 用 `uint16_t` 省一半内存，否则用 `uint32_t`）。
-- 先用 `parallel_bucket_sort` 并行完成 1-gram 桶排；对超均值的巨型 1-gram 桶（长度 $`\gt \max(2^{18}, M / P)`$）按第 2 个 token 并行二次分桶切块，消除多核单桶拖尾；随后按任务大小降序以无锁任务窃取并行执行 **5-token**（`uint16_t` 打包 4 词入 64 位键）或 **3-token**（`uint32_t` 打包 2 词）精排；对大小 $`\le 64`$ 的等价小块直接用 `cmp32` 比较到深度 32。
-- 残余等价块拆为 `large`（`> 64`，按大到小单块领取）与 `small`（`<= 64`，512 块批量领取彻底消除原子争用），执行严格 $`O(M \log M)`$ 并行前缀倍增：2-元素块直比、`<= 16` 块栈上插入排序，且仅对分裂子块写回 `isa`。结束后记录 `rank_of_last = isa[M - 1]`，以并行 Kasai 算法在 $`O(M / P)`$ 内算出 `lcp` 后立即释放 `isa`。
+令 $`B=L+M`$，所有目标编号都小于 $`B`$。`select_edge_mode(V, B)` 从上到下选第一个满足条件的编码。`tok` 位于高位，`dst` 位于低位。
 
-### 3.2 按桶并行构建反转后缀树（`build_suffix_tree`）
+| `EdgeMode` | 编号 | 字节/边 | `tok` / `dst` 位宽 | 条件 |
+| :--- | ---: | ---: | :--- | :--- |
+| `Pack10_30` | 3 | 5 | 10 / 30 | $`V\lt 1024`$ 且 $`B\le 2^{30}`$ |
+| `Pack20_28` | 1 | 6 | 20 / 28 | $`V\lt 2^{20}`$ 且 $`B\le 2^{28}`$ |
+| `Pack16_32` | 2 | 6 | 16 / 32 | $`V\lt 65536`$ 且 $`B\le 2^{32}`$ |
+| `Raw8` | 0 | 8 | 32 / 32 或 24 / 40 | 其余情况，分别对应 32 位、64 位索引 |
 
-每个 1-gram 桶边界 `b_off[b]` 恒有 `lcp[b_off[b]] == 0`，整棵 $`\mathrm{ST}(T^R)`$ 在根 `0` 下天然分裂为互不相交的子树。将连续 1-gram 桶贪心合为约 `2 * nt` 个均衡区间，各线程独立运行相同的单调栈（按 `(hi - lo) / 3 + 16` 预分配，同步统计全树最大拓扑深度 `max_depth`），释放 `lcp` 后并行带全局偏移拷入 `st_link / st_len / st_occ / st_cstar` 并修正 `leaf_parent`，同时逐块释放局部缓冲。
+例如 $`V=50{,}000`$ 时，若 $`B=2^{28}`$，优先选 `Pack20_28`；若再多一个编号，就用 `Pack16_32`。两者仍是每边 6 B。压缩边表每次读取 8 B 再用掩码取值，为了安全读取最后一条边，**整张非空表**末尾补 3 B（5 字节边）或 2 B（6 字节边）。
 
-### 3.3 BWT 分桶与并行虚树 Weiner 链接（`build_weiner_links`）
+### 2.4 语料编码与位置索引
 
-- 调用 `parallel_bucket_sort` 按右扩展词 $`w = T^R[\mathrm{SA}_R[i] - 1] - 1`$ 分桶得到 `bwt_off / bwt_pos`，随后立即释放反转流 $`T^R`$。
-- 最近公共祖先查询 `lca(u, v)` 根据树深度选择算法。`max_depth <= 512` 时直接沿父指针上爬；更深的树由 `build_hld` 建立重链剖分，将一次查询的最坏时间限制为对数级。
-- 按桶大小降序动态调度所有非空词桶，在 `build_weiner_links` 内跑两遍无锁并行虚树：Pass 1（`need_dst = false`）计度时完全跳过 `lf_of` 与目标 `lca`；前缀和得到 `edge_head` 后，Pass 2（`need_dst = true`）利用免 `ISA` 的保序 LF 映射将打包边散射至 `edge_td`，释放 `bwt_pos`；随后 `parallel_dynamic` 逐状态排序出边（`<= 32` 插入排序，更大 `std::sort`），并由 `b_off` 直接填充 `root_trans`。
+`CompactSeq` 必须同时表示普通 token 和 `SEP`。当 $`V=256`$ 时，有没有闲置字节恰好决定了非空语料能否用一字节表示每个符号。下表的单价忽略位图最后一个字的取整。
 
-### 3.4 全阶折扣、原始流、回退权重与 1 阶分布（`estimate_discounts`）
+| Mode | 存储数组 | 单符号字节 | 适用范围（含 `SEP`） | `SEP` 处理方式 |
+| ---: | :--- | ---: | :--- | :--- |
+| `0` | `d8`（`uint8_t[M]`） | 1.00 B | $`V \le 255`$（含 `SEP` $`\le 255`$） | 直接以数值 `V` 存入 `d8` |
+| `5` | `d8`（`uint8_t[M]`） | **1.00 B** | $`V = 256`$ 且存在未出现字节 `sep_code` | 将 `SEP = 256` 映射为未用字节 `sep_code`，读取时还原 |
+| `2` | `d16`（`uint16_t[M]`） | 2.00 B | $`256 \le V \le 65535`$（无 Mode 5 条件） | 直接存入 `d16` |
+| `3` | `d16` + `hi1`（`uint64_t[(M+63)/64]`） | **2.125 B** | $`65536 \le V \le 131071`$ | 低 16 位存 `d16`，第 17 位压缩在每 64 词 1 字的位图 `hi1` |
+| `4` | `d16` + `hi8`（`uint8_t[M]`） | 3.00 B | $`131072 \le V \lt 2^{23}`$ | 低 16 位存 `d16`，高 8 位存 `hi8`（24-bit 完整覆盖） |
 
-- `estimate_discounts` 在 `S_rep` 与 `(sa, leaf_parent)` 上并行累加全阶 $`c^\ast`$ 直方图：为避免高并发原子争用，前 `hot = 256` 阶使用线程私有累加数组，更高长尾阶使用共享原子数组；再做后缀差分恢复单例计数 `n[0]`，池化估计 `D_glob`，收缩并取后缀最小值裁剪冗余尾部得到 `D_cont`，最后重建区间乘积缓存。
-- 释放后缀数组 `sa` 和 `leaf_parent` 前，`ClassEvidence::collect` 从 `SuffixTreeView` 收集后续学习词类所需的位置。自定义构建回调也只能在这一阶段借用视图。随后释放两张大表，为原始流和查询结构腾出空间。
-- 多线程并行写出紧凑原始流 `corpus16` / `corpus32`；由 `root_trans` 一次扫出经验 1 阶分布 `p_emp` 与 KN 续接 1 阶分布 `p1`；随后在 `S_rep` 上单趟并行计算 `tot_cs` 与 `gamma_cont`（`compact=False` 训练视图模式直接融合写入 `FlatNode` 并立即释放 `link/len/occ/edge_head/cstar`，省去 `tot_cs / gamma_cont` 分配与二次拷贝）。
+把一张长度为 $`M`$ 的位图所需字节记作 $`Q=8\lceil M/64\rceil`$。例如 Mode 3 的精确容量是 $`2M+Q`$ 字节。`V = 256` 且所有文档都为空时，按词表选 Mode 2，数组长度为 0。
 
-### 3.5 紧凑布局与平铺布局（`compact_from`）
+另有两张**按位置查状态**的辅助表。`PackedRep` 记录代表状态，`P2BitSet` 标记与双现状态相关的位置，便于留一扣减和后续拟合。`keep_cached_rep_budget` 在建立 Weiner 链前估算这两张表的总字节数：
 
-默认路径从构建数组直接生成 `CompactCSR`、四张 `SparseU8` 表和稀疏回退权重。`build_slim32` 分别检查后缀链接和根转移是否可以缩至 32 位。若词表大小低于 65,535 且最大目标编号可用 32 位表示，`pack_edges6` 将一条边压为 6 字节。`compact=False` 则直接生成 `FlatNode`，跳过这一步。两条路径都要构建词类索引。
+| 条件 | 估算 | 构成 |
+| :--- | ---: | :--- |
+| 32 位且 $`S\le 2^{24}`$ | $`3M+Q`$ | 每项低 16 位和高 8 位，另加一张位图 |
+| 32 位且 $`2^{24}\lt S\le 2^{25}`$ | $`3M+2Q`$ | 第 25 位再用一张位图 |
+| 其余 | `sizeof(IdxT) * M + Q` | 全宽编号和一张位图 |
 
-### 3.6 词类与续接列（`ClassIndex`）
+估算不超过 256 MiB 时，模型可在拟合后保留这两张表。无穷阶快速留一微扰使用稀疏布局时，后续批次可继续复用已有的位置表；使用稠密布局时，扫描完语料便释放位置表，给后续计算腾出空间。布局选择见 §4.2。这项预算只影响位置查找；`cache=True` 控制的是**文档前缀缓存**。位置表也不写入模型文件。
 
-后缀数组释放前，`ClassEvidence` 按桶收集唯一后缀的位置和后缀链接的代表位置。词索引建好后，`partition` 学习词类。`collect_class_rows` 在每个有效状态按类别和后继词归并不同左邻的票，`ClassWork::select` 计算逐类型留一收益。只在收益超过 $`\ln(32M)`$ 纳特时保留该行，$`M`$ 为含分隔符的训练流长度。此处的 32 是筛选预算的固定系数；类别掩码使用 64 位。各线程按固定次序合并结果。
+## 3. 从语料到拟合参数
 
-## 4. 流式打分、下一词分布与自回归采样
+### 3.1 `fit()` 建立了哪些表？
 
-### 4.1 状态推进与批量打分
+读 `[5.11]` 的 `build_model` 时，可以跟踪三个问题：哪些上下文可以共用一行？每行有哪些后继？哪些工作数组还需要保留？
 
-- **回退顺序 `Cursor::pop`**：`trim` 先按查询阶数截断历史。对游标的副本反复调用 `pop`，先访问唯一后缀，再沿后缀链接访问重复状态。每个 `Span` 描述一段深度：最高一层可能用原始计数（`Raw`）或续接计数（`Continuation`），其余层合成一个均匀区间。`Uniform` 表示整段均匀。`walk_rows` 统一选取每段的计数来源、折扣和回退权重。`score_step` 在这一行点查目标词，`fill_next_probs` 则把上层权重先除以行总量，再遍历非 `SEP` 出边分配概率。两者使用同一条回退链，浮点乘除顺序各自固定。
-- **批量打分（`ag_score_ex` → `score_impl`）**：`Documents::schedule` 将非空文档按长度降序排列。每个线程通过 `consume` 每次领取 8 篇（LOO 为 4 篇），跨批次复用工作区，最终按输入顺序归约。`score_step` 每个祖先只查一次 `trans`，用 `Hit` 记下最长命中和最长重复命中。`apply_hits` 据此推进游标；只需推进而无需打分时用 `advance`。
-- **有限阶按需准备（`prepare_top_impl`）**：`resolve_query_order` 统一检查查询阶合法性并触发 `prepare_top(order)`。该函数仅扫 `S_rep` 统计覆盖长度 `order` 的频次直方图，用精确恒等式 $`n_1^{\mathrm{raw}}(n) = (M - n + 1) - \sum \mathrm{occ}[v]`$ 恢复单例数得到 `D_top`，再用 `RankBits top_idx` 稀疏构建覆盖长度 `order - 1` 的状态顶层回退权重 `top_vals`。
+1. **找出重复的后缀。** 反转含分隔符的词流，使原串的公共后缀变成公共前缀。`parallel_sa_lcp_bwt` 对反转流的后缀排序，得到后缀数组 `sa`、相邻后缀的最长公共前缀长度 `lcp` 和排序后每个后缀的前驱符号 `bwt`。
+2. **建立共享行。** `build_suffix_tree` 扫描 `lcp`，用单调栈合并公共前缀。首符号不同的相邻后缀有 `lcp = 0`，可以分桶并行处理。深树可用 `build_hld` 的重链剖分加速最近公共祖先查询。
+3. **恢复正向转移。** 反转流的前驱就是原语料中的后继。`build_weiner_links` 先统计出度，识别双现和内联情形，再填出边表。完成后可以释放 `sa` 等建树数组。`repack_hot_nodes` 重排节点，同时更新指向它们的编号。
+4. **拟合并保存紧凑语料。** 拟合时 `DocsCorpusView` 通过输入词流和文档边界读取符号。完成后 `CompactSeq::fill_docs` 才物化模型持有的语料。这样可以错开部分建树工作区与压缩语料的内存占用。
 
-**扩展一行的概率。** `[7.2]` 的 `WordRows` 给出默认规则。对一个固定前缀，`direct` 在显式续接行的有效出边间重新分配直接质量，各项之和须为 $`1-\gamma`$；`finish` 用归一化的基底算完回退链。两者共用词模型的回退系数，因此 Cache 门控只依赖历史。一阶和文首直接使用经验分布。可选的 `lookup` 和 `weights` 用于加速查边和读取预计算权重；文档留一始终从当前折的统计量取得权重。
+### 3.2 为什么有些参数在第一次查询时才拟合？
 
-### 4.2 文档级留一法
+基座在整篇留一（LOO）下学习 $`7\times4\times3=84`$ 个共享折扣。`fit()` 给出这张表，`order` 在查询时决定读到哪一阶。基座有两种计算方式：
 
-普通打分和留一打分共用 `score_step`。它和拆词预测的 `del_score_step` 都返回 `Prediction{p, backoff}`，分别为全局概率和回退质量。调用方按需混合文档缓存，最后用 `token_bits` 取对数。留一打分为每篇文档建立临时排除表，共享索引只读。
+- **至多 250 万个 token**：将留一所需的行统计记录为 `PartTape`，换一组折扣时可重放这些记录。`solve_part_tape` 最多迭代 30 轮，步长停止阈值为 $`10^{-8}`$。
+- **更长的语料**：从头拟合时，`select_hash_docs` 按 64 位内容指纹整组选取文档求初值。编辑后可以沿用原折扣。随后分批遍历全语料求目标与梯度，用带边界的牛顿步更新；影响较弱的层只保留对角曲率信息。初值选择与文档输入位置无关，有限步求解和浮点归约仍会影响数值结果。
 
-1. **定位文档**。打分与删词共用 `select_fold`。若 `detect_own_corpus` 确认输入就是训练流，直接按文档编号定位；否则 `find_exact_doc` 先找完整匹配，未命中时 `find_matched_doc` 再按唯一片段的覆盖率选择，平局取训练流中最早的一篇。`Coverage::add` 按右端点递增的顺序只累加新覆盖的长度，既用于全部命中的覆盖上界，也用于每篇候选的实际覆盖。
-2. **汇总计数**。外部查询按覆盖率命中时，打分和删词微扰共用 `build_matched_excl`。它读取命中的完整训练文档，找出从哪个位置起，以 `SEP` 开头的前缀只出现一次（`leaf_from`）。扣掉这篇文档后，相应前缀会失去 `SEP` 这个左邻。`build_excl_table` 记录各位置的代表状态，再沿后缀链接自底向上汇总排除量。每个线程复用一份 `ExclTable`。
-3. **查询统计量**。`Statistics<Compact, LOO>` 绑定索引视图与排除表。`Compact` 选择存储布局，`LOO` 选择全语料或扣除一篇文档后的统计量。`occ` 查询原始次数，`cstar` 查询不同左邻数，`node_raw` 和 `node_cont` 查询整行。`FoldTotals` 分别保存词频总数与续接总数。打分期间排除计数只读，`context` 按需准备派生统计，折扣桶变化缓存在当前线程的排除表中。
+`prepare_query` 根据本次查询能用到的最长前文决定准备哪些数据。只预测文首时跳过两个扩展；一阶查询跳过词类。有限阶 $`n\ge 2`$ 的查询只有在最长前文达到 $`n-1`$ 时才会为顶层计数预留空间。`gen()` 以已有前缀长度加上最多生成的词数减一作为前文长度上界。
 
-例如，`[0,1,2]` 出现一次，`[3,1,2]` 出现两次。扣掉第一篇后，`1,2` 的原始次数从 3 降到 2，不同左邻数从 2 降到 1。`check_statistics` 同时检查了这两条路径。
+两种扩展分别在已有基座上拟合。需要时，可读取对应属性，或在 `save()` 中为该扩展指定 `True`，把这部分耗时移到首次查询之前。
 
-**怎样知道该撤回哪个类别的票？** 对后缀链接 $`xh\to h`$，若 $`xh`$ 在被排除文档中结束于位置 $`i`$，则左邻 $`x`$ 就在 $`i-\lvert h\rvert`$。`build_excl_table` 为直接命中的状态记下一个结束位置，沿链接补入父状态时沿用子状态的结束位置。唯一类型则在同一次扫描中记录左邻与后继。`ClassFold` 从排除表读出这些信息，仅当搭配的最后一次出现消失时才撤票。覆盖率匹配时，位置以被扣除的训练文档为准。有限阶 $`n`$ 只需要 $`\lvert h\rvert\le n-2`$ 的类别行，因此二阶只扣类别基底。
-
-### 4.3 下一词分布与采样
-
-`next_probs` 和 `generate` 都经 `ag_sample_ex` 调用 `sample_impl`。前者用 `fill_next_probs` 枚举显式后继，逐层累积直接质量，再以剩余回退质量混合基底，输出长度为 `V` 的 `float64` 数组。后者每步从这个分布选词：`temperature=0` 取最大概率，正温度用 `pow(p / pmax, 1/T)` 缩放后由 `SplitMix64` 采样。生成至 `max_tokens` 或命中 `eos_token` 时停止。
-
-查询 $`n`$ 阶模型时，`sample_impl` 校验完整前缀，只用末尾至多 $`n - 1`$ 个词推进全局游标。无穷阶使用完整前缀。开启缓存后，各阶都用完整前缀建立文档计数。使用自定义行规则时，每次预测都通过 `rows_at` 绑定当前完整前缀，包括刚生成的词。
-
-### 4.4 在线文档缓存
-
-`PrefixCache` 在每篇文档开始时调用 `reset()` 清空计数，复用已分配的空间。`uni_idx` 直接存储词频，已用槽位数就是不同词的个数。`trie_edge` 用 `(parent << 24) | tok` 定位上下文，`foll` 保存各节点的后继计数。
-
-| 操作 | 入口 | 关键步骤 |
+| 功能 | 哪些访问会触发拟合？ | 拟合后保留什么？ |
 | :--- | :--- | :--- |
-| 打分 | `mix_and_update` | 结合 `score_step` 给出的回退质量 `Prediction::backoff` 和更新前的计数计算概率。每个命中节点的后继链表只遍历一次，查频和更新同时完成。 |
-| 分布与生成 | `mix_probs` | 逆向合并各层缩放系数，将局部计数加到全词表分布上。 |
-| 删词微扰 | `query_only` / `update_only` | 分开查询与更新，让各候选词共享同一份前文。 |
+| 文档前缀缓存 | `cache=True`、`cache_params` | `fit_cache` 学得的 16 个参数。各篇自己的词频和压缩前缀树 `PatriciaTrie` 在读到该篇时建立。 |
+| 词类建模 | `cls=True`、`cls_params`、`cls_labels` | `fit_cls` 统计左邻，按互信息先分粗类、再在类内细分，最多得到 64 个粗类和 256 个细类。选出高阶类行后，保存标签、计数表和 24 个参数。 |
 
-`ag_score_ex`、`ag_sample_ex` 和 `ag_score_delete_words_ex` 共用查询标志；早期的 `ag_score_cache` 等入口作为兼容包装。参见[算法原理 §7](algorithm.md#7-在线文档缓存cache)和[微扰实现清单](perturbation.md#7-给新特性实现微扰)。
+`fit_cache` 和 `fit_cls` 是 C++ 内部函数，均可利用已加载的索引和语料。两种扩展都用 `extension_plan` 安排文档遍历和初值拟合，再用带边界的 `solve_box_lm` 求解。求解器按实际下降量与二次模型预测下降量之比调整阻尼。两者同时启用时，词类先调节全局分布及回退权重，再与文档前缀分布混合。详见[算法原理第 6、7 节](algorithm.md#6-文档前缀缓存cache)。
 
-### 4.5 删词扫描与局部重放
+## 4. 查询与批量微扰
 
-- **候选索引（`CandidateIndex`）**：按源词组织拆分，`count_pieces` 在每个拆分内分别统计子词总重数和此前重数，`for_distinct` 按首次出现的顺序枚举，供普通一阶与文档缓存共用。高阶的 `prepare_contexts` 按候选并行预查相邻词对、真后缀和首步桥接交集。这里使用全语料计数，各折在读取时修正。
-- **删词微扰（`score_delete_words_impl`）**：和打分共用文档级 LOO。普通一阶的 `UnigramDeletion` 按扣除次数汇总各折。平滑量极小、概率可能触及下限时，折内未见词另按扣除长度分组。只对查询文档或排除文档中出现源词的折做稀疏修正。其余路径由 `DeletionScan::run` 按目标位置扫描。`PrefixReplay::score_prefix` 读取更新前的前缀，`score_right` 结算旧窗口，`score_left` 登记新窗口并用 `del_score_step` 逐子词预测，最后 `commit` 用原词更新一次文档缓存。
-- **精确续接与回退**：拆词后的片段必须完整命中。`Statistics::walk` 从给定状态逐词调用 `next`，一旦失配立即停止；`edge` 在同一次查找中给出目标状态和续接计数。两者要分开判断：语料边界上有边也可能没有左邻。桥游标从 `Cursor::exact` 起步，按 `extend_exact` 续接；普通预测的 `advance` 则允许失配后退到短后缀。
-- **右端工作区**：调用 `score_step` 时传入 `StepTrace`，即可将当前目标各截点以下的概率与回退质量记录到 `StepOut`。普通打分和没有待结算窗口的微扰步骤省略该参数，由编译器消去记录逻辑。`StepOut::horizon` 限定可用截点，`restore` 将上段接回下段。二段拆分在 2 至 9 阶和无穷阶复用 `Up1Slot` 的上段及 `del_bridge_layer` 的查边结果。其余情况用 `del_score_restored` 计算上段和中段。`windows` 按源位置循环存放最近 8 步的候选游标；`pending` 记录槽内偏移，允许同源候选的游标数组扩容。开启缓存时在 `update_only` 前以新回退质量重放 `PrefixCache::bridge`。每个线程为每个候选保留一个 `PrefixCut`，记录上次源词处的两个梯度前缀和与当前种类差。遇到下一次源词或文末时，用 `close_interval` 结算开区间；两次源词之间的首次子词命中在预测后才使种类差减一。
+### 4.1 从一个目标词到整个词表
 
-## 5. 二进制单文件格式（`ANYGRAM2`）与零拷贝 `mmap`
+`bits()` 已知每个位置的目标词，只需查找它的概率。`ntp()` 则要返回 $`V`$ 个概率。两者都从 `Cursor` 所指的匹配状态出发，但后者可以把所有候选词共享的回退系数先算好。
 
-当前 `.agm` 文件由 **64 字节固定头部和 39 个连续数组块**组成。每块以 `uint64_t` 元素计数开头，末尾用零填充到 8 字节边界。块 0～26 存词模型，27～35 存类别统计，36～38 是类别查询目录。
+有限阶的顶层需要把后继按原始频次分成三档。`raw_buckets` 直接读目标编号：叶子出现一次，位置对出现两次，其余非根显式节点至少出现三次。统计时跳过分隔符。对至少有 16 个后继的行，用首边偏移除以 16 取整作为槽号：这样的行互不重叠，起点至少相距 16 条边，因此槽号唯一。若边表有 $`E`$ 项，`ZeroBuf` 为此预留 $`\lfloor E/16\rfloor`$ 个零初始化槽。每槽用 8 字节保存两个档的词数，第三档由出度相减得到。各阶共享这些整数。多个线程即使同时首次访问同一行，也会原子地写入相同的一对计数。
 
-### 5.1 64 字节头部布局（小端序）
+1. `next_probs` 检查前缀并准备查询所需的扩展。对 $`n\ge 2`$ 的有限阶，基座游标只需推进最后 $`n-1`$ 个词；前缀缓存仍需读完整篇前缀。
+2. `build_base_plan` 沿回退链收集每层权重、双现和叶子贡献以及最终留给一阶基底的质量。开启词类时还要处理对应类行。
+3. `predict_next_probs` 写出稠密基底，叠加稀疏后继并按需合入 `MixPlan`。返回数组本身需要 $`O(V)`$ 次写入，另有前缀读取、回退链与出边遍历成本，极小概率还可能触发一次额外的词表扫描。
+
+`gen()` 在一次原生调用中复用游标、历史和概率缓冲，每步仍求一个完整分布。`temperature=0` 时取最大概率，平局选最小 ID。正温度按 $`p^{1/T}`$ 采样；实现对非单位温度先用最大概率缩放。命中 `eos_token` 时，返回序列包含这个词。
+
+### 4.2 怎样让多条候选规则共享计算？
+
+`delta_bits()` 按输入顺序依次写入每条规则的左、右两侧，得到一段连续的词 ID 和一张起止偏移表。例如，`[([3], [1, 2]), ([4], [2, 1])]` 对应 `ids = [3, 1, 2, 4, 2, 1]`、`offsets = [0, 1, 3, 4, 6]`。C++ 的 `Rule` 在这次调用中直接引用这些区间。`Batch` 对规则去重并记录结果应写回的位置；对于可快速计算的拆分，`CandidateIndex` 直接引用右侧序列。
+
+`PerturbTurboEngine<IdxT, Ext>` 的两种实例分别处理仅基座的路径和需要扩展的路径。`Ext=false` 通过 `if constexpr` 在编译期裁去扩展分支，`Ext=true` 处理前缀缓存、词类及两者组合。无穷阶快速路径要求 `n_states >= 4096` 且 $`24K\lt V`$ 才使用稀疏布局，$`K`$ 是去重后的有效规则数。一阶关闭缓存时调用 `Unigram::gain`，开启缓存且符合拆分条件时调用 `dispatch_unigram_cache_gains`。详见[路径选择表](perturbation.md#14-一批规则怎样选择计算路径)。
+
+逐条重拟合时，线程池只在一层分配工作。若可同时处理的规则较少，且单次重建的语料够大，就依次处理各条规则，让每次重建用足线程；其他批次可以把不同规则分给不同线程。每条规则始终从同一份原语料出发。
+
+对于能批量计算的拆分，许多规则会查同一条边、经过相同的回退路径，或向同一统计量写入贡献。下面四个结构分别减少这些重复工作。
+
+| 加速器 | 所在区段 | 作用机制 |
+| :--- | :--- | :--- |
+| `EdgeAccel` | `[5.2]` | 高频一阶转移可直接查表，位图可排除部分未命中。高出度行按桶缩小二分查找范围。 |
+| `FastTransCache` | `[6.1]` | 每线程 32,768 个直映槽，按 `(v, tok)` 复用目标状态、长度和续接计数；`batch_trans_ftc` 为批量查找预取数据。 |
+| `BridgeBank`、`BridgeMemo` | `[6.4]` | 多线程共享常用的回退桥接结果；线程私有的备忘表减少重复求交。 |
+| `FastWriteCache` | `[6.1]` | 先在线程内合并写入，再分批加到全局伴随表。模板默认 8,192 个槽、每批 256 项；分条带上锁减少写入争用。 |
+
+局部改写与共享统计量的贡献在不同阶段结算。下面的图对应 `[6.7]` 和 `[6.8]`；各项如何计入比特差，见[替换微扰](perturbation.md)。
+
+![局部扫描记录四类贡献，按共享统计量分三步结算](assets/perturbation_emit_settle.svg)
+
+## 5. AGMLE1 v4 文件格式
+
+`save(path, cache=None, cls=None)` 独立决定两个扩展的去留：`None` 写入当前已拟合的扩展，`True` 先拟合再写入，`False` 只在本次保存时略去。加载后，缺少的扩展可以再拟合。**文件含有可还原训练文档的 token 流和边界**，共享文件时应按训练数据管理。
+
+文件从头到尾依次为 **832 B 固定头、段目录、各数据段**。实现直接写出原生结构和数组。以下偏移与 Python 示例按常用小端平台的布局解释，读写两端需要兼容的字节序和结构布局。
+
+### 5.1 固定头 `AgmleHeader`（832 B）
 
 | 字节偏移 | 类型 | 字段 | 说明 |
 | ---: | :--- | :--- | :--- |
-| `0..7` | `char[8]` | `MAGIC` | 固定魔数 `ANYGRAM2` |
-| `8..11` | `uint32_t` | `V` | 词表大小（$`1 \le V \lt 2^{23}`$） |
-| `12..15` | `uint32_t` | `groups` | 实际类别数，范围 1～64 |
-| `16..23` | `double` | `m_prior` | 经验贝叶斯先验强度 |
-| `24..31` | `double` | `eps` | 1 阶基分布平滑系数 |
-| `32..55` | `double[3]` | `D_glob` | 全局共享先验折扣 $`(\bar{D}_1, \bar{D}_2, \bar{D}_3)`$ |
-| `56..59` | `uint32_t` | `flags` | 位 0：`0` = 32 位索引（`uint32_t`），`1` = 64 位索引（`uint64_t`） |
-| `60..63` | `uint32_t` | `reserved` | 保留字段（固定为 `0`） |
+| `0..7` | `char[8]` | `magic` | 固定魔数 `AGMLE1\0\0` |
+| `8..9` | `uint16_t` | `version` | 格式版本号，固定为 `4` |
+| `10` | `uint8_t` | `format_mode` | 布局模式，`0` = `kFormatFlatMmap` |
+| `11` | `uint8_t` | `idx_bytes` | 索引宽度：`4`（`uint32_t`）或 `8`（`uint64_t`） |
+| `12` | `uint8_t` | `corpus_mode` | `CompactSeq` 编码档位：`0 / 2 / 3 / 4 / 5` |
+| `13` | `uint8_t` | `edge_w` | 单条边宽度：`5 / 6 / 8`（须与 `edge_mode` 一致） |
+| `14` | `uint8_t` | `edge_mode` | `EdgeMode`：`0=Raw8, 1=Pack20_28, 2=Pack16_32, 3=Pack10_30` |
+| `15` | `uint8_t` | `flags` | 8 位特性位图（详见 §5.2） |
+| `16..17` | `uint16_t` | `sep_code` | Mode 5 下替代 `SEP=256` 的未用字节码（其余模式为 `0`） |
+| `18` | `uint8_t` | `flat_bytes` | `sizeof(FlatNode<IdxT>)`：`24` 或 `64` |
+| `19` | `uint8_t` | `reserved8` | 对齐保留字节（`0`） |
+| `20..23` | `uint32_t` | `V` | 词表大小（$`1 \le V \le 2^{23}-1`$） |
+| `24..31` | `double` | `eps` | 一阶平滑常量的兼容性标记。加载时须等于 `1e-4`，值不同的模型需重新拟合。 |
+| `32..39` | `uint64_t` | `total_tokens` | 训练语料总 token 数 $`N`$ |
+| `40..47` | `uint64_t` | `n_docs` | 训练文档数 $`D`$ |
+| `48..55` | `uint64_t` | `n_states` | 显式重复状态总数（含根、`FlatNode` + `ColdNode12`） |
+| `56..63` | `uint64_t` | `n_pair2` | 双现状态数（`Pair2` 条目数） |
+| `64..71` | `uint64_t` | `corpus_len` | 含 `SEP` 语料总长 $`M`$（非空时恒有 $`M - N = D + 1`$） |
+| `72..79` | `uint64_t` | `tot_c1` | 1 阶续接总数 $`\sum_w c^\ast(w)`$ |
+| `80..87` | `uint64_t` | `n_inline` | 节点内联单出边状态数 |
+| `88..95` | `double` | `loo_inf_bits` | 缓存的全语料无穷阶 LOO 总比特（仅 `flags` bit 0 置位有效） |
+| `96..767` | `double[84]` | `discounts[84]` | 学得的 84 参数 LOO-MLE 折扣数组（672 B） |
+| `768..775` | `uint64_t` | `checksum` | 用 `xxHash64` 分块计算的文件校验和（见 §5.4） |
+| `776..783` | `uint64_t` | `n_sections` | `SectionEntry` 条目数（`1..256`） |
+| `784..831` | `uint64_t[6]` | `reserved64[6]` | 尾部保留区（48 B，全 `0`） |
 
-### 5.2 数据块顺序
+### 5.2 `flags` 8 位图详解
 
-| 序号 | 块名 | 元素宽度 | 说明 |
+| 位号 | 常量名 | 掩码 | 含义 |
 | ---: | :--- | :--- | :--- |
-| 0 | `layout` | `uint8_t[8]` | `[link_w, root_w, edge_w, corpus_w, 1, 0, 0, 0]`。前四项取值为 `4/8`, `4/8`, `6/8`, `2/4`，第五项固定为 `1`，表示包含查询目录 |
-| 1 | `link` | `link_w` | `link_w == 4` 时存 `uint32_t(link[v] + 1)`，否则存 `LinkT`（长度 $`S_{\mathrm{rep}}`$） |
-| 2～4 | `len_c.{main, ov_idx, ov_val}` | `1 / 8 / sizeof(LinkT)` | `SparseU8` 编码的状态长度 |
-| 5 | `root_trans` | `root_w` | 根转移表（长度 $`V + 1`$） |
-| 6～8 | `occ_c.{main, ov_idx, ov_val}` | `1 / 8 / sizeof(IdxT)` | `SparseU8` 编码的原始出现次数 |
-| 9～12 | `csr.{blk_off, local, heavy_blk, heavy_off}` | `8 / 2 / 8 / 8` | `CompactCSR` 出边偏移表 |
-| 13 | `edge` | `1` 或 `8` | 6 字节边按字节存，块长为边数的 6 倍；8 字节边按 `uint64_t` 存，块长为边数 |
-| 14～16 | `cstar_c.{main, ov_idx, ov_val}` | `1 / 8 / 4` | `SparseU8` 编码的左扩展种类数 $`c^\ast`$ |
-| 17～19 | `tot_cs_c.{main, ov_idx, ov_val}` | `1 / 8 / sizeof(IdxT)` | `SparseU8` 编码的文档内续接总和 $`\sum c^\ast`$ |
-| 20～22 | `gamma_idx.{bits, rb}`, `gamma_vals` | `8 / 24 / 8` | 显式回退权重的索引位图、秩目录和值 |
-| 23 | `corpus` | `corpus_w` (`2` 或 `4`) | 原始拼接流 `SEP doc_0 SEP ... SEP`（长度 $`M`$） |
-| 24 | `p_emp` | `8` (`double`) | 经验 1 阶分布（长度 $`V`$） |
-| 25 | `p1` | `8` (`double`) | KN 续接 1 阶分布（长度 $`V`$） |
-| 26 | `D_cont` | `24` (`double[3]`) | 裁剪后的变长连续折扣表，末行必须等于头部 `D_glob` |
-| 27 | `labels` | `1` | 按 token ID 排列的类别编号 |
-| 28～29 | `bottom` | `1 / 4` | 类别基底计数及溢出值 |
-| 30～32 | `ids, states, rows` | `W / (8+2W) / 2W` | 有效状态、类别掩码与偏移、每行票数与后继种数；`W = sizeof(IdxT)` |
-| 33～35 | `slots, pool` | `1 / W / 4` | 复用词索引的出边位置；边码、溢出值与多类别计数池 |
-| 36 | `ranges` | `2W` | 每个有效状态在词索引中不含 `SEP` 的出边区间，左闭右开 |
-| 37 | `hints` | `2W + 8` | 按词 ID 保存的类别行目录下标、续接总数与回退权重；类别不参与预测时此块为空 |
-| 38 | `members` | `4` | 64 个计数，每类有文档内后继的词数 |
+| `0` | `kFlagHasLooInf` | `0x01` | `loo_inf_bits` 有效，加载后直接回填 `Session::scores[1]` |
+| `1` | `kFlagHasDeg1Inline` | `0x02` | 布局支持单边内联；实际数量见 `n_inline` |
+| `2` | `kFlagHasCompactSeq` | `0x04` | 语料流采用 5 档 `CompactSeq` 编码 |
+| `3` | `kFlagHasFlat24` | `0x08` | 32 位索引采用 24 B `FlatNode<uint32_t>`（清零为 64 B） |
+| `4` | `kFlagHasDocCache` | `0x10` | 包含 Group 2 文档前缀缓存段（`kSecDocCache`） |
+| `5` | `kFlagHasChecksum` | `0x20` | 头部 `checksum` 有效；`load(..., verify=True)` 强制要求置位 |
+| `6` | `kFlagHasCold12` | `0x40` | 包含 Group 1 冷节点段（`kSecColdNodes`） |
+| `7` | `kFlagHasCls` | `0x80` | 含第 3 组词类建模数据 |
 
-### 5.3 落盘流水线、加载校验与 `unpack`
+### 5.3 `SectionEntry`（24 B）与全部 33 个段标签
 
-- **写盘（`write_blobs_parallel`）**：POSIX 下先 `ftruncate` 预置文件大小，将全部块切为 32 MiB 分片，最多 16 线程并行 `pwrite`；Linux 下每 128 MiB 双窗口流水线调用 `sync_file_range` + `posix_fadvise(POSIX_FADV_DONTNEED)` 及时异步刷盘并回收脏页，防止百 GB 写盘触发内核脏页比例卡顿。
-- **映射与校验**：`ag_load_threads` 使用调用方指定的线程数；旧 C 入口 `ag_load` 默认使用 8 线程。加载时核对文件头、块长、折扣表末行、类别标签、行掩码及文件末尾。`valid_columns` 按连续状态分段校验边码，在各段内部顺序读取溢出值，最后核对各段占用的计数池区间恰好首尾相接。有效状态按每 256 个状态一页建立两级位图，只为非空页分配第二级。查询目录将边界与词根信息集中存放，避免校验时随机读取整个词索引。
-- **格式边界**：加载器只接受完整的 39 块 `ANYGRAM2`，缺少查询目录的早期 36 块文件会被拒绝。独立的[转换工具](../tools/convert_v1.py) 只读映射 `ANYGRAM1`，从第 23 号块按 `SEP` 恢复 token ID 和文档长度。相邻两个 `SEP` 表示一篇空文档。工具沿用文件头中的词表大小、`m_prior` 和 `eps`，调用 `fit()` 重建全部索引。
-- **`unpack=True`、`fit(..., compact=False)` 与再保存**：`unpack()` 并行把紧凑结构展开为缓存行对齐的 `FlatNode` 数组 + 8 字节边表 + 拥有内存的 `corpus / p_emp / p1 / D_cont / ClassIndex`，随即释放全部紧凑数组并关闭 `mmap`；`fit(..., compact=False)`（C API `ag_fit_trainer`）则在回退权重计算同一趟内直接融合写入 `FlatNode` 并立即释放构建期宽数组，省去 `tot_cs / gamma_cont` 中间数组与紧凑/解包往返。若对平铺句柄调用 `save()`，`save()` 自动从 `FlatNode` 原地重新 `compact()` 后写出标准 `ANYGRAM2`，零多余整表拷贝。
+每项 `SectionEntry` 依次存 `tag`、`elem_bytes`（各 `uint32_t`）、`count`、`offset`（各 `uint64_t`）。`offset` 从文件起点算起。目录项按 `tag` 严格递增，**每项紧接前一项，整个目录末尾才补齐到 64 B 的倍数**。
 
-## 6. Python 前端与输入校验（`core.py`）
+`tag = opt * 2**31 + grp * 256 + id`。若读到未知标签，最高位 `opt` 决定加载器能否跳过它：1 可跳过，0 拒绝加载。表中列出 33 种标签，具体文件只包含其中一部分。
 
-- `_normalize_order` 接受正整数 `n >= 1` 及 `'inf'`（不区分大小写，亦兼容 `'infinity'`、`math.inf`、`None`），拒绝 `bool`、非整浮点与非法字符串。
-- `__init__` 立即校验 `m_prior` / `eps`（正有限数）与 `n_threads >= 1`；`fit()` 校验 `1 <= vocab_size < 2^23` 及所有 token ID 越界；`_pack_docs` 支持 Python 嵌套列表、二维 NumPy 数组及零拷贝 `(flat, lens)` 对，并对 `(flat, lens)` 严格校验非负且 `lens.sum() == len(flat)`，杜绝向 C++ 传入越界切片。
-- `_query` 将查询阶数和两个布尔开关统一传入 C 接口。`options` 位 0 表示 `cache`，位 1 表示 `cls`。`_normalize_loo` 校验留一阈值；负数关闭，`[0, 1]` 启用。
-- 支持上下文管理器 `__enter__ / __exit__`，配合 `with AnyGram.load(...) as lm:` 确定性释放 `mmap` 句柄。
+| 分组 | `opt` | 段标签（`grp, id`） | 元素类型 / 宽度 | 数量与说明 |
+| :--- | :---: | :--- | :--- | :--- |
+| Group 0（基座，至多 11 段） | `0` | `kSecFlatNodes` `(0,0)`、`kSecEdges` `(0,1)` | `FlatNode` (24/64 B)、`u8`/`u64` | 热节点（`n_hot + 1`）、压缩/原生边数组 |
+| | `0` | `kSecOvIdx` `(0,2)`、`kSecOvVal` `(0,3)` | `IdxT` (4/8 B)、`uint32_t` (4 B) | 全局溢出表键与值（非空时成对出现） |
+| | `0` | `kSecPair2` `(0,4)` | `Pair2<IdxT>` (8/16 B) | `n_pair2` 个双现状态位置对 |
+| | `0` | `kSecCorpusMain` `(0,5)`、`kSecCorpusAux` `(0,6)` | `u8`/`u16`、`u64`/`u8` | `CompactSeq` 主数组与辅助高位（Mode 3/4 存在） |
+| | `0` | `kSecRootTrans` `(0,7)`、`kSecRootCs` `(0,8)`、`kSecRootOcc` `(0,9)`、`kSecDocStarts` `(0,10)` | `IdxT`/`u32`/`IdxT`/`IdxT` | 根转移（`V+1`）、1 阶续接与词频（`V`）、文档分隔符位置（`D+1`） |
+| Group 1（冷段，1 段） | `0` | `kSecColdNodes` `(1,0)` | `ColdNode12` (12 B) | `n_states - n_hot` 个冷重复状态（仅 32 位且非空） |
+| Group 2（缓存，1 段） | `1` | `kSecDocCache` `(2,0)` | `double` (8 B) | `16` 个文档前缀缓存 LOO-MLE 参数 |
+| Group 3（词类，至多 20 段） | `1` | `kSecClsMeta` `(3,0)`、`kSecClsParams` `(3,1)`、`kSecClsLabels` `(3,2)`、`kSecClsFineMap` `(3,3)` | `u64[8]`、`double[24]`、`u8[V]`、`u8[256]` | 词类元信息、24 参权重、词→类标签、标签→细类行号 |
+| | `1` | `kSecClsBotCSmall` `(3,4)`、`kSecClsBotCLarge` `(3,5)` | `u8`、`u32` | 64 粗类底层 `ByteTable<uint32_t>`（`groups_c * V`） |
+| | `1` | `kSecClsLv64{Ids,States,Rows,SlotsSmall,SlotsLarge,Pool}` `(3,6..11)` | `IdxT`/`State64`/`ClsTotals`/`u8`/`IdxT`/`u32` | 64 粗类高阶活跃状态、掩码与行统计、槽位表与多类计数池 |
+| | `1` | `kSecClsBotFSmall` `(3,12)`、`kSecClsBotFLarge` `(3,13)` | `u8`、`u32` | 256 细类底层 `ByteTable<uint32_t>`（仅有细类层时） |
+| | `1` | `kSecClsLv256{Ids,States,Rows,SlotsSmall,SlotsLarge,Pool}` `(3,14..19)` | `IdxT`/`State256`/`ClsTotals`/`u8`/`IdxT`/`u32` | 256 细类高阶活跃状态、256-bit 掩码、行统计、槽位与计数池（仅有细类层时） |
 
-## 7. 用实测模型核算开销
+**为什么有的文件段数较少？** 第 0 组按需写溢出表与语料高位，第 1 组只在有冷节点时出现。第 2 组只有 $`16\times 8=128`$ B 的权重，具体文档的前缀统计随查询建立。第 3 组的 `meta` 依次记录 `mode, enabled, has_fine, coarse_shift, groups_c, groups_f` 和两个保留字。若 `enabled` 为假，只写元信息和参数；若有粗类行而无细类层，则省略编号 12 至 19。对调用者，词类功能只有 `cls` 这个布尔开关。
 
-### 7.1 从文件还原存储成本
+`ByteTable` 将小于 255 的值直接存入 `small`；`small[i] == 255` 表示要查 `large[escaped.rank(i)]`。这里的 `rank(i)` 是位置 `i` 之前的标记数。例如 `[8, 300, 255]` 编成 `small = [8, 255, 255]` 和 `large = [300, 255]`。加载时从 `small` 重建秩索引。
 
-每个数组块占用 `8 + ceil(payload_bytes / 8) * 8` 字节，前 8 字节存元素个数。按第 5 节的宽度逐块跳过，最后一个块的末尾应当正好落在文件末尾。对 0.2.0 的 15 个实测文件分别核对后，得到[逐块字节数](../benchmarks/layout.csv)。
+构造词类底表时，`build_cls_bottom` 按粗类分配工作。每个细类只属于一个粗类，同一线程可以在遍历后继时同时更新两级计数。计数达到 255 后，临时表只记录超出的部分，最后按标记位置把完整计数写入 `large`。拟合与加载都调用 `summarize_bottom`，先逐行统计字节之和与非零项数，再用对应的一段 `large` 修正标记项。
 
-以 900 MB、BytePiece 100k 为例。文件中存了 52,232,675 个显式状态。下表把每块的长度字段和对齐填充计入所属分组，MB 按十进制计算。
+### 5.4 怎样写入和校验？
 
-| 内容 | 块号 | 字节 | MB |
+1. **写入。** `write_sections_parallel` 先用 `ftruncate` 设置文件长度，再将数据切成 32 MiB 的块，由至多 16 个线程调用 `pwrite`。Linux 上按 128 MiB 窗口安排回写。Python 层在目标目录下的临时目录中完成写入，再用 `Path.replace()` 原子替换目标。
+2. **默认加载。** `load_model_dispatch` 检查魔数、版本、位宽、维度与参数。`load_from_mmap` 检查段顺序、边界和数组长度，以及文档分隔位置、节点边区间、内联目标、后缀链接和词类表等。例如，非根节点必须满足 `len(link(v)) < len(v)`，从而排除后缀链接环。
+3. **`verify=True`。** 除上述检查外，要求校验和存在且吻合，并检查各行出边的顺序和取值、所有 `Pair2` 坐标及语料符号范围。`hash_agmle_parallel` 将头部之后的目录、数据及填充按 1 MiB 分块，带块号计算 `xxHash64`，再将块摘要与 `checksum` 清零的头部组合。结果存入头部偏移 768。校验适合排查文件损坏；文件来源仍需可信。
+
+### 5.5 动手验算文件大小
+
+设 $`A(x)=64\lceil x/64\rceil`$，目录中有 $`n`$ 项，第 $`i`$ 段的元素宽度为 $`w_i`$、数量为 $`c_i`$。每段独立补齐，包括末段；空段占 0 B，可与下一段共用起点。于是
+
+$$
+\mathrm{bytes}=832+A(24n)+\sum_{i=1}^{n} A(w_i c_i).
+$$
+
+下面只读取刚生成文件的头部和目录。以 `0x80000200` 为例，最高位为 1、组号为 2、组内编号为 0，因此最后一个输出应为缓存权重的 128 B。
+
+```python
+import struct
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from any_gram import AnyGram
+
+
+def align64(n):
+    return (n + 63) // 64 * 64
+
+
+with TemporaryDirectory() as folder:
+    path = Path(folder) / "example.agm"
+    with AnyGram().fit([[0, 1, 2], [2, 0]], vocab_size=4) as lm:
+        lm.save(path, cache=True, cls=False)
+
+    with path.open("rb") as f:
+        header = f.read(832)
+        magic, version = struct.unpack_from("<8sH", header)
+        assert magic == b"AGMLE1\0\0" and version == 4
+        vocab, = struct.unpack_from("<I", header, 20)
+        tokens, docs = struct.unpack_from("<QQ", header, 32)
+        n, = struct.unpack_from("<Q", header, 776)
+        directory = f.read(24 * n)
+
+    pos = 832 + align64(24 * n)
+    sizes = {}
+    for tag, width, count, offset in struct.iter_unpack("<IIQQ", directory):
+        assert offset == pos
+        sizes[tag] = width * count
+        pos += align64(sizes[tag])
+    assert pos == path.stat().st_size
+    print(vocab, tokens, docs, sizes[0x80000200])  # 4 5 2 128
+```
+
+## 6. 运行环境与资源管理
+
+### 6.1 什么时候需要编译器？
+
+首次构造 `AnyGram()` 或调用 `AnyGram.load()` 时，`_verified_library()` 请求共享库，核对基座、前缀缓存、词类的参数个数 `84 / 16 / 24`。排查编译或目录权限问题时，可按以下顺序检查：
+
+1. `_prebuilt_path` 优先选择包内时间戳不早于 `_core.cpp` 的预编译库，依次检查平台扩展名、`_core.so`、`_core.pyd`。
+2. `_resolve_target` 再按平台和源码 SHA-256 的前 12 位十六进制数查找 `_core.<plat>.<h12>.so`。依次查包目录、`$XDG_CACHE_HOME/any-gram`（若已设置）、`~/.cache/any-gram`、系统临时目录下的 `any-gram-<uid>`。都未命中才选第一个可写目录编译。
+3. 编译器由 `CXX` 指定，否则依次尝试 `g++`、`clang++`。可用时以 `flock` 协调并发编译；在临时目录编译成功后再替换目标库。
+
+`_binding.py` 绑定 16 个 `ag_*` 函数。其中 12 个通过 `checked()` 把 `std::exception` 的消息存入线程局部字符串并返回，由 Python 的 `errcheck` 转成 `ValueError`。其余为 `ag_free` 和三个 `ag_num_*_params`。
+
+### 6.2 哪些内存可以共享？
+
+- **输入与模型。** 连续的 `uint32` 及非负 `int32` 数组可以复用原缓冲区；列表、非连续数组或类型转换可能需要额外分配。`MappedVec` 在训练时拥有数组，在加载时可以直接引用文件映射。`BigAlloc` 对至少 1 MiB 的大块分配使用匿名 `mmap`；建树与重排时还可逐段归还已读完的页。
+- **同一进程。** `RLock` 串行化同一个 Python 实例上的原生调用，单个调用内部可以用线程池并行。在 `with` 块结束时或调用 `free()` 时释放句柄和它持有的映射；`weakref.finalize` 在对象回收时兜底。
+- **多个进程。** 建议各工作进程自行 `load()` 同一个文件，由操作系统共享只读文件页。每个进程的派生数组和查询工作区仍各占内存。`PoolHolder` 注册的 `pthread_atfork` 回调在子进程清空线程池指针和 `in_pool` 标记，供后续按需建池。若有线程正在操作模型，应先结束这些调用再创建子进程。
+
+## 7. 实测：从数组大小算到每个 token 的成本
+
+![900M 词级模型的核心数组、文件头与分段对齐方式](assets/storage_memory_layout.svg)
+
+### 7.1 核心数组与基座文件相差多少？
+
+取[性能基准](benchmarks.md)中的两份词级语料。名称中的 `300M` 和 `900M` 指原文规模。两者词表大小均为 97,541，使用 32 位索引、`Pack20_28` 边和 Mode 3 语料。先看用于核算的整数：
+
+| 计数 | `300M` | `900M` |
+| :--- | ---: | ---: |
+| token 数 `N` | 54,173,806 | 162,615,111 |
+| 文档数 `D` | 146,629 | 439,889 |
+| 含分隔符的长度 `M` | 54,320,436 | 163,055,001 |
+| 显式节点 `S` | 7,773,911 | 25,161,249 |
+| 其中热节点 `H` | 920,202 | 3,516,248 |
+| 双现状态 `P` | 5,091,084 | 14,924,461 |
+| 边表中的边 `E` | 47,246,073 | 138,005,498 |
+| 另有内联边 | 2,288,066 | 8,720,903 |
+
+内联边已经计入节点，根转移另有数组。下面按各数组的元素数乘以元素宽度核算，`Q` 为 §2.4 定义的位图字节数，1 MiB 为 $`2^{20}`$ 字节。
+
+| 基座数组 | 字节数 | `300M`（MiB） | `900M`（MiB） |
+| :--- | :--- | ---: | ---: |
+| 出边表 | `6E + 2` | 270.34 | 789.67 |
+| 语料 | `2M + Q` | 110.08 | 330.44 |
+| 热、冷节点（含哨兵） | `24(H + 1) + 12(S - H)` | 99.50 | 328.19 |
+| 双现位置对 | `8P` | 38.84 | 113.86 |
+| 根转移、篇界、一阶计数和概率 | `4(V + 1) + 4(D + 1) + 24V` | 3.16 | 4.28 |
+| 溢出表 | 两例均为空 | 0.00 | 0.00 |
+| **数组合计** | 按未取整字节求和 | **521.93** | **1,566.45** |
+
+以 `900M` 为例，边表占 50.4%，它的 `6E + 2` 恰为 828,032,990 B。数组共 1,642,541,260 B。其中 `p_emp`、`p1` 是从一阶计数重建的两个 `double[V]`，省去 `16V = 1,560,656` B。再加上头、目录和各段对齐的 1,412 B，得到基座文件 **1,640,982,016 B**。同样可算出 `300M` 文件为 `547,283,092 - 1,560,656 + 1,468 = 545,723,904` B。
+
+数组合计只描述表中列出的数据。以 `300M` 为例，训练后若保留 §2.4 的位置表，还需约 161.89 MiB。加载文件、拟合扩展、进行微扰时，进程实际驻留内存也随所访问的页和分配的工作区而变。
+
+### 7.2 文件体积和拟合峰值怎样比较？
+
+下表括号内为字节数除以训练 token 数 $`N`$。全量文件用 `save(path, cache=True, cls=True)` 写出。`fit()` 峰值取 16 线程基准中的进程历史最高常驻集 `VmHWM`，包含输入和临时分配。
+
+| 语料 | 基座文件（B/token） | 全量文件（B/token） | 拟合峰值（B/token） |
 | :--- | ---: | ---: | ---: |
-| 文件头、布局与词状态 | 0–12 | 456,813,800 | 456.814 |
-| 转移边 | 13 | 1,497,132,704 | 1,497.133 |
-| 续接统计与回退权重 | 14–22 | 190,559,824 | 190.560 |
-| 原始流 | 23 | 668,381,192 | 668.381 |
-| 基底与折扣表 | 24–26 | 1,663,192 | 1.663 |
-| 类别标签与基底 | 27–29 | 6,561,568 | 6.562 |
-| 类别行与票数 | 30–35 | 64,073,616 | 64.074 |
-| 类别查询目录 | 36–38 | 1,791,296 | 1.791 |
-| 合计 | 0–38 | 2,886,977,192 | 2,886.977 |
+| `300M` 词级 | 520.44 MiB（10.07） | 585.62 MiB（11.34） | 1,193 MiB（23.1） |
+| `byte100M` 字节 | 812.64 MiB（8.52） | 812.81 MiB（8.52） | 1,911 MiB（20.0） |
+| `900M` 词级 | 1,564.96 MiB（10.09） | 1,698.52 MiB（10.95） | 2,949 MiB（19.0） |
 
-词类相关的 12 块共 72.43 MB，占文件的 2.51%。其中块 30 记录 23,877 个有效状态，块 32 记录 68,746 行。一个状态可有多行，每行对应一种左邻类别。开启 `cache` 所需的计数随文档生成，换篇清空。
-
-### 7.2 构建时间与峰值内存
-
-对相同的 900 MB、100k 输入，另开进程执行一次 `AnyGram(n_threads=48, verbose=True).fit(...)`，得到以下分阶段日志。每项取到 0.1 秒。`Discounts & backoff` 包括 `ClassEvidence::collect`，`Class index` 包括分组、选行和建立查询目录。
-
-| 日志阶段 | 秒 |
-| :--- | ---: |
-| `Suffix array & LCP` | 1.8 |
-| `Suffix tree` | 0.5 |
-| `Weiner links` | 2.2 |
-| `Discounts & backoff` | 0.5 |
-| `Compact index` | 0.2 |
-| `Class index` | 3.5 |
-
-内存峰值取决于哪些数组同时存活。释放后缀数组和叶父表后再分配原始流；完成词索引后释放临时宽数组，再构建类别行。主基准中这套模型的峰值 RSS 为 5.80 GB，每个训练 token 约 34.8 字节。其他语料和词表见[构建记录](../benchmarks/build.csv)。
-
-### 7.3 加载成本与打分速度
-
-同一个 900 MB、100k 文件在 32 线程下，默认映射加载耗时 25.9 ms，无穷阶纯词打分吞吐为 175.8 MB/s。`unpack=True` 包含展开数组的时间，加载耗时 1,006.0 ms，吞吐为 322.9 MB/s。加载受文件系统页缓存影响；吞吐来自相同的完整文档切片，计时口径见[引擎对比](distinction.md#4-加载与打分吞吐)。
-
-C++17 核心只需编译 `any_gram/_core.cpp`。源码包与 wheel 都携带这个文件。在 Git 工作区直接运行时，`_binding.py` 会比较源文件与动态库的修改时间，按需重编译。
+`byte100M` 含 100,000,576 个 token，词表为 256，存在未使用的字节，因此能用 Mode 5 和 `Pack10_30`。若换一批数据用尽全部 256 个字节，单是语料编码就会变成 Mode 2。估算新语料时，应先检查词表、符号覆盖和状态数，再选用相应的字节单价。

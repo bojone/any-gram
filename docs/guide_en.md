@@ -1,242 +1,391 @@
 [Home](../README_en.md) · **Guide** · [Algorithm](algorithm_en.md) · [Perturbation](perturbation_en.md) · [Implementation](implementation_en.md) · [Benchmarks](benchmarks_en.md) · [Comparison](distinction_en.md) · [Changelog](CHANGELOG_en.md) · [Tests](../tests/README_en.md) &nbsp;|&nbsp; [中文](guide.md)
 
-# User Guide & API Reference
+# User guide
 
-Start with [fitting and scoring](#2-fit--score), or [load an existing model](#3-save--load).
+[Setup](#1-installation-and-setup) · [Training and evaluation](#2-training-and-evaluation) · [Corpus input](#3-corpus-input) · [Replacement and pruning](#4-replacement-and-pruning) · [Prediction and generation](#5-prediction-and-generation) · [Saving and loading](#6-saving-and-loading) · [API reference](#7-api-reference)
 
-### Installation
+any-gram takes sequences of integer token IDs grouped by document. The tokenizer determines what each ID means. The language model predicts the next ID given the preceding ones. We start with a tiny vocabulary and then connect a real tokenizer. Each Python block runs independently.
 
-**any-gram 0.2.0** supports Python 3.8 and later. Pip installs NumPy. Building from source also requires a C++17 compiler.
+## 1. Installation and setup
+
+On Linux or macOS, use Python 3.8+, NumPy 1.20+, and a C++17 compiler (`g++` or `clang++`). Activate a virtual environment and choose one installation method:
+
+- **Source:** run `python -m pip install .` in the directory containing `pyproject.toml`.
+- **Package index:** if your index carries 0.2.0, run `python -m pip install 'any-gram==0.2.0'`.
+
+From outside the source directory, check the installed version and build a small model. Note the hyphen in the package name and the underscore in the import name:
 
 ```bash
-pip install -U any-gram
+python -c "import any_gram as ag; print(ag.__version__); print(ag.AnyGram().fit([[0], [1]]))"
 ```
 
-When upgrading from 0.1.x, move `order` from the constructor to the query methods and [convert existing `.agm` files](#3-save--load). Run the following Python examples in sequence.
+The first call to `AnyGram()` or `AnyGram.load()` compiles `_core.cpp` if no suitable shared library is available. Set `CXX` to select the compiler. The binary is cached by platform and source fingerprint, preferably in the package directory. If that directory is read-only, the loader tries the user cache, then a temporary directory. Time this initial compilation separately.
 
-## 1. `AnyGram`
+## 2. Training and evaluation
+
+### From individual token costs to a test score
+
+Use the vocabulary `春 → 0`, `风 → 1`, `雨 → 2`, `雪 → 3` (spring, wind, rain, snow). Only the first three characters occur in training, but the tokenizer can also emit 雪, so we specify `vocab_size=4`. The two test documents 春风 and 春雨风 contain five tokens and 15 UTF-8 bytes in total.
+
+```python
+import numpy as np
+from any_gram import AnyGram
+
+train = [[0, 1, 2], [2, 0], [1, 2], [0, 1, 0, 2]]
+test = [[0, 1], [0, 2, 1]]
+byte_lens = [len(s.encode('utf-8')) for s in ('春风', '春雨风')]
+
+with AnyGram().fit(train, vocab_size=4) as lm:
+    costs = lm.bits(test, token_wise=True)
+    total = lm.bits(test)
+    assert [len(row) for row in costs] == [2, 3]
+    assert np.isclose(sum(row.sum() for row in costs), total)
+    print(f'{total:.4f} bits, {lm.bpb(test, byte_lens):.4f} BPB, '
+          f'{lm.ppl(test):.4f} PPL')
+    orders = [1, 2, 6, 'inf']
+    print(lm.bpb(test, byte_lens, order=orders).round(4))
+```
+
+```text
+8.5561 bits, 0.5704 BPB, 3.2744 PPL
+[0.5418 0.6198 0.5704 0.5704]
+```
+
+`costs[d][t]` is the prediction cost of token `t` in document `d`, counting from zero. Write $`L`$ for the total cost in bits, $`B`$ for the original byte count, and $`N`$ for the number of tokens. For nonempty text:
+
+$$
+\mathrm{BPB}=\frac{L}{B}, \qquad \mathrm{PPL}=2^{L/N}.
+$$
+
+- **Comparing tokenizers.** Measure bits per byte (BPB) on the same texts with the same document boundaries and byte count. Changing the tokenization keeps $`B`$ fixed but may change $`L`$. Pass either `15` or `[6, 9]` for `byte_lens`. The caller supplies these lengths; the library uses their sum.
+- **Using a fixed tokenizer.** Perplexity (PPL) lets you compare models per token. Both metrics aggregate costs across all positions first. Averaging document BPBs or PPLs directly generally gives a different result.
+- **Comparing orders.** With `order=n`, the base model uses up to `n-1` previous tokens. With `'inf'`, matching suffixes can be arbitrarily long. Order one wins on this tiny example. Evaluate on held-out data to select an order.
+
+### How should I score the training corpus?
+
+Scoring a training document against an index containing the document itself can produce optimistic scores from long matches. Document-level leave-one-out (LOO) scoring temporarily subtracts the current document's contribution to training counts, retaining the learned parameters and class assignments.
+
+| Question | Call | Training statistics |
+| :--- | :--- | :--- |
+| How well does the model predict a held-out set? | `lm.bits(test)` | Full training corpus |
+| What is the training LOO loss? | `lm.train_bits()` | Exclude one copy of each document in turn |
+| How well does the model fit its own data? | `lm.train_bits(loo=False)` | Full training corpus |
+| What about specific documents? | `lm.bits(docs, loo=True)` | Exclude one copy for a whole-document token match; otherwise use all counts |
+
+If the training corpus contains two copies of `[0, 1, 2]`, one remains available when scoring the other. Querying the excerpt `[0, 1]` triggers exclusion only if `[0, 1]` is itself a complete training document. Training uses the LOO loss to fit the parameters, so reserve a separate held-out set for reporting generalization.
+
+```python
+import numpy as np
+from any_gram import AnyGram
+
+train = [[0, 1, 2], [2, 0], [1, 2], [0, 1, 0, 2]]
+with AnyGram().fit(train, vocab_size=4) as lm:
+    assert np.isclose(lm.train_bits(), lm.bits(train, loo=True))
+    assert np.isclose(lm.train_bits(loo=False), lm.bits(train))
+    print(f'{lm.train_bits():.4f}  {lm.bits(train):.4f}')  # 17.0308  14.4648
+```
+
+### When should I use the cache and word classes?
+
+`fit()` builds the base model. Both extensions learn their parameters from the stored training corpus, and you can enable them independently. For query timing, fit the desired extensions before starting the clock.
+
+- **Document-prefix cache** (`cache=True`): use token frequencies and local patterns from the current document prefix. Predict each token before adding it to the cache. Reset at the next document. This causal information remains available during LOO scoring. Even at `order=1`, the cache can use document frequencies accumulated so far.
+- **Word-class modeling** (`cls=True`): group left neighbors by their successor distributions. The model first forms up to 64 coarse classes, then subdivides them into up to 256 fine classes across the vocabulary. Prediction backs off from fine to coarse classes. Order-one prediction uses no left neighbor, so `order=1` skips class fitting.
+
+If every document in a batch has zero or one token, scoring covers only document starts. Such a batch, `ntp([])`, and `gen([], max_tokens=1)` all skip fitting both extensions. The default `save(path)` includes only extensions already fitted. Use `save(path, cache=True, cls=True)` to fit and store both explicitly.
 
 ```python
 from any_gram import AnyGram
 
-lm = AnyGram(m_prior=1e5, eps=1e-4, n_threads=32, verbose=False)
+train = [[0, 1, 2], [2, 0], [1, 2], [0, 1, 0, 2]]
+test = [[0, 1], [0, 2, 1]]
+with AnyGram(n_threads=2).fit(train, vocab_size=4) as lm:
+    for cache in (False, True):
+        for cls in (False, True):
+            value = lm.bpb(test, 15, cache=cache, cls=cls)
+            print(f'{cache=}, {cls=}: {value:.6f}')
 ```
 
-| Parameter | Default | Description |
+On these short documents, the base scores 0.570403 BPB, the prefix cache scores 0.570470, and toggling word classes has no effect. Repeated names, technical terms, and identifiers in longer documents provide more evidence for the cache. See [Benchmarks](benchmarks_en.md) for larger experiments.
+
+## 3. Corpus input
+
+Each document starts with an empty context. Splitting a document changes the available history, cache resets, and the unit of LOO exclusion. Every token supplied is scored, including explicit padding and end tokens. Document boundaries carry no additional prediction cost.
+
+`fit()`, `bits()`, `bpb()`, and `ppl()` accept three input forms:
+
+| Form | Document boundaries | Typical use |
 | :--- | :--- | :--- |
-| `m_prior` | `1e5` | Empirical-Bayes prior strength shrinking per-order Chen & Goodman discounts toward the corpus-wide pooled prior $`\bar{D}`$. |
-| `eps` | `1e-4` | Additive smoothing mass for unseen tokens at the 1st-order base level. |
-| `n_threads` | `32` | Worker threads for fitting and queries. Summing deletion gains across workers can change the last few floating-point digits. |
-| `verbose` | `False` | Print per-stage fit timings to stderr. |
+| Nested sequences or an iterable of documents | Each element is a 1D integer sequence. Wrap a single document as `[doc]`. | Short corpora or variable-length documents |
+| 2D NumPy array | Each row is one document | Equal-length documents |
+| `(flat, lengths)` | Two 1D NumPy arrays of all token IDs and the token count of each document | Batch tokenizer output or memory-mapped arrays |
 
-### API Quick Reference
-
-| API | Purpose |
-| :--- | :--- |
-| `fit()` | Fit and return the model. `compact=False` builds a flat view. |
-| `score()` | Total bits and token count. |
-| `scores()` | Per-token $`-\log_2 P`$, one array per document. |
-| `ppl()` | Per-token perplexity. |
-| `bpb()` | Average bits per byte of the original text. |
-| `score_delete_words()` | Estimate how each split changes the total loss. |
-| `next_probs()` | Next-token distribution given a prefix. |
-| `generate()` | Return only newly generated token IDs. |
-| `save()` / `load()` | Save or load an `.agm` file. |
-| `free()` | Release memory and mappings. Also supports `with`. |
-| `vocab_size` / `global_discount` | Vocabulary size and global discounts. |
-
-<details>
-<summary>Method signatures and defaults</summary>
+Packed data must satisfy `sum(lengths) == len(flat)`. A tuple of two NumPy arrays denotes packed input. Use `[a, b]` to represent two documents. Here are the offsets, token counts, and byte counts for the same two documents:
 
 ```text
-fit(docs, vocab_size=None, compact=True)
-score(docs, order='inf', loo=-1.0, cache=False, cls=False)
-scores(docs, order='inf', loo=-1.0, cache=False, cls=False)
-ppl(docs, order='inf', loo=-1.0, cache=False, cls=False)
-bpb(docs, byte_lens, order='inf', loo=-1.0, cache=False, cls=False)
-score_delete_words(docs, splits, order='inf', loo=1.0, cache=False, cls=False)
-next_probs(prefix=(), order='inf', cache=False, cls=False)
-generate(prefix=(), max_tokens=64, order='inf', temperature=1.0,
-         eos_token=None, seed=None, cache=False, cls=False)
-save(path)
-AnyGram.load(path, n_threads=32, unpack=False)
-free()
+docs       = [[0, 1], [0, 2, 1]]
+flat       = [0, 1, 0, 2, 1]
+offsets    = [0, 2, 5]
+lengths    = [2, 3]
+byte_lens  = [6, 9]
+```
+
+Compute `lengths = np.diff(offsets)`. Python can pass C-contiguous `uint32` or nonnegative `int32` arrays for `flat` and `lengths` directly to C++. The index, internal corpus, and temporary arrays require additional memory. A document iterator is first packed in memory.
+
+### BytePiece and memory-mapped input
+
+This optional example requires a [BytePiece](https://github.com/bojone/bytepiece) version with `encode_batch_flat()`. `Tokenizer()` starts with the default byte vocabulary. You can load your own tokenizer here. The `.npy` format preserves shape and data type. `np.load(..., mmap_mode='r')` provides a read-only mapping.
+
+```python
+from pathlib import Path
+from tempfile import TemporaryDirectory
+
+import numpy as np
+from any_gram import AnyGram
+from bytepiece import Tokenizer
+
+tok = Tokenizer()
+train = ['春风雨', '雨春', '风雨', '春风春雨']
+test = ['春风', '春雨风']
+
+
+def pack(texts):
+    ids, offsets = tok.encode_batch_flat(texts, num_threads=2)
+    lengths = np.diff(offsets)
+    if np.any(lengths < 0) or np.any(lengths > np.iinfo(np.uint32).max):
+        raise ValueError('invalid document length')
+    return ids, lengths.astype(np.uint32)
+
+
+with TemporaryDirectory() as folder:
+    root = Path(folder)
+    for name, data in zip(('ids', 'lengths'), pack(train)):
+        np.save(root / name, data)
+    flat = np.load(root / 'ids.npy', mmap_mode='r')
+    lens = np.load(root / 'lengths.npy', mmap_mode='r')
+    with AnyGram().fit((flat, lens), vocab_size=tok.vocab_size) as lm:
+        n_bytes = sum(len(t.encode('utf-8')) for t in test)
+        print(lm.bpb(pack(test), n_bytes))
+```
+
+BytePiece assigns the IDs here, so they differ from the four-token vocabulary in Section 2. If the encoded arrays are already in memory, call `lm.fit(pack(train), vocab_size=tok.vocab_size)` directly to skip the file round trip.
+
+## 4. Replacement and pruning
+
+### What does a rule score mean?
+
+Consider the vocabulary `a → 0`, `b → 1`, `ab → 2`, `ba → 3`. Removing `ab` from the vocabulary requires splitting each `[2]` in the corpus into `[0, 1]`. The rule is `([2], [0, 1])`. `delta_bits()` evaluates each rule independently against the current training corpus and returns changes in input order, leaving the corpus available for subsequent decisions.
+
+$$
+\Delta L_r = L(\text{after rule } r) - L(\text{before}), \qquad
+\Delta\mathrm{BPB}_r = \frac{\Delta L_r}{B}.
+$$
+
+**Negative values mean fewer bits.** The denominator for `delta_bpb()` is the original byte count of the entire training set. To compare tokenizations, ensure the two sides of a rule decode to the same text. This check belongs to the tokenizer because the model sees only IDs.
+
+```python
+import numpy as np
+from any_gram import AnyGram
+
+pieces = [b'a', b'b', b'ab', b'ba']
+train = [[2, 1], [2, 3], [0, 1, 3], [0, 1, 0, 1]]
+size = sum(len(pieces[w]) for doc in train for w in doc)
+rules = [([2], [0, 1]), ([3], [1, 0])]
+
+with AnyGram().fit(train) as lm:
+    before = lm.train_bpb(size)
+    estimate = lm.delta_bpb(rules, size)
+    refit = lm.delta_bpb(rules, size, exact=True)
+    print(estimate.round(4), refit.round(4))
+    best = int(np.argmin(refit))
+    if refit[best] < 0:
+        hits = lm.replace(*rules[best])
+        after = lm.train_bpb(size)
+        print(best, hits, f'{before:.4f} -> {after:.4f}')
+```
+
+```text
+[-0.1899  0.5868] [-0.5814 -0.6175]
+1 2 1.6438 -> 1.0263
+```
+
+There are only 11 training tokens. The second rule has two matches. Its fast estimate and refit differ in sign. After checking both rules we select the second, which gives 13 tokens for the same 15 bytes.
+
+### Which estimates need a second look?
+
+- `exact=False` uses a fast path when possible. A typical case is a batch of token splits at `order='inf', loo=True`. The fast path holds learned parameters fixed, including class assignments and the selection of class statistics when enabled. Reclustering can change the result substantially.
+- `exact=True` normally edits a copy per rule, rebuilds the index, initializes the required modules with the current parameters, refits, and compares scores. The result measures that warm-start refit. With finite optimization steps, a fresh `fit()` can give different numbers. At order one with the prefix cache off, both modes use the [unigram count formula](perturbation_en.md#41-unigram-count-formula).
+- For a large vocabulary, rank a batch and recheck a shortlist. Rechecking only negative estimates would miss the best rule above. Measure the combined effect of several rules after applying the edits, then check BPB on an independently retokenized held-out set.
+
+**How should I form batches?** The unbounded-order fast path requires a 32-bit index and a batch in which every effective rule splits one token into 2–256 in-vocabulary tokens. With the cache off it also requires `loo=True` and the original ID must be absent from the replacement. A single merge can send a whole batch to per-rule refits. Group splits, merges, and rules introducing new IDs separately. See [Replacement perturbation](perturbation_en.md) for full conditions and error sources.
+
+### What does `replace()` change?
+
+Use nonempty 1D sequences on both sides. IDs in `old` must belong to the current vocabulary; `new` may introduce IDs. `replace()` selects non-overlapping matches from left to right within each document. It scans the input for matches without rescanning inserted tokens. For example, `[0, 0]` matches only once in `[0, 0, 0]`.
+
+```python
+from any_gram import AnyGram
+
+train = [[0, 0, 0], [0]]
+with AnyGram().fit(train) as lm:
+    assert lm.replace([0, 0], [1]) == 1
+    assert lm.total_tokens == 3 and lm.vocab_size == 2
+    assert lm.replace([1, 0], [2]) == 1
+    assert lm.total_tokens == 2 and lm.vocab_size == 3
+    print(lm.train_bits())
+```
+
+The two edits produce `[[1, 0], [0]]` and then `[[2], [0]]`. An effective edit immediately updates the token count and vocabulary size and invalidates fitted extensions. Consecutive edits take effect in order. The next operation requiring an index, such as scoring or saving, rebuilds it once. The vocabulary can grow; unused IDs remain allocated. To remove entries or renumber IDs, update the tokenizer and refit on the corresponding corpus.
+
+## 5. Prediction and generation
+
+`ntp(prefix)` returns a probability vector indexed by token ID. `gen()` predicts and appends tokens repeatedly in one call, returning the newly generated IDs. Supply the known prefix of the document as a 1D sequence. With the prefix cache enabled, include the full history you want to use on each new call.
+
+```python
+import numpy as np
+from any_gram import AnyGram
+
+train = [[0, 1, 2], [2, 0], [1, 2], [0, 1, 0, 2]]
+prefix = [0]
+with AnyGram().fit(train, vocab_size=4) as lm:
+    options = dict(cache=True, cls=True)
+    p = lm.ntp(prefix, **options)
+    assert np.isclose(p.sum(), 1.0)
+    greedy = lm.gen(prefix, max_tokens=5, temperature=0, **options)
+    assert greedy[0] == int(p.argmax())
+    print(greedy)
+    print(lm.gen(prefix, max_tokens=5, temperature=0.8, seed=42, **options))
+```
+
+- `prefix=()` starts from the smoothed global unigram frequency distribution. With `temperature=0`, each step picks the most probable token, breaking ties by smallest ID. At a positive temperature $`T`$, sample from normalized weights $`p_i^{1/T}`$. `T=1` uses the original distribution. An integer `seed` lets you repeat a sampling experiment in the same environment.
+- To learn when to stop, append a dedicated end token to each training document and pass `eos_token=eos_id` at generation time. Generation stops after emitting that ID and includes it in the result. `max_tokens` caps the number of new tokens.
+
+<details>
+<summary>Exercise: implement top-k and nucleus (top-p) sampling with ntp()</summary>
+
+At each step, keep the `k` most probable tokens, renormalize, and take the shortest prefix whose cumulative probability reaches `p`. Sample a token from this prefix. Set `k` to the vocabulary size for nucleus sampling alone. This example uses temperature 1.
+
+```python
+import numpy as np
+from any_gram import AnyGram
+
+
+def sample(lm, prefix, limit=8, k=3, p=0.9, seed=42):
+    if k < 1 or not 0 < p <= 1:
+        raise ValueError('expected k >= 1 and 0 < p <= 1')
+    rng = np.random.default_rng(seed)
+    ctx = list(prefix)
+    start = len(ctx)
+    for _ in range(limit):
+        probs = lm.ntp(ctx)
+        ids = np.argsort(-probs, kind='stable')[:k]
+        weights = probs[ids]
+        weights /= weights.sum()
+        stop = np.searchsorted(weights.cumsum(), p) + 1
+        weights = weights[:stop]
+        ctx.append(int(rng.choice(ids[:stop], p=weights / weights.sum())))
+    return ctx[start:]
+
+
+with AnyGram().fit([[0, 1, 2], [1, 0, 2]]) as lm:
+    print(sample(lm, [0]))
 ```
 
 </details>
 
-## 2. Fit & Score
+## 6. Saving and loading
 
-Here each byte is a token. With your own tokenizer, set `vocab_size` to cover both training and test IDs. The default is the largest training ID plus one.
+`save(path, cache=None, cls=None)` always stores the base model and its internal training corpus. The two optional arguments independently control the cache and class sections:
+
+| Value | When to include the corresponding extension |
+| :--- | :--- |
+| `None` (default) | Only if already fitted |
+| `True` | Always; fit it first if needed |
+| `False` | Omit this section while keeping any fitted extension available in memory |
+
+Prepare a full model ahead of time if the first production query needs both extensions. A base-only file also contains the training corpus needed to fit either extension after loading. Keep the tokenizer and original byte counts separately for BPB evaluation.
 
 ```python
+from pathlib import Path
+from tempfile import TemporaryDirectory
+
+import numpy as np
 from any_gram import AnyGram
 
-train_docs = [list(b'abcabc'), list(b'abdc')]
-test_docs = [list(b'abcab'), list(b'abd')]
-train_byte_lens = [len(doc) for doc in train_docs]
-test_byte_lens = [len(doc) for doc in test_docs]
-lm = AnyGram().fit(train_docs, vocab_size=256)
-
-for n in (1, 2, 3, 6, 'inf'):
-    bpb = lm.bpb(test_docs, test_byte_lens, order=n)
-    ppl = lm.ppl(test_docs, order=n)
-    print(f'n={n}: BPB={bpb:.4f}, PPL={ppl:.2f}')
-
-bits, n_tokens = lm.score(test_docs)
-token_bits = lm.scores(test_docs)
+train = [[0, 1, 2], [2, 0], [1, 2], [0, 1, 0, 2]]
+test = [[0, 1], [0, 2, 1]]
+with TemporaryDirectory() as folder:
+    full = Path(folder) / 'full.agm'
+    base = Path(folder) / 'base.agm'
+    with AnyGram().fit(train, vocab_size=4) as lm:
+        lm.save(full, cache=True, cls=True)
+        lm.save(base, cache=False, cls=False)
+        expected = lm.bits(test, cache=True, cls=True)
+    with AnyGram.load(full, n_threads=2, verify=True) as restored:
+        assert np.isclose(restored.bits(test, cache=True, cls=True), expected)
+    with AnyGram.load(base) as restored:
+        assert np.isclose(restored.bits(test, cache=True, cls=True), expected)
 ```
 
-`order` is a query parameter. Use a positive integer for a finite order, or `'inf'` (default), `math.inf` or `None` for unbounded context. Replace `AnyGram(order=6).fit(docs).score(test)` with `AnyGram().fit(docs).score(test, order=6)`. Pass constructor arguments by keyword.
+- `save()` writes a temporary file under the destination directory, then atomically replaces the target. `load()` uses a read-only `mmap` and checks the header and index structure by default. `verify=True` additionally scans the file, verifies an xxHash64-based checksum, and performs extra checks for storage or transfer damage. Establish file provenance separately.
+- `replace()` on a loaded instance edits its own corpus. Use `save()` to persist the changes. Immediately after an effective edit, `save(path)` rebuilds the base; specify `True` for any extensions you want fitted and saved as well.
+- Leaving a `with` block calls `free()` to release the model handle and mappings. Fit or load a model before scoring again. A lock serializes native calls on a single Python instance. In a multiprocess service each worker can `load()` the model separately so the OS can share read-only file pages. Allocate `n_threads` per process based on the total available cores.
 
-`score()` returns the total bits $`\mathcal{L}`$ (`bits`) and the token count $`N_{\mathrm{eval}}`$ (`n_tokens`). The two metrics use different denominators:
+### Estimating resources
 
-- **BPB** is $`\mathcal{L} / N_{\mathrm{bytes}}`$, where `sum(test_byte_lens)` counts the UTF-8 bytes in the original test texts. Compare tokenizers on the same texts.
-- **PPL** is $`2^{\mathcal{L} / N_{\mathrm{eval}}}`$. It depends on tokenization, so keep the tokenizer fixed when comparing models.
+Count tokens with your intended tokenizer first. The table reports measurements with 16 threads. Peak memory is the process high-water mark after fitting the base, including input. The full file includes both extensions.
 
-### Prediction and generation
-
-```python
-prefix = list(b'ab')
-probs = lm.next_probs(prefix)
-gen = lm.generate(prefix, max_tokens=32, temperature=0.8, seed=42)
-```
-
-`next_probs()` returns a `float64` array of length `vocab_size` whose probabilities sum to one.
-
-`generate()` highlights:
-- `prefix` may be empty `()` (sampling the first token from $`P_{\mathrm{emp}}`$); returns only newly generated token IDs (including `eos_token` if hit early).
-- `temperature=1.0` samples from the exact model distribution, `temperature=0.0` is greedy decoding, and any positive value rescales by $`P^{1/T}`$; an integer `seed` guarantees reproducible output. Call `next_probs()` directly if you want custom `top_k` / `top_p` filtering.
-- Both `next_probs()` and `generate()` let you switch `order`, `cls` and `cache` on the same model.
-
-### Leave-One-Out (LOO) & Anti-Contamination Scoring
-
-`score()`, `scores()`, `bpb()`, and `ppl()` all accept an optional `loo` argument with zero retraining and zero extra `.agm` storage:
-
-```python
-train_bpb = lm.bpb(train_docs, train_byte_lens, loo=1)
-eval_bpb = lm.bpb(test_docs, test_byte_lens, loo=0.5)
-```
-
-| `loo` | Use case | Behavior |
-| :--- | :--- | :--- |
-| Negative (default `-1.0`) | Independent test set | Use the full training statistics. |
-| `1` | Training-set cross-validation or exact copies | Exclude one document on an exact match or 100% coverage by unique spans. |
-| $`0 \lt \tau \lt 1`$ (e.g. `0.5`) | Possible near duplicates | Exclude the best match if coverage reaches $`\tau`$. |
-| `0` | Probe smaller overlaps | Exclude the best match whenever coverage is positive. |
-
-With exclusion enabled, the model first looks for an exact document match. Otherwise it uses spans that occur just once in training. Coverage is the fraction of query positions in the union of matching spans from a given training document. At most one document is excluded, even when the training set contains multiple copies.
-
-Exclusion updates frequencies, continuation counts and backoff weights while keeping full-corpus discounts fixed. With word classes enabled, labels and selected rows stay fixed and votes lost with the document are removed. See [Algorithm §5](algorithm_en.md#5-document-level-leave-one-out-scoring).
-
-For example, an excerpt can be a small part of a training document yet have 100% coverage if unique spans from that document cover every query position. For independent evaluation, deduplicate the splits when preparing the corpus. See the [WuDao evaluation split](benchmarks_en.md#word-classes-and-cache).
-
-### Word class learning (`cls`)
-
-`fit()` learns up to 64 classes from each token's set of followers. Set `cls=True` to share evidence among members of a class during backoff. The model stores the partition and the selected rows for all orders. Document starts and unigram queries have no predecessor to group, so toggling `cls` gives identical scores there.
-
-Run all four settings on the same model. Each pair changes only `cls`, isolating its contribution at a fixed cache setting:
-
-```python
-for cache in (False, True):
-    for cls in (False, True):
-        bpb = lm.bpb(test_docs, test_byte_lens, order='inf', cache=cache, cls=cls)
-        print(f'{cache=}, {cls=}: {bpb:.4f} BPB')
-```
-
-On this byte example, 0.2.0 scores 0.9383 BPB without caching and 1.0562 with it. Toggling word classes gives the same score in each case. A tiny corpus may provide little evidence for shared followers, and a short prefix can lead the cache to favor the wrong token. See [class induction and backoff](algorithm_en.md#8-word-class-learning-cls) and results on [900 MB](benchmarks_en.md#word-class-learning-and-document-caching) and [10 GB](benchmarks_en.md#word-classes-and-cache).
-
-### Online Document Cache (`cache`)
-
-Names introduced in an article and variables defined in a program tend to recur. Set `cache=True` to use words and phrases already seen in the current document. **Predict first, then update. Reset at each document boundary.**
-
-```python
-base = lm.bpb(test_docs, test_byte_lens)
-adapted = lm.bpb(test_docs, test_byte_lens, cache=True)
-held_out = lm.bpb(train_docs, train_byte_lens, loo=1, cache=True)
-
-prefix = list(b'abcab')
-probs = lm.next_probs(prefix, cache=True)
-gen = lm.generate(prefix, max_tokens=32, seed=42, cache=True)
-```
-
-- **Scoring:** `score()`, `scores()`, `bpb()`, and `ppl()` default to `cache=False`. Keep document boundaries and the cache setting fixed when comparing models.
-- **Generation:** Each call starts from `prefix`. `generate()` adds newly generated tokens to the cache for that call only.
-- **Leave-one-out:** `loo` subtracts a matched document from training counts. The cache still sees the prefix of the document being scored. Neither option modifies the model file.
-
-Caching takes additional scoring time. See the [derivation](algorithm_en.md#7-online-document-cache-cache) and [measurements](benchmarks_en.md#online-document-cache).
-
-### Deletion perturbation
-
-How would the total loss change if you split a token into several pieces? `score_delete_words()` estimates this for multiple candidates at once. The toy substitutions `c` → `ab` and `d` → `abc` illustrate the ID format only.
-
-```python
-splits = [(99, (97, 98)), (100, (97, 98, 99))]
-left, right, counts = lm.score_delete_words(train_docs, splits, cache=True)
-delete_loss = -(left + right)
-```
-
-`splits` also accepts a two-dimensional array of ID triples. Smaller losses favor splitting. This method defaults to `loo=1.0`. With `cls=True`, the estimator corrects the base under fixed classes and keeps the word-level approximation for higher-order bridges.
-
-Each candidate is evaluated independently. `left` and `right` are total gains in bits, and `counts` counts source occurrences. See [Deletion perturbations](perturbation_en.md) for a hand calculation and a check against refitting.
-
-### Zero-copy input for large corpora
-
-Besides nested lists and 2D NumPy arrays, `docs` accepts `(flat, lens)`. Use a contiguous 1D `uint32` or `int32` array for `flat`. The `uint32` array `lens` counts tokens per document, not bytes.
-
-The function below takes a loaded BytePiece tokenizer `tok`. Use `compact=False` to skip compact encoding for repeated scoring. You can still save the model later.
-
-```python
-def encode_flat(tok, texts):
-    ids, offsets = tok.encode_batch_flat(texts, num_threads=32)
-    return ids, (offsets[1:] - offsets[:-1]).astype('uint32')
-
-
-def evaluate(tok, train_texts, test_texts):
-    docs = encode_flat(tok, train_texts)
-    sizes = [len(text.encode('utf-8')) for text in test_texts]
-    with AnyGram().fit(docs, vocab_size=tok.vocab_size, compact=False) as model:
-        return model.bpb(encode_flat(tok, test_texts), sizes)
-```
-
-## 3. Save & Load
-
-```python
-lm.save('model.agm')
-with AnyGram.load('model.agm') as restored:
-    assert restored.score(test_docs) == lm.score(test_docs)
-```
-
-`AnyGram.load()` accepts only complete `ANYGRAM2` files containing the word index, class statistics and lookup directory. It maps the file with `mmap` by default and validates class data in contiguous runs. `n_threads` controls parallel validation and unpacking.
-
-**Migrating older files.** Run the [converter](../tools/convert_v1.py) from the repository root and choose a new output path:
-
-```bash
-python tools/convert_v1.py old.agm new.agm
-```
-
-The tool recovers the token stream, document boundaries, vocabulary size, `m_prior` and `eps` from `ANYGRAM1` and calls `fit()` once. Allow time and memory for a full training run. To reproduce old finite-order scores, specify the original order at query time, e.g. `lm.score(docs, order=6)`. Legacy unigram-only files contain only frequencies and require refitting from the original corpus.
-
-**Choosing a loading mode.** `AnyGram.load(path)` retains the compact layout and lets the OS fetch pages on demand. Use it when RAM is limited or several processes share the same file. `AnyGram.load(path, unpack=True)` expands the word index at load time for repeated queries with ample RAM. Both use the same probabilities and class statistics.
-
-### Memory Footprint & Large Corpora
-
-Estimate the token count with your tokenizer, then choose a comparable corpus and vocabulary below. The **0.2.0** measurements include class induction and the [class index](implementation_en.md#36-class-conditioned-columns-classindex). Both sizes are in decimal GB. Peak RSS covers fitting and saving, including the input arrays.
-
-| Training set | Vocabulary | Training tokens | Peak RSS | Model size |
+| Training set | Tokens | Peak at base fit | Base file | Full file |
 | :--- | ---: | ---: | ---: | ---: |
-| 96 MB mixed | 50,000 | 19,592,818 | 0.81 | 0.25 |
-| 300 MB mixed | 50,000 | 59,438,271 | 2.32 | 0.77 |
-| 900 MB mixed | 100,000 | 166,655,405 | 5.80 | 2.89 |
-| 9.92 GB mixed | 49,895 | 2,064,022,931 | 81.44 | 28.35 |
-| 30 GB WuDao | 20,000 | 6,935,053,091 | 267.38 | 110.78 |
+| `300M` word | 54.17M | 1.17 GiB | 520.4 MiB | 585.6 MiB |
+| `byte100M` byte | 100.00M | 1.87 GiB | 812.6 MiB | 812.8 MiB |
+| `900M` word | 162.62M | 2.88 GiB | 1.53 GiB | 1.66 GiB |
 
-For example, peak RSS per training token was 39.5 bytes on the 9.92 GB mixture and 38.6 bytes on WuDao. Vocabulary size, corpus repetition and index widths all affect this ratio. See [fitting and saving times](benchmarks_en.md#2-building-and-scoring).
+The vocabulary, repeated patterns, document lengths, and parallelism also affect memory use. Fitting extensions, rebuilding the index, and scoring batches of rules each have their own memory requirements. See [Benchmarks](benchmarks_en.md).
 
-For large corpora, read `(flat, lens)` through `numpy.memmap` to avoid one Python object per token. Set `AnyGram(verbose=True)` to track progress.
+## 7. API reference
 
-## 4. Notes
+```text
+AnyGram(n_threads=1)
+fit(docs, vocab_size=None) -> AnyGram
+replace(old, new) -> int
 
-- **Document boundaries & EOS**: Each document is modeled independently (`<s>` at start; `</s>` is not charged). If you want an explicit stopping EOS token (for a normalized distribution over $`\mathcal{V}^\ast`$ or natural stopping during `generate()`), append `<eos>` as an ordinary token ID from your tokenizer/data pipeline to every document and pass `eos_token=eos_id` to `generate()`.
-- **Token IDs**: Non-negative integers `< vocab_size` (supports up to $`V \lt 2^{23}`$, ~8.38M tokens). When passing `(flat, lens)` zero-copy arrays, `lens.sum()` must equal `len(flat)`.
-- **Thread safety**: A single model handle is **not thread-safe**—finite-order queries lazily rebuild its top-level backoff cache, so do not call methods concurrently on the same object from multiple threads (especially at different `order` values). Use one `load()` handle per process (physical pages are shared automatically under `mmap`), and batch scoring by `order` within a process.
+bits(docs, order='inf', loo=False, cache=False, cls=False, token_wise=False)
+train_bits(order='inf', loo=True, cache=False, cls=False)
+bpb(docs, byte_lens, order='inf', loo=False, cache=False, cls=False)
+train_bpb(byte_lens, order='inf', loo=True, cache=False, cls=False)
+ppl(docs, order='inf', loo=False, cache=False, cls=False) -> float
+
+delta_bits(rules, order='inf', loo=True, cache=False, cls=False, exact=False)
+delta_bpb(rules, byte_lens, order='inf', loo=True, cache=False, cls=False, exact=False)
+
+ntp(prefix=(), order='inf', cache=False, cls=False)
+gen(prefix=(), max_tokens=64, order='inf', temperature=1.0,
+    eos_token=None, seed=None, cache=False, cls=False) -> list[int]
+
+save(path, cache=None, cls=None) -> None
+AnyGram.load(path, n_threads=1, *, verify=False) -> AnyGram
+free() -> None
+```
+
+### Arguments and return values
+
+- `n_threads` is a positive integer. The native engine uses up to 256 workers. `fit()` returns the instance itself.
+- `vocab_size` defaults to one plus the largest training ID. Supply it explicitly if the corpus has no tokens. Valid IDs are in `[0, vocab_size)`. The maximum vocabulary size is `any_gram.MAX_VOCAB = 2**23 - 1`. Document length and total IDs on both sides of all rules in one batch are each limited to `2**32 - 1`.
+- `order` accepts integers from `1` through `2**31 - 1`, `'inf'`, `'infinity'`, positive floating-point infinity, or `None`. The last four choices denote unbounded order. `bits`, `bpb`, `train_bits`, and `train_bpb` return a `float` for a single order or a 1D `float64` array in the requested order for a nonempty sequence.
+- `bits(..., token_wise=True)` accepts one order and returns a list of 1D `float64` arrays, one per document. `ppl`, `delta_*`, `ntp`, and `gen` also require a single order. `delta_*` returns a `float64` array with one value per rule. `ntp` returns a `float64` array of length `vocab_size`.
+- `byte_lens` must contain finite nonnegative values with a positive sum whenever tokens are present. An empty test set has zero total bits and PPL 1 by convention.
+- Use `bool` or `np.bool_` for `loo`, `cache`, `cls`, `token_wise`, `exact`, and `verify`. The two switches on `save()` also accept `None`.
+
+### Read-only properties
+
+| Property | Type or shape | Meaning |
+| :--- | :--- | :--- |
+| `vocab_size` | `int` or `None` | Current vocabulary size, `None` before fitting |
+| `total_tokens` | `int` | Token count of the current training corpus, 0 before fitting |
+| `base_params` | `float64[7, 4, 3]` | Base discounts |
+| `cache_params` | `float64[16]` | Prefix-cache parameters |
+| `cls_params` | `float64[24]` | Word-class parameters |
+| `cls_labels` | `uint8[vocab_size]` | Class label for each token ID |
+
+Array properties return copies. Reading `cache_params` fits the prefix cache on demand. Reading `cls_params` or `cls_labels` fits the word-class model on demand. See [Algorithm](algorithm_en.md) for the meaning of each dimension.

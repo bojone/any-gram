@@ -1,0 +1,94 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="960" height="458" viewBox="0 0 960 458" role="img" aria-labelledby="title desc">
+  <title id="title">一次预测怎样使用词类和前缀缓存？</title>
+  <desc id="desc">在全局回退链内，词类可改变基底分布、直接质量和回退权重。全局概率与回退权重的乘积分别送到缓存。缓存先用篇内词频，再用后缀统计。</desc>
+  <style>
+    text { font-family: "DejaVu Sans", "PingFang SC", "Noto Sans CJK SC", "Microsoft YaHei", sans-serif; fill: #16233b; }
+    .mono { font-family: "DejaVu Sans Mono", "SFMono-Regular", Consolas, monospace; }
+    .frame { fill: #ffffff; stroke: #d6dee9; }
+    .panel { fill: #f7f9fc; stroke: #d6dee9; }
+    .line { fill: none; stroke: #d6dee9; }
+    .sub { fill: #53647b; }
+    .ink { fill: #16233b; }
+    .word { fill: #edf4ff; stroke: #b7d0f3; }
+    .bl { fill: #2556a8; }
+    .vb { fill: #f3efff; stroke: #d1c0ff; }
+    .vi { fill: #6136bd; }
+    .tb { fill: #e6f8f3; stroke: #a3dfd1; }
+    .te { fill: #066f65; }
+    .inner { fill: #ffffff; stroke: #d6dee9; }
+    .arrow { fill: none; stroke: #7187a1; stroke-width: 2; stroke-linecap: round; }
+    .tip { fill: #7187a1; }
+    .rl-solid { fill: none; stroke: #118c7d; stroke-width: 1.8; }
+    .rl-dash { fill: none; stroke: #9fb0c4; stroke-width: 1.5; stroke-dasharray: 5 4; }
+    .rl-tip { stroke: #118c7d; }
+    .nd-blue { fill: #3b6ec5; }
+    .nd-vi { fill: #6946b6; }
+    .nd-te { fill: #118c7d; }
+    .nd-skip { fill: #ffffff; stroke: #9fb0c4; stroke-width: 1.6; }
+    @media (prefers-color-scheme: dark) {
+      text, .ink { fill: #edf2fc; }
+      .frame { fill: #151c29; stroke: #354158; }
+      .panel { fill: #1c2536; stroke: #37475f; }
+      .inner { fill: #151c29; stroke: #37475f; }
+      .line { stroke: #37475f; }
+      .sub { fill: #b5c3d9; }
+      .word { fill: #1c3554; stroke: #416186; }
+      .bl { fill: #92c0ff; }
+      .vb { fill: #31274c; stroke: #60478d; }
+      .vi { fill: #d2baff; }
+      .tb { fill: #143639; stroke: #28635b; }
+      .te { fill: #80e7d6; }
+      .arrow { stroke: #90a6c0; }
+      .tip { fill: #90a6c0; }
+      .rl-solid { stroke: #51cbbb; }
+      .rl-dash { stroke: #5c6e87; }
+      .rl-tip { stroke: #51cbbb; }
+      .nd-blue { fill: #73a9ff; }
+      .nd-vi { fill: #b291ff; }
+      .nd-te { fill: #51cbbb; }
+      .nd-skip { fill: #1c2536; stroke: #5c6e87; }
+    }
+  </style>
+  <rect x="1" y="1" width="958" height="456" rx="14" class="frame"/>
+  <text x="24" y="36" font-size="20" text-anchor="start" font-weight="700" class="ink">一次预测怎样使用词类和前缀缓存？</text>
+  <path d="M24 53 H936" class="line" stroke-linecap="round" stroke-linejoin="round"/>
+  <rect x="23" y="70" width="416" height="243" rx="12" class="panel"/>
+  <text x="43" y="98" font-size="16" text-anchor="start" font-weight="700" class="ink">全局回退链</text>
+  <rect x="40" y="114" width="382" height="71" rx="9" class="word"/>
+  <text x="55" y="140" font-size="14" text-anchor="start" font-weight="600" class="bl">基座：一阶基底和各级后缀</text>
+  <text x="55" y="166" font-size="15" text-anchor="start" font-weight="600" class="bl mono">P ← R + γ P</text>
+  <text x="253" y="166" font-size="15" text-anchor="start" font-weight="600" class="bl mono">b ← γ b</text>
+  <rect x="40" y="198" width="382" height="97" rx="9" class="vb"/>
+  <text x="55" y="224" font-size="14" text-anchor="start" font-weight="600" class="vi">词类建模：在链内调整</text>
+  <text x="55" y="250" font-size="13" text-anchor="start" font-weight="400" class="ink">底层：先混合粗类，再混合细类。</text>
+  <text x="55" y="277" font-size="13" text-anchor="start" font-weight="400" class="ink">高阶：用混合后的直接分布与 γ′ 更新 P 和 b。</text>
+  <path d="M443 201h29m-6 -5l6 5l-6 5" class="arrow" stroke-linecap="round" stroke-linejoin="round"/>
+  <rect x="478" y="122" width="153" height="146" rx="9" class="inner"/>
+  <text x="555" y="150" font-size="15" text-anchor="middle" font-weight="600" class="ink">传给缓存</text>
+  <path d="M490 163 H619" class="line" stroke-linecap="round" stroke-linejoin="round"/>
+  <text x="555" y="191" font-size="14" text-anchor="middle" font-weight="600" class="bl">全局分布 P</text>
+  <text x="555" y="219" font-size="14" text-anchor="middle" font-weight="600" class="vi">回退质量 b</text>
+  <text x="555" y="246" font-size="12" text-anchor="middle" font-weight="400" class="sub">各层回退权重之积</text>
+  <path d="M637 201h28m-6 -5l6 5l-6 5" class="arrow" stroke-linecap="round" stroke-linejoin="round"/>
+  <rect x="671" y="70" width="266" height="243" rx="12" class="tb"/>
+  <text x="689" y="98" font-size="16" text-anchor="start" font-weight="700" class="te">文档前缀缓存</text>
+  <text x="689" y="128" font-size="14" text-anchor="start" font-weight="600" class="ink">1. 按篇内词频混合</text>
+  <text x="689" y="152" font-size="13" text-anchor="start" font-weight="400" class="sub">以 b 决定门控强度</text>
+  <text x="689" y="188" font-size="14" text-anchor="start" font-weight="600" class="ink">2. 从短到长加入后缀证据</text>
+  <text x="689" y="212" font-size="13" text-anchor="start" font-weight="400" class="sub">最多匹配 64 个词</text>
+  <text x="689" y="248" font-size="14" text-anchor="start" font-weight="600" class="ink">3. 保留部分词频层预测</text>
+  <text x="689" y="272" font-size="13" text-anchor="start" font-weight="400" class="sub">无后缀命中时直接用词频层</text>
+  <rect x="23" y="330" width="914" height="109" rx="9" class="panel"/>
+  <text x="46" y="357" font-size="14" text-anchor="start" font-weight="700" class="sub">查询选项</text>
+  <text x="138" y="387" font-size="12" text-anchor="middle" font-weight="600" class="ink mono">cache=False, cls=False</text>
+  <text x="138" y="415" font-size="13" text-anchor="middle" font-weight="600" class="bl">基座</text>
+  <path d="M250 373v49" class="line" stroke-linecap="round" stroke-linejoin="round"/>
+  <text x="363" y="387" font-size="12" text-anchor="middle" font-weight="600" class="ink mono">cache=False, cls=True</text>
+  <text x="363" y="415" font-size="13" text-anchor="middle" font-weight="600" class="vi">基座内加入词类</text>
+  <path d="M475 373v49" class="line" stroke-linecap="round" stroke-linejoin="round"/>
+  <text x="588" y="387" font-size="12" text-anchor="middle" font-weight="600" class="ink mono">cache=True, cls=False</text>
+  <text x="588" y="415" font-size="13" text-anchor="middle" font-weight="600" class="te">基座 → 前缀缓存</text>
+  <path d="M700 373v49" class="line" stroke-linecap="round" stroke-linejoin="round"/>
+  <text x="813" y="387" font-size="12" text-anchor="middle" font-weight="600" class="ink mono">cache=True, cls=True</text>
+  <text x="813" y="415" font-size="13" text-anchor="middle" font-weight="600" class="te">基座内加入词类 → 前缀缓存</text>
+</svg>

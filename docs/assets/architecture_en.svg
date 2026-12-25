@@ -1,85 +1,96 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="1000" height="520" viewBox="0 0 1000 520" role="img" aria-labelledby="title desc">
-  <title id="title">any-gram 0.2.0 · Fit once, compose each query</title>
-  <desc id="desc">The word and class indexes share one model file. Each query selects an order, optional exclusion, class backoff and document caching.</desc>
-  <style>text { font: 16px 'DejaVu Sans',Arial,sans-serif; text-anchor: middle; fill: #26374e; }
-    .paper { fill: #f8fafc; stroke: #dae3ec; }
-    .card { fill: #ffffff; stroke: #d4deea; }
-    .word { fill: #edf4ff; stroke: #b7d0f3; }
-    .cls { fill: #f1edff; stroke: #c9bdef; }
-    .cache { fill: #e3f6f3; stroke: #9fd9d1; }
-    .arrow { fill: none; stroke: #7187a1; stroke-width: 1.6; }
+<svg xmlns="http://www.w3.org/2000/svg" width="960" height="464" viewBox="0 0 960 464" role="img" aria-labelledby="title desc">
+  <title id="title">Two edits: when is the index rebuilt?</title>
+  <desc id="desc">Fit and load both yield a queryable model. Edits update a pending corpus until the next operation needs an index. Refitting starts from the old discounts. The two extensions are fitted independently on demand.</desc>
+  <style>
+    text { font-family: "DejaVu Sans", "PingFang SC", "Noto Sans CJK SC", "Microsoft YaHei", sans-serif; fill: #16233b; font-variant-numeric: tabular-nums; }
+    .mono { font-family: "DejaVu Sans Mono", "SFMono-Regular", Consolas, monospace; }
+    .frame { fill: #ffffff; stroke: #d6dee9; }
+    .line { fill: none; stroke: #d6dee9; }
+    .sub { fill: #53647b; }
+    .ink { fill: #16233b; }
+    .base { fill: #f4f7fb; stroke: #d6dee9; }
+    .card { fill: #ffffff; stroke: #d6dee9; }
+    .vi { fill: #6136bd; }
+    .vb { fill: #f3efff; stroke: #d1c0ff; }
+    .vl { fill: none; stroke: #8155d7; }
+    .bl { fill: #2556a8; }
+    .bb { fill: #edf4ff; stroke: #b7d0f3; }
+    .bll { fill: none; stroke: #3b6ec5; }
+    .te { fill: #066f65; }
+    .tb { fill: #e6f8f3; stroke: #a3dfd1; }
+    .tl { fill: none; stroke: #118c7d; }
+    .am { fill: #a44c08; }
+    .ab { fill: #fff5df; stroke: #f3d298; }
+    .al { fill: none; stroke: #c4731d; }
+    .arrow { fill: none; stroke: #7187a1; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; }
     .tip { fill: #7187a1; }
-    .title { font-size: 22px; font-weight: 700; text-anchor: start; }
-    .section { font-size: 14px; fill: #465e7c; font-weight: 700; text-anchor: start; }
-    .caption { font-size: 14px; fill: #536982; }
-    .strong { font-weight: 700; }
-    .code { font-family: 'DejaVu Sans Mono',monospace; font-size: 14px; fill: #4754a2; }
     @media (prefers-color-scheme: dark) {
-        text { fill: #edf2ff; } .caption, .section { fill: #b9cbe0; } .code { fill: #c1befe; }
-        .paper { fill: #131c2d; stroke: #33425c; } .card { fill: #1d293c; stroke: #475875; }
-        .word { fill: #1c3554; stroke: #416186; } .cls { fill: #31294f; stroke: #5d5599; }
-        .cache { fill: #163f40; stroke: #33716c; }
+      text, .ink { fill: #edf2fc; }
+      .frame { fill: #151c29; stroke: #354158; }
+      .line { stroke: #37475f; }
+      .sub { fill: #b5c3d9; }
+      .base { fill: #212b3d; stroke: #40516b; }
+      .card { fill: #151c29; stroke: #37475f; }
+      .vi { fill: #d2baff; }
+      .vb { fill: #31274c; stroke: #60478d; }
+      .vl { stroke: #b291ff; }
+      .bl { fill: #92c0ff; }
+      .bb { fill: #1c3554; stroke: #416186; }
+      .bll { stroke: #73a9ff; }
+      .te { fill: #80e7d6; }
+      .tb { fill: #143639; stroke: #28635b; }
+      .tl { stroke: #51cbbb; }
+      .am { fill: #ffc983; }
+      .ab { fill: #392d20; stroke: #755428; }
+      .al { stroke: #ebb368; }
+      .arrow { stroke: #90a6c0; }
+      .tip { fill: #90a6c0; }
     }
   </style>
-  <rect class="paper" x=".5" y=".5" width="999" height="519" rx="16"/>
-  <text x="23" y="35" class="title">Fit once, compose each query</text>
-  <text x="884" y="34" class="code">any-gram 0.2.0</text>
-  <text x="23" y="67" class="section">01    FIT AND SAVE</text>
-  <rect class="card" x="23" y="80" width="216" height="102" rx="11"/>
-  <text x="131" y="108" class="strong">Documents</text>
-  <text x="131" y="135" class="caption">Token IDs and lengths</text>
-  <text x="131" y="162" class="code">(flat, lens)</text>
-  <path class="arrow" d="M243 131h15"/><path class="tip" d="M257 126v10l8 -5Z"/>
-  <rect class="word" x="269" y="80" width="216" height="102" rx="11"/>
-  <text x="377" y="108" class="strong">Word index</text>
-  <text x="377" y="135" class="caption">Suffix tree and discounts</text>
-  <text x="377" y="162" class="code">fit_impl</text>
-  <path class="arrow" d="M489 131h15"/><path class="tip" d="M503 126v10l8 -5Z"/>
-  <rect class="cls" x="515" y="80" width="216" height="102" rx="11"/>
-  <text x="623" y="108" class="strong">Class induction</text>
-  <text x="623" y="135" class="caption">Group, count, select</text>
-  <text x="623" y="162" class="code">ClassIndex</text>
-  <path class="arrow" d="M735 131h15"/><path class="tip" d="M749 126v10l8 -5Z"/>
-  <rect class="card" x="761" y="80" width="216" height="102" rx="11"/>
-  <text x="869" y="108" class="strong">One model</text>
-  <text x="869" y="135" class="caption">Word and class tables</text>
-  <text x="869" y="162" class="code">ANYGRAM2</text>
-  <path class="arrow" d="M869 182v30H131v33"/>
-  <path class="tip" d="M126 240h10l-5 8Z"/>
-  <text x="184" y="239" class="section">02    QUERY · choose the order and optional features</text>
-  <rect class="card" x="23" y="248" width="216" height="102" rx="11"/>
-  <text x="131" y="276" class="strong">Read counts</text>
-  <text x="131" y="303" class="caption">Optional exclusion</text>
-  <text x="131" y="330" class="code">Statistics · loo</text>
-  <path class="arrow" d="M243 299h15"/><path class="tip" d="M257 294v10l8 -5Z"/>
-  <rect class="word" x="269" y="248" width="216" height="102" rx="11"/>
-  <text x="377" y="276" class="strong">Backoff chain</text>
-  <text x="377" y="303" class="caption">Finite or unbounded</text>
-  <text x="377" y="330" class="code">walk_rows · order</text>
-  <path class="arrow" d="M489 299h15"/><path class="tip" d="M503 294v10l8 -5Z"/>
-  <rect class="cls" x="515" y="248" width="216" height="102" rx="11"/>
-  <text x="623" y="276" class="strong">Within each row</text>
-  <text x="623" y="303" class="caption">Preserve backoff mass</text>
-  <text x="623" y="330" class="code">ClassRows · cls</text>
-  <path class="arrow" d="M735 299h15"/><path class="tip" d="M749 294v10l8 -5Z"/>
-  <rect class="cache" x="761" y="248" width="216" height="102" rx="11"/>
-  <text x="869" y="276" class="strong">Document cache</text>
-  <text x="869" y="303" class="caption">Predict, then update</text>
-  <text x="869" y="330" class="code">PrefixCache · cache</text>
-  <path class="arrow" d="M869 350v24H174v24 M500 374v24 M826 374v24"/>
-  <path class="tip" d="M169 393h10l-5 8Z"/>
-  <rect class="card" x="23" y="401" width="302" height="98" rx="11"/>
-  <text x="174" y="429" class="strong">Scoring</text>
-  <text x="174" y="454" class="caption">Token losses and totals</text>
-  <text x="174" y="480" class="code">score · scores · bpb · ppl</text>
-  <path class="tip" d="M495 393h10l-5 8Z"/>
-  <rect class="card" x="349" y="401" width="302" height="98" rx="11"/>
-  <text x="500" y="429" class="strong">Prediction and sampling</text>
-  <text x="500" y="454" class="caption">Full model, given a prefix</text>
-  <text x="500" y="480" class="code">next_probs · generate</text>
-  <path class="tip" d="M821 393h10l-5 8Z"/>
-  <rect class="card" x="675" y="401" width="302" height="98" rx="11"/>
-  <text x="826" y="429" class="strong">Deletion estimates</text>
-  <text x="826" y="454" class="caption">Left and right gains per split</text>
-  <text x="826" y="480" class="code">score_delete_words</text>
+  <rect x="1" y="1" width="958" height="462" rx="14" class="frame"/>
+  <text x="24" y="37" font-size="20" font-weight="700" text-anchor="start" class="ink">Two edits: when is the index rebuilt?</text>
+  <text x="936" y="36" font-size="14" font-weight="600" text-anchor="end" class="sub mono">AnyGram  /  Session</text>
+  <path d="M24 56H936" class="line"/>
+  <rect x="24" y="80" width="151" height="72" rx="9" class="base"/>
+  <text x="99.5" y="108" font-size="15" font-weight="700" text-anchor="middle" class="ink mono">fit(docs)</text>
+  <text x="99.5" y="133" font-size="13.5" font-weight="400" text-anchor="middle" class="sub">Build from tokens</text>
+  <path d="M176 116H204" class="arrow"/>
+  <path d="M211 116l-9 -5v10Z" class="tip"/>
+  <rect x="24" y="174" width="151" height="72" rx="9" class="base"/>
+  <text x="99.5" y="202" font-size="15" font-weight="700" text-anchor="middle" class="ink mono">load(path)</text>
+  <text x="99.5" y="227" font-size="13.5" font-weight="400" text-anchor="middle" class="sub">Map an existing file</text>
+  <path d="M176 210H204" class="arrow"/>
+  <path d="M211 210l-9 -5v10Z" class="tip"/>
+  <rect x="212" y="80" width="258" height="166" rx="9" class="bb"/>
+  <text x="341" y="111" font-size="18" font-weight="700" text-anchor="middle" class="bl mono">FittedState</text>
+  <text x="341" y="142" font-size="15" font-weight="400" text-anchor="middle" class="ink">Index, corpus, 84 discounts</text>
+  <text x="341" y="169" font-size="14.4" font-weight="400" text-anchor="middle" class="sub">Fitted extensions and scores</text>
+  <path d="M231 188H451" class="line"/>
+  <text x="341" y="220" font-size="15" font-weight="700" text-anchor="middle" class="bl">Ready to query or save</text>
+  <rect x="678" y="80" width="258" height="166" rx="9" class="ab"/>
+  <text x="807" y="111" font-size="18" font-weight="700" text-anchor="middle" class="am mono">PendingWords</text>
+  <text x="807" y="142" font-size="15" font-weight="400" text-anchor="middle" class="ink">New tokens and lengths</text>
+  <text x="807" y="169" font-size="14.4" font-weight="400" text-anchor="middle" class="sub">Old discounts for initialization</text>
+  <path d="M697 188H917" class="line"/>
+  <text x="807" y="220" font-size="15" font-weight="700" text-anchor="middle" class="am">Ready for another edit</text>
+  <text x="574" y="106" font-size="14.5" font-weight="600" text-anchor="middle" class="am">Corpus changed</text>
+  <path d="M480 120H661" class="arrow"/>
+  <path d="M668 120l-9 -5v10Z" class="tip"/>
+  <text x="574" y="177" font-size="14.5" font-weight="600" text-anchor="middle" class="bl">Index needed</text>
+  <path d="M668 191H487" class="arrow"/>
+  <path d="M480 191l9 -5v10Z" class="tip"/>
+  <text x="574" y="216" font-size="13.5" font-weight="400" text-anchor="middle" class="sub">Rebuild and refit</text>
+  <path d="M24 270H936" class="line"/>
+  <text x="24" y="299" font-size="16" font-weight="700" text-anchor="start" class="ink">A fitted model can use either extension or both</text>
+  <rect x="24" y="315" width="446" height="77" rx="9" class="tb"/>
+  <text x="42" y="345" font-size="15.5" font-weight="700" text-anchor="start" class="te mono">cache=True</text>
+  <text x="173" y="345" font-size="15" font-weight="600" text-anchor="start" class="te">Prefix cache · 16 parameters</text>
+  <text x="42" y="373" font-size="14" font-weight="400" text-anchor="start" class="ink">Counts restart at each document boundary.</text>
+  <rect x="490" y="315" width="446" height="77" rx="9" class="vb"/>
+  <text x="508" y="345" font-size="15.5" font-weight="700" text-anchor="start" class="vi mono">cls=True</text>
+  <text x="639" y="345" font-size="15" font-weight="600" text-anchor="start" class="vi">Word classes · 24 parameters</text>
+  <text x="508" y="373" font-size="14" font-weight="400" text-anchor="start" class="ink">Build labels and higher-order class rows on demand.</text>
+  <text x="24" y="432" font-size="14" font-weight="700" text-anchor="start" class="sub">Example</text>
+  <text x="110" y="432" font-size="15.5" font-weight="600" text-anchor="start" class="ink mono">[0, 1] → [3]   ;   [3] → [4, 5]</text>
+  <text x="936" y="432" font-size="14.5" font-weight="500" text-anchor="end" class="sub">The next save() rebuilds the index once for both edits.</text>
 </svg>

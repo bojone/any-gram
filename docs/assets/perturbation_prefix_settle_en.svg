@@ -1,0 +1,121 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="960" height="466" viewBox="0 0 960 466" role="img" aria-labelledby="title desc">
+  <title id="title">04 · How a split changes prefix counts</title>
+  <desc id="desc">Split w into a b in w x w a y b z. After the second w, the length difference stays at two. The distinct-count difference drops to zero after a and to minus one after b.</desc>
+  <style>
+    text { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "DejaVu Sans", Helvetica, Arial, sans-serif; fill: #16233b; font-variant-numeric: tabular-nums; }
+    .mono { font-family: "DejaVu Sans Mono", "SFMono-Regular", Consolas, monospace; }
+    .frame { fill: #ffffff; stroke: #d6dee9; }
+    .line { fill: none; stroke: #d6dee9; }
+    .sub { fill: #53647b; }
+    .ink { fill: #16233b; }
+    .base { fill: #f4f7fb; stroke: #d6dee9; }
+    .card { fill: #ffffff; stroke: #d6dee9; }
+    .vi { fill: #6136bd; }
+    .vb { fill: #f3efff; stroke: #d1c0ff; }
+    .vl { fill: none; stroke: #8155d7; }
+    .bl { fill: #2556a8; }
+    .bb { fill: #edf4ff; stroke: #b7d0f3; }
+    .bll { fill: none; stroke: #3b6ec5; }
+    .te { fill: #066f65; }
+    .tb { fill: #e6f8f3; stroke: #a3dfd1; }
+    .tl { fill: none; stroke: #118c7d; }
+    .am { fill: #a44c08; }
+    .ab { fill: #fff5df; stroke: #f3d298; }
+    .al { fill: none; stroke: #c4731d; }
+    .arrow { fill: none; stroke: #7187a1; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; }
+    .tip { fill: #7187a1; }
+    @media (prefers-color-scheme: dark) {
+      text, .ink { fill: #edf2fc; }
+      .frame { fill: #151c29; stroke: #354158; }
+      .line { stroke: #37475f; }
+      .sub { fill: #b5c3d9; }
+      .base { fill: #212b3d; stroke: #40516b; }
+      .card { fill: #151c29; stroke: #37475f; }
+      .vi { fill: #d2baff; }
+      .vb { fill: #31274c; stroke: #60478d; }
+      .vl { stroke: #b291ff; }
+      .bl { fill: #92c0ff; }
+      .bb { fill: #1c3554; stroke: #416186; }
+      .bll { stroke: #73a9ff; }
+      .te { fill: #80e7d6; }
+      .tb { fill: #143639; stroke: #28635b; }
+      .tl { stroke: #51cbbb; }
+      .am { fill: #ffc983; }
+      .ab { fill: #392d20; stroke: #755428; }
+      .al { stroke: #ebb368; }
+      .arrow { stroke: #90a6c0; }
+      .tip { fill: #90a6c0; }
+    }
+  </style>
+  <rect x="1" y="1" width="958" height="464" rx="14" class="frame"/>
+  <rect x="24" y="16" width="42" height="30" rx="8" class="vb"/>
+  <text x="45" y="37" font-size="16" class="vi" text-anchor="middle" font-weight="700">04</text>
+  <text x="80" y="38" font-size="20" class="ink" text-anchor="start" font-weight="700">How a split changes prefix counts</text>
+  <text x="933" y="37" font-size="17" class="sub mono" text-anchor="end" font-weight="600">w → a b</text>
+  <path d="M24 57H936" class="line" stroke-width="1.2"/>
+  <text x="24" y="84" font-size="14" class="sub" text-anchor="start" font-weight="500">Each column counts tokens strictly before the position.</text>
+  <text x="25" y="116" font-size="14" class="sub" text-anchor="start" font-weight="600">Position i</text>
+  <text x="25" y="155" font-size="14" class="sub" text-anchor="start" font-weight="600">Target token</text>
+  <text x="25" y="205" font-size="14" class="sub" text-anchor="start" font-weight="600">Earlier w count h</text>
+  <text x="25" y="245" font-size="14" class="sub" text-anchor="start" font-weight="600">Length change ΔZ</text>
+  <text x="25" y="285" font-size="14" class="sub" text-anchor="start" font-weight="600">Type change ΔU</text>
+  <text x="25" y="325" font-size="14" class="sub" text-anchor="start" font-weight="600">Target count Δc</text>
+  <text x="248" y="116" font-size="13" class="sub mono" text-anchor="middle" font-weight="500">0</text>
+  <rect x="209" y="130" width="78" height="37" rx="7" class="vb"/>
+  <text x="248" y="155" font-size="19" class="vi mono" text-anchor="middle" font-weight="700">w</text>
+  <text x="248" y="205" font-size="16" class="vi mono" text-anchor="middle" font-weight="600">0</text>
+  <text x="248" y="245" font-size="16" class="vi mono" text-anchor="middle" font-weight="600">0</text>
+  <text x="248" y="285" font-size="16" class="vi mono" text-anchor="middle" font-weight="600">0</text>
+  <text x="248" y="325" font-size="16" class="vi mono" text-anchor="middle" font-weight="600">0</text>
+  <text x="352" y="116" font-size="13" class="sub mono" text-anchor="middle" font-weight="500">1</text>
+  <rect x="313" y="130" width="78" height="37" rx="7" class="base"/>
+  <text x="352" y="155" font-size="19" class="ink mono" text-anchor="middle" font-weight="700">x</text>
+  <text x="352" y="205" font-size="16" class="ink mono" text-anchor="middle" font-weight="600">1</text>
+  <text x="352" y="245" font-size="16" class="ink mono" text-anchor="middle" font-weight="600">+1</text>
+  <text x="352" y="285" font-size="16" class="te mono" text-anchor="middle" font-weight="600">+1</text>
+  <text x="352" y="325" font-size="16" class="ink mono" text-anchor="middle" font-weight="600">0</text>
+  <text x="456" y="116" font-size="13" class="sub mono" text-anchor="middle" font-weight="500">2</text>
+  <rect x="417" y="130" width="78" height="37" rx="7" class="vb"/>
+  <text x="456" y="155" font-size="19" class="vi mono" text-anchor="middle" font-weight="700">w</text>
+  <text x="456" y="205" font-size="16" class="vi mono" text-anchor="middle" font-weight="600">1</text>
+  <text x="456" y="245" font-size="16" class="vi mono" text-anchor="middle" font-weight="600">+1</text>
+  <text x="456" y="285" font-size="16" class="vi mono" text-anchor="middle" font-weight="600">+1</text>
+  <text x="456" y="325" font-size="16" class="vi mono" text-anchor="middle" font-weight="600">−1</text>
+  <text x="560" y="116" font-size="13" class="sub mono" text-anchor="middle" font-weight="500">3</text>
+  <rect x="521" y="130" width="78" height="37" rx="7" class="ab"/>
+  <text x="560" y="155" font-size="19" class="am mono" text-anchor="middle" font-weight="700">a</text>
+  <text x="560" y="205" font-size="16" class="ink mono" text-anchor="middle" font-weight="600">2</text>
+  <text x="560" y="245" font-size="16" class="ink mono" text-anchor="middle" font-weight="600">+2</text>
+  <text x="560" y="285" font-size="16" class="te mono" text-anchor="middle" font-weight="600">+1</text>
+  <rect x="528" y="303" width="64" height="30" rx="6" class="ab"/>
+  <text x="560" y="325" font-size="16" class="am mono" text-anchor="middle" font-weight="600">+2</text>
+  <text x="664" y="116" font-size="13" class="sub mono" text-anchor="middle" font-weight="500">4</text>
+  <rect x="625" y="130" width="78" height="37" rx="7" class="base"/>
+  <text x="664" y="155" font-size="19" class="ink mono" text-anchor="middle" font-weight="700">y</text>
+  <text x="664" y="205" font-size="16" class="ink mono" text-anchor="middle" font-weight="600">2</text>
+  <text x="664" y="245" font-size="16" class="ink mono" text-anchor="middle" font-weight="600">+2</text>
+  <text x="664" y="285" font-size="16" class="te mono" text-anchor="middle" font-weight="600">0</text>
+  <text x="664" y="325" font-size="16" class="ink mono" text-anchor="middle" font-weight="600">0</text>
+  <text x="768" y="116" font-size="13" class="sub mono" text-anchor="middle" font-weight="500">5</text>
+  <rect x="729" y="130" width="78" height="37" rx="7" class="ab"/>
+  <text x="768" y="155" font-size="19" class="am mono" text-anchor="middle" font-weight="700">b</text>
+  <text x="768" y="205" font-size="16" class="ink mono" text-anchor="middle" font-weight="600">2</text>
+  <text x="768" y="245" font-size="16" class="ink mono" text-anchor="middle" font-weight="600">+2</text>
+  <text x="768" y="285" font-size="16" class="te mono" text-anchor="middle" font-weight="600">0</text>
+  <rect x="736" y="303" width="64" height="30" rx="6" class="ab"/>
+  <text x="768" y="325" font-size="16" class="am mono" text-anchor="middle" font-weight="600">+2</text>
+  <text x="872" y="116" font-size="13" class="sub mono" text-anchor="middle" font-weight="500">6</text>
+  <rect x="833" y="130" width="78" height="37" rx="7" class="base"/>
+  <text x="872" y="155" font-size="19" class="ink mono" text-anchor="middle" font-weight="700">z</text>
+  <text x="872" y="205" font-size="16" class="ink mono" text-anchor="middle" font-weight="600">2</text>
+  <text x="872" y="245" font-size="16" class="ink mono" text-anchor="middle" font-weight="600">+2</text>
+  <text x="872" y="285" font-size="16" class="te mono" text-anchor="middle" font-weight="600">−1</text>
+  <text x="872" y="325" font-size="16" class="ink mono" text-anchor="middle" font-weight="600">0</text>
+  <path d="M24 180H936 M24 258H936 M24 340H936" class="line" stroke-width="1.2"/>
+  <text x="25" y="367" font-size="14" class="sub" text-anchor="start" font-weight="600">Linear terms</text>
+  <text x="352" y="367" font-size="14" class="te mono" text-anchor="middle" font-weight="700">g₁ − u₁</text>
+  <text x="716" y="367" font-size="15" class="te mono" text-anchor="middle" font-weight="700">2(g₃ + g₄ + g₅ + g₆) − u₃ + u₆</text>
+  <rect x="24" y="386" width="912" height="61" rx="9" class="base"/>
+  <text x="480" y="410" font-size="13" class="ink" text-anchor="middle" font-weight="600">Purple: replay source positions separately. Orange: each target gains two prior occurrences.</text>
+  <text x="480" y="433" font-size="13" class="sub" text-anchor="middle" font-weight="500">ΔU falls from +1 to 0 after reading a in the original sequence, then to −1 after reading b.</text>
+</svg>

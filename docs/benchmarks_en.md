@@ -2,179 +2,282 @@
 
 # Benchmarks
 
-**any-gram 0.2.0** · All 15 models below were fitted from the tokenized training sets and saved as `ANYGRAM2`. Each vocabulary has one file shared by all orders, class settings and cache settings.
+Two questions guide the choice of query order and extensions. How long does it take to build a model for a collection of documents? Once fitted, which settings save the most bits on new text? The tables separate **one-time fitting costs** from **per-call costs**. A vocabulary pruning experiment then compares two objectives: shorter token sequences and better predictions.
 
-[Build costs](#2-building-and-scoring) · [Tokenizers and orders](#3-tokenizers-and-orders) · [Classes and cache](#word-class-learning-and-document-caching) · [Large corpora](#4-large-corpora) · [Reproduction](#5-reproduction)
+[1. Data and metrics](#1-data-and-measurement-protocol) · [2. Build and load](#2-fitting-saving-and-loading) · [3. Held-out scores](#3-query-orders-and-extensions) · [4. Perturbation](#4-batched-splits-speed-and-accuracy) · [5. Pruning](#5-bytepiece-vocabulary-pruning) · [6. Inference](#6-single-thread-prediction-and-generation) · [7. Code](#7-measuring-your-own-corpus) · [Engine comparison](distinction_en.md)
 
-## 1. Setup & Metrics
+## 1. Data and measurement protocol
 
-The public corpora mix Chinese Wikipedia, English Wikipedia and permissively licensed GitHub Python code in equal byte proportions. Each training scale has its own equally sized held-out set. SHA-256 hashes of the original UTF-8 documents show no whole-document overlap between training and evaluation.
+### 1.1 Which documents are used for fitting?
 
-| Scale | Train docs | Train bytes | Test docs | Test bytes |
+The source text combines the 20231101 Chinese and English editions of [Wikimedia Wikipedia](https://huggingface.co/datasets/wikimedia/wikipedia) with code from [CodeParrot Clean](https://huggingface.co/datasets/codeparrot/codeparrot-clean). `300M`, `900M`, and `byte100M` refer to the approximate number of UTF-8 bytes, with splits at document boundaries. Word-level tokens are BytePiece units. In the byte model each token is one byte.
+
+| Training set | Documents | UTF-8 bytes | Tokens | Vocabulary |
 | :--- | ---: | ---: | ---: | ---: |
-| 96 MB | 47,918 | 96,151,981 | 67,783 | 96,012,916 |
-| 300 MB | 172,439 | 300,005,403 | 147,121 | 300,021,065 |
-| 900 MB | 439,889 | 900,019,660 | 338,385 | 900,037,372 |
+| `300M` | 146,629 | 299,813,032 | 54,173,806 | 97,541 |
+| `900M` | 439,889 | 900,019,660 | 162,615,111 | 97,541 |
+| `byte100M` | 49,426 | 100,000,576 | 100,000,576 | 256 |
 
-- **BPB** sums the token losses $`-\log_2 P(w_i \mid w_{\lt i})`$ and divides by the original UTF-8 byte count. Lower is better. For the mixture, sum the bits and bytes across domains before dividing.
-- **B/Tok** divides original bytes by token count. Higher means a shorter sequence. For fixed segmentation, changing scoring options affects only BPB.
-- **Settings**: `m_prior=1e5`, `eps=1e-4`, `loo=-1`. Each document starts with an empty prefix. The cache sees only previously scored tokens in that document. Tables use the word model (`cache=False, cls=False`) unless specified.
+- **Word evaluation: `ev10k`.** Start with the token stream before the first round of BytePiece pruning on the `900M` mixture. Fit the `300M` language model on the first 146,629 documents and evaluate on the next 10,000 (3,476,886 tokens, 19,155,153 bytes). The split holds out documents from the language model's counts and parameter fit. The candidate vocabulary was built on the full `900M` corpus. We use the `900M` model itself for resource and timing measurements.
+- **Byte and pruning evaluations.** `byte100M` uses the first 49,426 training documents. This model and the tokenizers in Section 5 share a separate evaluation set: 6,961 Chinese documents (8,013,733 bytes), 3,685 English documents (8,000,610 bytes), and 853 code documents (8,000,113 bytes), totaling 24,014,456 bytes.
+- **Perturbation accuracy.** Section 4.2 uses a separate set of 1,500 documents, 548,351 tokens, and a vocabulary of 57,188 to allow individual refits for 48 rules.
 
-## 2. Building and scoring
+### 1.2 Reading the tables
 
-Linux x86-64, Intel Xeon Platinum 8575C, Python 3.12. Each build ran in a fresh process with 48 threads. Timing starts at `fit` and ends when `save` returns. Peak RSS includes input arrays. GB and MB are decimal. Scoring uses `unpack=True` and 32 threads.
+- **BPB** is the total number of prediction bits divided by the original byte count. Lower is better. `BPB-inf` uses `order='inf'`. Held-out evaluation uses `loo=False` and starts each document with an empty prefix. Aggregate domains by **original byte count**:
 
-| Corpus | BytePiece | Train tokens | Fit (s) | Save (s) | Total (s) | Peak (GB) | File (MB) |
-| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| 96 MB | 50k | 19,592,818 | 1.25 | 0.27 | 1.52 | 0.81 | 254.0 |
-| 96 MB | 16k | 25,195,207 | 1.14 | 0.22 | 1.36 | 1.08 | 326.3 |
-| 300 MB | 50k | 59,438,271 | 3.05 | 0.48 | 3.54 | 2.32 | 771.1 |
-| 300 MB | 16k | 75,622,521 | 3.15 | 0.64 | 3.80 | 2.92 | 988.7 |
-| 900 MB | 100k | 166,655,405 | 8.76 | 1.76 | 10.52 | 5.80 | 2,887.0 |
-| 900 MB | 16k | 238,989,596 | 9.90 | 1.89 | 11.79 | 9.22 | 3,174.3 |
-| 900 MB | 8k | 279,739,372 | 10.51 | 2.14 | 12.65 | 10.91 | 3,712.8 |
+$$
+\mathrm{BPB}_{\mathrm{all}}=\frac{\sum_d \mathcal L_d}{\sum_d B_d}=\frac{\sum_d B_d\thinspace\mathrm{BPB}_d}{\sum_d B_d}.
+$$
 
-On the same 900 MB corpus, switching from 100k to 8k increases the training stream from 167 million to 280 million tokens. Start with token count when estimating memory. `cls=False` disables class backoff at query time; every file in the table contains the class index.
+- **B/token** in the pruning table divides source bytes by token count. For the same text, higher means shorter sequences. File and memory sizes use MiB ($`2^{20}`$ bytes) or GiB ($`2^{30}`$ bytes). Peak memory is Linux `VmHWM`, the process high-water mark including input, temporary arrays, and earlier stages.
+- **Settings** are written as `(cache, cls)` with `F` for `False` and `T` for `True`. `FF` is the base, `FT` enables word classes, `TF` enables the prefix cache, and `TT` enables both. The figures use `∞` for `'inf'`.
+- **Timing** uses Linux x86-64, C++17, `-O3 -pthread`, and `OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1`. Builds and batch operations use 16 threads; inference uses one. Stages are timed separately in wall-clock time. Repetitions are specified below. Section 7 provides runnable measurement code; supply your own large corpora and token arrays.
 
-[All builds and training stream fingerprints](../benchmarks/build.csv) · [Loading and scoring throughput](distinction_en.md)
+## 2. Fitting, saving, and loading
 
-## 3. Tokenizers and orders
+### 2.1 How long does training take?
 
-We reuse fixed token streams to isolate the language model. Tokenizers are BytePiece 0.9.3 L2R, Hugging Face Tokenizers BPE and tiktoken `o200k_base`. Column headings show vocabulary sizes. Bold marks the lowest BPB in each row.
+`fit()` builds the base. The first accesses to `cache_params` and `cls_params` fit the prefix cache and word classes, respectively. Columns marked `+` show **additional time**. If `bits()` is the first call that needs an extension, its time includes fitting that extension.
 
-### 900 MB
-
-For the word model, BytePiece 100k leads at orders 1–3, 16k at orders 4–5 and 8k from order 6 onward. The right panel magnifies the differences at longer contexts.
-
-![BPB by order on 900 MB](assets/bpb_order_curves.svg)
-
-| Metric | BytePiece<br>100,000 | BytePiece<br>16,000 | BytePiece<br>8,000 | HF BPE<br>100,000 | tiktoken<br>200,019 |
+| Training set | `fit()` | + Cache | + Classes | Sum | Peak at base fit |
 | :--- | ---: | ---: | ---: | ---: | ---: |
-| B/Tok | 5.065 | 3.603 | 3.102 | 4.075 | 3.773 |
-| BPB-1 | **2.6608** | 3.1117 | 3.3695 | 3.0062 | 3.2654 |
-| BPB-2 | **2.0211** | 2.2503 | 2.4076 | 2.0980 | 2.1491 |
-| BPB-3 | **1.8051** | 1.8724 | 1.9510 | 1.8190 | 1.8269 |
-| BPB-4 | 1.7405 | **1.7303** | 1.7655 | 1.7372 | 1.7305 |
-| BPB-5 | 1.7268 | **1.6778** | 1.6886 | 1.6985 | 1.6946 |
-| BPB-6 | 1.7238 | 1.6612 | **1.6600** | 1.6851 | 1.6803 |
-| BPB-8 | 1.7212 | 1.6527 | **1.6440** | 1.6747 | 1.6708 |
-| BPB-12 | 1.7181 | 1.6481 | **1.6375** | 1.6697 | 1.6666 |
-| BPB-inf | 1.7110 | 1.6383 | **1.6262** | 1.6585 | 1.6565 |
+| `300M` | 2.47 s | 1.78 s | 5.94 s | 10.18 s | 1,193 MiB |
+| `byte100M` | 8.77 s | 7.89 s | 9.00 s | 25.67 s | 1,911 MiB |
+| `900M` | 9.51 s | 6.91 s | 18.26 s | 34.68 s | 2,949 MiB |
 
-<details>
-<summary>300 MB · BPB by order</summary>
+Each corpus used a fresh process. Construct the model object before timing, then fit the base and each extension once, in table order. Totals use unrounded measurements. For `byte100M`, the base file was saved separately before fitting extensions, outside the fitting times. Sections 2 and 6 used an Intel Xeon Platinum 8575C.
 
-| Metric | BytePiece<br>50,000 | BytePiece<br>16,000 | HF BPE<br>50,000 | tiktoken<br>200,019 |
-| :--- | ---: | ---: | ---: | ---: |
-| B/Tok | 4.509 | 3.590 | 3.781 | 3.742 |
-| BPB-1 | **2.8199** | 3.1309 | 3.1617 | 3.2900 |
-| BPB-2 | **2.1791** | 2.3087 | 2.2262 | 2.2595 |
-| BPB-3 | 1.9754 | 1.9972 | **1.9745** | 1.9940 |
-| BPB-4 | 1.9190 | **1.8958** | 1.9072 | 1.9256 |
-| BPB-5 | 1.9067 | **1.8633** | 1.8806 | 1.9024 |
-| BPB-6 | 1.9039 | **1.8541** | 1.8718 | 1.8931 |
-| BPB-8 | 1.9017 | **1.8496** | 1.8653 | 1.8873 |
-| BPB-12 | 1.8993 | **1.8466** | 1.8616 | 1.8840 |
-| BPB-inf | 1.8946 | **1.8407** | 1.8548 | 1.8776 |
+The `900M` word model has about three times as many tokens as `300M`. Fitting cost also depends on the index and working space. For example, `300M` can retain its position tables within a 256 MiB budget after fitting, while `900M` exceeds this budget. See [Implementation, Section 2.4](implementation_en.md#24-corpus-encoding-and-the-position-index).
 
-</details>
+### 2.2 How much does verification cost on the same file?
 
-<details>
-<summary>96 MB · BPB by order</summary>
+The full file includes both extensions. Time one `save()` of the full model after fitting, then load that file three times with the defaults and three times with `verify=True` in the same process. Each column reports median elapsed time from calling `load()` to obtaining a usable model. Reads follow the write, so file pages may be in the system cache.
 
-| Metric | BytePiece<br>50,000 | BytePiece<br>16,000 | HF BPE<br>50,000 | tiktoken<br>200,019 |
-| :--- | ---: | ---: | ---: | ---: |
-| B/Tok | 4.720 | 3.757 | 3.923 | 3.846 |
-| BPB-1 | **2.7123** | 2.9898 | 3.0312 | 3.1757 |
-| BPB-2 | **2.1306** | 2.2189 | 2.1587 | 2.1791 |
-| BPB-3 | 1.9719 | 1.9507 | **1.9449** | 1.9569 |
-| BPB-4 | 1.9366 | **1.8761** | 1.8960 | 1.9050 |
-| BPB-5 | 1.9315 | **1.8571** | 1.8776 | 1.8927 |
-| BPB-6 | 1.9296 | **1.8523** | 1.8732 | 1.8834 |
-| BPB-8 | 1.9280 | **1.8498** | 1.8695 | 1.8794 |
-| BPB-12 | 1.9264 | **1.8478** | 1.8668 | 1.8763 |
-| BPB-inf | 1.9238 | **1.8443** | 1.8627 | 1.8725 |
+| Corpus | Base file | Full file | Save full | Default load | Verified load |
+| :--- | ---: | ---: | ---: | ---: | ---: |
+| `300M` | 520.44 MiB | 585.62 MiB | 0.313 s | 113.7 ms | 140.3 ms |
+| `byte100M` | 812.64 MiB | 812.81 MiB | 0.412 s | 25.8 ms | 63.3 ms |
+| `900M` | 1,564.96 MiB | 1,698.52 MiB | 1.149 s | 281.6 ms | 374.4 ms |
 
-</details>
+`load()` maps large arrays, checks the file structure, and rebuilds derived tables. `verify=True` also scans the file to verify its checksum and additional index constraints. See [Implementation, Section 7](implementation_en.md#7-from-array-sizes-to-measured-bytes-per-token) for the relationship between file size and resident memory.
 
-### Word class learning and document caching
+## 3. Query orders and extensions
 
-Each row holds the tokenizer and document boundaries fixed and switches only `cls` and `cache` on one model. Values are BPB-inf on the full 900 MB held-out set. Bold marks the minimum in each column.
+For each training set, hold the base and fitted extensions fixed and switch settings on the same evaluation documents. Times cover one unbounded-order evaluation with the extensions prepared. Relative reduction is `1 - BPB / BPB_base`. The two models have different evaluation sets, so compare changes within each table.
 
-| BytePiece | Word | `cls` only | `cache` only | `cls` + `cache` |
-| :--- | ---: | ---: | ---: | ---: |
-| 100k | 1.7110 | 1.6357 | 1.3519 | 1.3106 |
-| 16k | 1.6383 | 1.6134 | 1.3037 | **1.2914** |
-| 8k | **1.6262** | **1.6108** | **1.3021** | 1.2946 |
+![Held-out BPB and changes from the base within each of the word and byte evaluations](assets/quadrant_bpb.svg)
 
-**Vocabulary rankings depend on the prediction rule.** Among these three sizes, 8k wins with words alone, classes alone or caching alone. With both enabled, 16k scores 1.2914, slightly below 8k at 1.2946.
+### 3.1 Word model: `300M` → `ev10k`
 
-![Four BPB-inf settings by domain and overall on the 100k vocabulary](assets/class_cache.svg)
-
-At 100k, classes alone reduce BPB by 4.4% relative to words alone, caching by 21.0%, and both by 23.4%. Adding classes to an already cached model reduces BPB by 2.9% for Chinese, 3.4% for English and 2.7% for code.
-
-### Online document cache
-
-With `cls=False`, each arrow shows `cache=False` → `cache=True`. All 27 combinations of three vocabulary sizes and nine orders improve, with BPB reductions of 15.8%–21.8%.
-
-| Order | BytePiece 100k | BytePiece 16k | BytePiece 8k |
+| Setting | BPB-inf ↓ | Reduction from base | Scoring time |
 | :--- | ---: | ---: | ---: |
-| 1 | 2.6608 → 2.2061 | 3.1117 → 2.5953 | 3.3695 → 2.8363 |
-| 2 | 2.0211 → 1.5901 | 2.2503 → 1.7628 | 2.4076 → 1.8840 |
-| 3 | 1.8051 → 1.4236 | 1.8724 → 1.4688 | 1.9510 → 1.5264 |
-| 4 | 1.7405 → 1.3800 | 1.7303 → 1.3760 | 1.7655 → 1.4067 |
-| 5 | 1.7268 → 1.3706 | 1.6778 → 1.3405 | 1.6886 → 1.3557 |
-| 6 | 1.7238 → 1.3684 | 1.6612 → 1.3285 | 1.6600 → 1.3355 |
-| 8 | 1.7212 → 1.3663 | 1.6527 → 1.3221 | 1.6440 → 1.3235 |
-| 12 | 1.7181 → 1.3634 | 1.6481 → 1.3184 | 1.6375 → 1.3184 |
-| inf | 1.7110 → 1.3519 | 1.6383 → 1.3037 | 1.6262 → 1.3021 |
+| Base `FF` | 1.781280 | — | 0.0638 s |
+| Word classes `FT` | 1.662534 | 6.67% | 0.0802 s |
+| Prefix cache `TF` | 1.390145 | 21.96% | 0.0861 s |
+| Both `TT` | **1.322702** | 25.74% | 0.1114 s |
 
-The cache can help even at order 1. Class backoff needs a left neighbor, so switching `cls` has no effect at order 1. The [BPB data](../benchmarks/bpb.csv) include each domain, order and mode.
+Adding word classes to the base saves about 0.119 BPB. Adding them to a model with the prefix cache takes BPB from 1.390145 to 1.322702, a further 4.85% reduction. The two extensions work together, with overlapping gains.
 
-## 4. Large corpora
+### 3.2 Byte model: `byte100M` → three evaluation domains
 
-Both runs fit with 64 threads from memory-mapped token and document length arrays. Fitting includes class induction. Saving is timed separately.
-
-| Training set | Vocab | Train tokens | Fit (s) | Save (s) | Peak (GB) | File (GB) |
+| Setting | Overall BPB-inf ↓ | Reduction from base | Chinese | English | Code | Scoring time |
 | :--- | ---: | ---: | ---: | ---: | ---: | ---: |
-| 9.92 GB mixed | 49,895 | 2,064,022,931 | 115.19 | 79.65 | 81.44 | 28.35 |
-| 30 GB WuDao | 20,000 | 6,935,053,091 | 444.62 | 65.73 | 267.38 | 110.78 |
+| Base `FF` | 1.843796 | — | 2.051911 | 1.815870 | 1.663255 | 0.7994 s |
+| Word classes `FT` | 1.843069 | 0.04% | 2.050934 | 1.815874 | 1.662048 | 1.0082 s |
+| Prefix cache `TF` | 1.434029 | 22.22% | 1.738846 | 1.560813 | 1.001901 | 1.4289 s |
+| Both `TT` | **1.432649** | 22.30% | 1.735693 | 1.560443 | 1.001286 | 1.7046 s |
 
-### Word classes and cache
+The prefix cache helps most on code, taking BPB from 1.663255 to 1.001901, a 39.76% reduction. Word classes have a much smaller effect. Used alone, they lower overall BPB by about 0.00073 while English BPB rises slightly from 1.815870 to 1.815874. Consider both domain scores and fitting cost when choosing a setting.
 
-Each training set has its own evaluation data. Tokenizers, domains and test distributions differ across corpora; compare options within a row.
+### 3.3 Nine orders on the same model
 
-| Training set | Order | Word | `cls` only | `cache` only | `cls` + `cache` |
+Pass `order=[1, 2, 3, 4, 5, 6, 8, 12, 'inf']` to `bpb()` to obtain one column. Each distinct order gets its own scoring pass over the same fitted model. The horizontal axis spaces the selected orders equally; the right panel zooms in from order four.
+
+![Nine query orders on the 300M word model and ev10k, with a closer view from order four](assets/bpb_order_curves.svg)
+
+| Order | Base `FF` | Classes `FT` | Cache `TF` | Both `TT` | `TT` reduction from base |
 | :--- | ---: | ---: | ---: | ---: | ---: |
-| 9.92 GB mixed | 1 | 2.8657 | 2.8657 | 2.4135 | 2.4135 |
-| 9.92 GB mixed | 3 | 1.4084 | 1.3878 | 1.2046 | 1.1920 |
-| 9.92 GB mixed | 6 | 1.1820 | 1.1605 | 1.0287 | 1.0155 |
-| 9.92 GB mixed | 12 | 1.1675 | 1.1461 | 1.0162 | 1.0030 |
-| 9.92 GB mixed | inf | 1.1535 | 1.1321 | 0.9939 | 0.9808 |
-| 30 GB WuDao | 1 | 2.6883 | 2.6883 | 2.4010 | 2.4010 |
-| 30 GB WuDao | 3 | 1.7334 | 1.7291 | 1.5704 | 1.5671 |
-| 30 GB WuDao | 6 | 1.3572 | 1.3520 | 1.2386 | 1.2346 |
-| 30 GB WuDao | 12 | 1.3360 | 1.3308 | 1.2186 | 1.2146 |
-| 30 GB WuDao | inf | 1.3165 | 1.3113 | 1.1974 | 1.1934 |
+| `1` | 2.551990 | 2.551990 | 2.141730 | 2.141730 | 16.08% |
+| `2` | 1.976878 | 1.873716 | 1.567532 | 1.509743 | 23.63% |
+| `3` | 1.826692 | 1.707692 | 1.435422 | 1.367611 | 25.13% |
+| `4` | 1.796312 | 1.677491 | 1.409598 | 1.342082 | 25.29% |
+| `5` | 1.788796 | 1.670022 | 1.401532 | 1.334089 | 25.42% |
+| `6` | 1.785947 | 1.667187 | 1.397900 | 1.330479 | 25.50% |
+| `8` | 1.783612 | 1.664860 | 1.394713 | 1.327297 | 25.58% |
+| `12` | 1.782576 | 1.663827 | 1.392977 | 1.325566 | 25.64% |
+| `inf` | 1.781280 | 1.662534 | 1.390145 | 1.322702 | 25.74% |
 
-**The 9.92 GB mixture** uses the BytePiece 0.8.2 50k tokenizer. The main test takes about 8 MB per domain just before the training slices, totaling 24,014,456 bytes. Adjacent code and Wikipedia documents may share templates or topics. A supplementary set of English and code from after training totals 32,015,047 bytes. Its BPB-inf scores in column order are **1.1739, 1.1482, 0.9850 and 0.9700**. Neither test set has whole-document overlap with training.
+At order one, classes do not participate in prediction: `FF` matches `FT`, and `TF` matches `TT`. The prefix cache still tracks within-document frequencies. Moving from order six to unbounded order saves another 0.004667 BPB for the base and 0.007777 with both extensions. All four curves fall across the orders measured here. Run the same queries to check the trend on another corpus.
 
-**The 30 GB WuDao run** uses BytePiece 0.9.2 with a 20k vocabulary for a Chinese scaling test. Of the first 60,000 evaluation rows, 1,442 also occurred in training. We checked SHA-256 hashes of both raw and NFC text in file order, discarded training matches and repeated test documents, and retained the first 60,000 distinct documents (204,395,759 bytes). The same 0.2.0 word model scores 1.2786 BPB-inf on the original slice and **1.3165** on the cleaned set.
+## 4. Batched splits: speed and accuracy
 
-## 5. Reproduction
+Use large corpora for timing and a smaller corpus where individual refits are feasible for accuracy. The left panel reports these two experiments separately. Section 6 covers the single-thread inference results on the right.
 
-Use `any-gram 0.2.0` to reproduce the numbers on this page. Run the commands from the repository root. Put one tokenizer’s arrays under `DATA/SUITE/MODEL/`, for example `DATA/900m/bp_0.9.3_l2r/`:
+![300M split timings, two references for 48 rules, and 900M single-thread inference](assets/perf_perturbation_overview.svg)
 
-- `train.npz` contains `vocab_size`, a one-dimensional token ID array `train_flat` and per-document token counts `train_lens`.
-- `eval.npz` contains the same `vocab_size` and `eval_zh_flat`, `eval_zh_lens`, `eval_zh_bytes` for Chinese. Replace `zh` with `en` or `code` for the other domains. Each `bytes` field is the original byte count for that domain.
-- An optional `extra.npz` evaluates additional documents on the same model. In the CSV, `extra` denotes the supplementary 10 GB evaluation or the original WuDao slice before cleaning.
+### 4.1 How long does a batch of splits take?
 
-```bash
-pip install -U any-gram
-python benchmarks/run_bpb.py --suite 900m --data-dir DATA --out-dir RESULTS \
-    --models bp_0.9.3_l2r bp_0.9.3_small_16k bp_0.9.3_ladder_8k \
-    --threads 48 --score-threads 32 --features
-python benchmarks/build_compare_tables.py RESULTS --out-dir TABLES
+Call `delta_bits(rules, order='inf', loo=True, exact=False, ...)`. Each candidate splits a token into multiple existing tokens, independently of the other rules. Timing covers one batch call with the requested extensions already fitted. `K` counts effective splits. Large batches include candidate tokens that occur in the corpus and have a split available.
+
+| Corpus · `K` | Metric | Base `FF` | Classes `FT` | Cache `TF` | Both `TT` |
+| :--- | :--- | ---: | ---: | ---: | ---: |
+| `300M` · 60 | Time | 1.68 s | 3.24 s | 2.53 s | 4.28 s |
+|  | Peak | 1,202 MiB | 1,201 MiB | 1,197 MiB | 1,197 MiB |
+| `300M` · 94,993 | Time | 7.34 s | 13.86 s | 14.23 s | 20.87 s |
+|  | Peak | 1,389 MiB | 1,861 MiB | 1,536 MiB | 2,018 MiB |
+| `900M` · 96,890 | Time | 27.48 s | — | — | — |
+|  | Peak | 4,479 MiB | — | — | — |
+
+Both `300M` batches share a corpus scan across rules. Only the 60-rule batch satisfies the sparse-buffer condition of at least 4,096 explicit states and $`24K\lt V`$. With the base alone, about 1,583 times as many candidates took about 4.4 times as long. Each `VmHWM` includes earlier fitting in that run. Dashes denote missing measurements. Mixing in merges can change the path for the entire batch; see the [dispatch table](perturbation_en.md#14-how-is-the-algorithm-chosen-for-a-batch).
+
+### 4.2 Fast estimates against two references
+
+Score the same 48 split rules on 1,500 documents with `order='inf', loo=True`. Compare each fast estimate $`\widehat\Delta`$ with two rescored results. The fixed-parameter control also holds class labels and selected higher-order class rows fixed. The refit reference uses `exact=True`, refitting the active modules and rebuilding class structure when applicable.
+
+**Error denominator.** For rule $`r`$ with $`m_r`$ occurrences, compute $`\vert\widehat\Delta_r-\Delta_r\vert/m_r`$ in bits per occurrence (bit/occ). MAE and MedAE are the arithmetic mean and median over the 48 rules. Pearson and Spearman measure linear and rank correlation of the **total bit deltas**. Agreement counts matching decisions when a split is selected for $`\Delta\lt0`$.
+
+| Setting | Reference | MAE | MedAE | Pearson | Spearman | Agreement |
+| :--- | :--- | ---: | ---: | ---: | ---: | ---: |
+| Base | Fixed | 0.388 | 0.145 | 0.9755 | 0.9363 | 43 / 48 |
+| Base | Refit | 0.393 | 0.146 | 0.9740 | 0.9345 | 43 / 48 |
+| Prefix cache | Fixed | 0.462 | 0.187 | 0.9772 | 0.9421 | 42 / 48 |
+| Prefix cache | Refit | 0.540 | 0.224 | 0.9739 | 0.9295 | 42 / 48 |
+| Word classes | Fixed | 1.099 | 0.642 | 0.9814 | 0.9313 | 46 / 48 |
+| Word classes | Refit | 189.417 | 113.839 | 0.0873 | 0.2080 | 28 / 48 |
+| Cache and classes | Fixed | 0.663 | 0.461 | 0.9938 | 0.9706 | 48 / 48 |
+| Cache and classes | Refit | 107.832 | 68.137 | 0.0888 | 0.1824 | 23 / 48 |
+
+For these rules with both extensions enabled, agreement is 100% against the fixed control and 47.9% against refits. The mean absolute difference between the two references themselves is 107.607 bit/occ. For vocabulary pruning, consider refit decisions alongside the final held-out score.
+
+[Per-rule data (CSV)](assets/perturbation_48.csv) · [Rule selection, controls and calculation](perturbation_en.md#9-fast-estimates-versus-refits)
+
+## 5. BytePiece vocabulary pruning
+
+If the prefix cache helps prune a vocabulary, must it also be enabled at evaluation time? The **pruning setting** and the **evaluation setting** can be chosen independently. This experiment prunes four times on the same mixed corpus, then evaluates each result four ways.
+
+1. **Prune.** Training text totals 24,002,736 bytes and the target vocabulary cap is 16,000. All four runs start with 28,202 entries and use two pruning rounds, choosing splits from perturbation estimates under the specified setting. Timing covers pruning, with evaluation measured separately.
+2. **Evaluate.** Encode the training and evaluation text with each tokenizer, fit a language model on its training stream, and measure held-out BPB-inf for all four settings. The denominator is the same 24,014,456 bytes for each tokenizer.
+
+![Rows fix the pruning setting, columns fix the evaluation setting, and green marks the lowest BPB per column](assets/pruning_quadrant_matrix.svg)
+
+| Pruning setting | Time | Final vocab | B/token | Eval `FF` | Eval `FT` | Eval `TF` | Eval `TT` |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Base `FF` | 4.995 s | 6,556 | 1.8852 | **2.0563** | 2.0358 | 1.5184 | 1.5106 |
+| Word classes `FT` | 7.370 s | 15,985 | 3.4371 | 2.1435 | 2.0554 | 1.5635 | 1.5234 |
+| Prefix cache `TF` | 7.900 s | 11,206 | 2.3546 | 2.0634 | **2.0315** | **1.5020** | **1.4895** |
+| Both `TT` | 10.312 s | 15,979 | 3.2241 | 2.1165 | 2.0470 | 1.5358 | 1.5037 |
+
+**Read down a column to choose a tokenizer.** For base-only deployment, the minimum in `FF` is 2.0563. With both extensions at evaluation time, the minimum in `TT` is 1.4895, from the tokenizer pruned with the prefix cache alone. That tokenizer has the lowest BPB in three of the four columns.
+
+**Read across a row to weigh costs.** Compared with base-driven pruning, cache-driven pruning shortens the evaluation stream from 12,738,428 to 10,198,745 tokens, a reduction of about 19.9%. Class-driven pruning gives a shorter sequence still (6,986,735 tokens), with a BPB of 1.5234 in `TT`. Measure sequence length and prediction cost separately when both matter.
+
+## 6. Single-thread prediction and generation
+
+One `ntp()` call returns a full vocabulary distribution. `gen()` reuses prefix state as it generates successive tokens within a call. Load each full file with `n_threads=1` and pass the first 32 tokens of the first training document as a fixed Python list. For each setting, warm up both calls, then take the median of five rounds for each metric.
+
+- `ntp()`: 200 calls per round, measuring mean microseconds (μs) per call.
+- `gen()`: 10 calls per round with seeds 0 through 9, `max_tokens=128, temperature=1.0`. Divide the 1,280 new tokens in each round by that round's elapsed seconds.
+
+| Model | Metric | Base `FF` | Classes `FT` | Cache `TF` | Both `TT` |
+| :--- | :--- | ---: | ---: | ---: | ---: |
+| `900M` | `ntp` (μs ↓) | 74.63 | 204.63 | 76.05 | 206.52 |
+|  | `gen` (tok/s ↑) | 6,145 | 2,381 | 6,582 | 2,401 |
+| `byte100M` | `ntp` (μs ↓) | 14.37 | 14.83 | 14.88 | 15.47 |
+|  | `gen` (tok/s ↑) | 184,754 | 146,390 | 126,650 | 107,555 |
+
+The same 32-token length covers different amounts of raw text under different tokenizations. Different settings can also generate different continuations. For an application benchmark, use representative prefix lengths, vocabulary, and generation lengths.
+
+**How can we check predictions?** Take prefixes of length 0, 1, 2, 4, 8, 16, and 32 from each model's first document under all four settings. Sum each `ntp()` vector and compare the negative log probability of the actual next token with its entry in `bits(..., token_wise=True)`. Across 56 checks, the largest deviation of the sum from 1 was $`3.33\times10^{-16}`$ and the largest absolute cost difference was $`4.44\times10^{-15}`$ bits.
+
+## 7. Measuring your own corpus
+
+This example needs only NumPy and any-gram. Suppose IDs 0, 1, 2, and 3 represent `a`, `b`, `c`, and `ab`. The test document `[3, 2, 3, 0]` encodes `abcaba`: four tokens in six bytes. Splitting `[3] → [0, 1]` preserves the text. Expect four BPB curves of nine values each, timings for one rule and two loading modes, and four sets of inference measurements.
+
+```python
+from pathlib import Path
+from statistics import median
+from tempfile import TemporaryDirectory
+from time import perf_counter
+
+import numpy as np
+from any_gram import AnyGram
+
+
+def peak_mib():
+    status = Path('/proc/self/status')
+    if status.exists():
+        for line in status.read_text().splitlines():
+            if line.startswith('VmHWM:'):
+                return int(line.split()[1]) / 1024
+    return None
+
+
+def inference(lm, prefix, cache, cls):
+    options = dict(cache=cache, cls=cls)
+    lm.ntp(prefix, **options)
+    lm.gen(prefix, max_tokens=128, seed=42, **options)
+    latency, throughput = [], []
+    for _ in range(5):
+        t = perf_counter()
+        for i in range(200):
+            lm.ntp(prefix, **options)
+        latency.append(1e6 * (perf_counter() - t) / 200)
+        t = perf_counter()
+        count = sum(len(lm.gen(prefix, max_tokens=128, seed=i, **options))
+                    for i in range(10))
+        throughput.append(count / (perf_counter() - t))
+    return median(latency), median(throughput)
+
+
+def bench(train, test, n_bytes, vocab, rules, prefix, threads=2):
+    orders = [1, 2, 3, 4, 5, 6, 8, 12, 'inf']
+    modes = [(False, False), (False, True), (True, False), (True, True)]
+    with TemporaryDirectory() as folder:
+        path = Path(folder) / 'model.agm'
+        with AnyGram(n_threads=threads) as lm:
+            t = perf_counter()
+            lm.fit(train, vocab_size=vocab)
+            print('fit (s), peak (MiB):', perf_counter() - t, peak_mib())
+            for attr in ('cache_params', 'cls_params'):
+                t = perf_counter()
+                getattr(lm, attr)
+                print(attr, '(s):', perf_counter() - t)
+            t = perf_counter()
+            lm.save(path, cache=True, cls=True)
+            print('save (s), file (B):', perf_counter() - t, path.stat().st_size)
+            for cache, cls in modes:
+                curve = lm.bpb(test, n_bytes, order=orders, cache=cache, cls=cls)
+                print(cache, cls, 'BPB:', curve.round(6))
+            expected = lm.bits(test, cache=True, cls=True)
+            t = perf_counter()
+            deltas = lm.delta_bits(rules, loo=True, exact=False)
+            print('delta_bits (s), rules:', perf_counter() - t, len(deltas))
+
+        for verify in (False, True):
+            times = []
+            for _ in range(3):
+                t = perf_counter()
+                with AnyGram.load(path, n_threads=threads, verify=verify) as lm:
+                    times.append(1000 * (perf_counter() - t))
+            print('verify:', verify, 'load (ms):', median(times))
+        with AnyGram.load(path, n_threads=1) as lm:
+            actual = lm.bits(test, cache=True, cls=True)
+            np.testing.assert_allclose(actual, expected, rtol=1e-12, atol=1e-10)
+            for cache, cls in modes:
+                us, tps = inference(lm, prefix, cache, cls)
+                print(cache, cls, 'ntp (us), gen (tok/s):', us, tps)
+
+
+train = [[3, 2, 0, 1] * 8, [0, 1, 2, 3], [3, 2, 3]]
+test = [[3, 2, 3, 0]]
+bench(train, test, 6, 4, [([3], [0, 1])], train[0])
 ```
 
-`--features` measures all four scoring modes at each order. Omit it for words alone. Large training sets can use the `train.bin` and `train.json` layout in [the script](../benchmarks/run_bpb.py). The table builder validates package version, file format, document and byte totals per domain and mixed BPB before exporting [build.csv](../benchmarks/build.csv) and [bpb.csv](../benchmarks/bpb.csv).
+**Read the output.** On this tiny corpus the base scores about 1.288483 BPB at order one, rises to 1.495222 at order two, and falls to 1.258713 at order four. Compare this with Section 3.3 to see how the relationship between order and held-out BPB varies with the corpus.
+
+For a full measurement:
+
+1. Replace `train` and `test` with your own training and evaluation documents, either as document lists or as pairs of contiguous `uint32` arrays `(flat, lengths)`. Count `n_bytes` on the original evaluation text. Choose a representative token sequence for `prefix`. See the [Guide](guide_en.md) for input formats.
+2. Set `threads` to the desired parallelism. Let the shared library compile before launching fresh processes for each `VmHWM` measurement. Timing in this example starts after model construction. `peak_mib()` returns `None` when `/proc/self/status` is unavailable.
+3. The `delta_bits()` example measures the base. To compare other settings, pass the desired `cache` and `cls` flags, fit the required extensions first, and benchmark each batch in a fresh process. Use the [included per-rule data](assets/perturbation_48.csv) to recalculate Section 4.2.

@@ -1,0 +1,97 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="860" height="330" viewBox="0 0 860 330" role="img" aria-labelledby="title desc">
+  <title id="title">BytePiece 24 MB end-to-end pruning cross-evaluation matrix</title>
+  <desc id="desc">4x4 cross-evaluation BPB-inf matrix for BytePiece 24 MB pruning (V_max=16,000, 16 threads) with final vocabulary sizes and total pruning times. Column bests: 2.0563, 2.0315, 1.5020, 1.4895.</desc>
+  <style>
+    text { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "DejaVu Sans", Helvetica, Arial, sans-serif; font-variant-numeric: tabular-nums; fill: #26374e; }
+    .mono { font-family: "DejaVu Sans Mono", "SFMono-Regular", Consolas, monospace; }
+    .paper { fill: #fafbfe; stroke: #dfe4ef; }
+    .row-alt { fill: #f1f5fb; }
+    .line { fill: none; stroke: #dce2ee; }
+    .ink { fill: #16233b; }
+    .sub { fill: #556881; }
+    .hdr { font-size: 12.5px; font-weight: 700; fill: #3f536e; }
+    .best-cell { fill: #e3f6f1; stroke: #90d5c5; }
+    .best-txt { fill: #066f65; }
+    .vi { fill: #6136bd; }
+    .am { fill: #a44c08; }
+    .bar-v { fill: #6946b6; }
+    .bar-t { fill: #d07818; }
+    @media (prefers-color-scheme: dark) {
+      text, .ink { fill: #e6eefa; }
+      .paper { fill: #171c27; stroke: #333c51; }
+      .row-alt { fill: #20293b; }
+      .line { stroke: #394257; }
+      .sub, .hdr { fill: #b5c3d9; }
+      .best-cell { fill: #143639; stroke: #2b7368; }
+      .best-txt { fill: #7be5d4; }
+      .vi { fill: #cbb5ff; }
+      .am { fill: #ffc478; }
+      .bar-v { fill: #9c82e8; }
+      .bar-t { fill: #e59c4a; }
+    }
+  </style>
+  <rect class="paper" x=".5" y=".5" width="859" height="329" rx="12"/>
+  <text x="24" y="33" font-size="16.5" font-weight="700" class="ink">BytePiece 24 MB  ·  Pruning and evaluation</text>
+  <text x="836" y="32" font-size="12" text-anchor="end" class="sub">V_max = 16,000  ·  24 MB held out  ·  16 threads</text>
+  <path class="line" d="M24 48H836 M24 92H836 M518 60V288"/>
+
+  <text x="26" y="77" class="hdr">Pruning driver</text>
+  <text x="196" y="69" text-anchor="middle" class="hdr">Eval base</text>
+  <text x="196" y="84" text-anchor="middle" font-size="11" class="sub">(F, F) ↓</text>
+  <text x="286" y="69" text-anchor="middle" class="hdr">Eval +cls</text>
+  <text x="286" y="84" text-anchor="middle" font-size="11" class="sub">(F, T) ↓</text>
+  <text x="376" y="69" text-anchor="middle" class="hdr">Eval +cache</text>
+  <text x="376" y="84" text-anchor="middle" font-size="11" class="sub">(T, F) ↓</text>
+  <text x="466" y="69" text-anchor="middle" class="hdr">Eval +both</text>
+  <text x="466" y="84" text-anchor="middle" font-size="11" class="sub">(T, T) ↓</text>
+  <text x="532" y="77" class="hdr">Final V (≤16k)</text>
+  <text x="696" y="77" class="hdr">Pruning time</text>
+
+  <text x="26" y="127" font-size="13.5" font-weight="700" class="ink">Base (F,F)</text>
+  <rect x="157" y="108" width="78" height="28" rx="6" class="best-cell"/>
+  <text x="196" y="127" font-size="13.5" font-weight="700" text-anchor="middle" class="best-txt mono">2.0563</text>
+  <text x="286" y="127" font-size="13.5" font-weight="400" text-anchor="middle" class="ink mono">2.0358</text>
+  <text x="376" y="127" font-size="13.5" font-weight="400" text-anchor="middle" class="ink mono">1.5184</text>
+  <text x="466" y="127" font-size="13.5" font-weight="400" text-anchor="middle" class="ink mono">1.5106</text>
+  <rect x="532" y="116" width="38.5" height="12" rx="3" class="bar-v"/>
+  <text x="576.5" y="126.5" font-size="12" font-weight="600" class="vi mono">6,556</text>
+  <rect x="696" y="116" width="34.4" height="12" rx="3" class="bar-t"/>
+  <text x="736.4" y="126.5" font-size="12" font-weight="600" class="am mono">4.995 s</text>
+  <rect x="16" y="146" width="828" height="44" rx="7" class="row-alt"/>
+  <text x="26" y="173" font-size="13.5" font-weight="700" class="ink">+ cls (F,T)</text>
+  <text x="196" y="173" font-size="13.5" font-weight="400" text-anchor="middle" class="ink mono">2.1435</text>
+  <text x="286" y="173" font-size="13.5" font-weight="400" text-anchor="middle" class="ink mono">2.0554</text>
+  <text x="376" y="173" font-size="13.5" font-weight="400" text-anchor="middle" class="ink mono">1.5635</text>
+  <text x="466" y="173" font-size="13.5" font-weight="400" text-anchor="middle" class="ink mono">1.5234</text>
+  <rect x="532" y="162" width="93.9" height="12" rx="3" class="bar-v"/>
+  <text x="631.9" y="172.5" font-size="12" font-weight="600" class="vi mono">15,985</text>
+  <rect x="696" y="162" width="50.7" height="12" rx="3" class="bar-t"/>
+  <text x="752.7" y="172.5" font-size="12" font-weight="600" class="am mono">7.370 s</text>
+  <text x="26" y="219" font-size="13.5" font-weight="700" class="ink">+ cache (T,F)</text>
+  <text x="196" y="219" font-size="13.5" font-weight="400" text-anchor="middle" class="ink mono">2.0634</text>
+  <rect x="247" y="200" width="78" height="28" rx="6" class="best-cell"/>
+  <text x="286" y="219" font-size="13.5" font-weight="700" text-anchor="middle" class="best-txt mono">2.0315</text>
+  <rect x="337" y="200" width="78" height="28" rx="6" class="best-cell"/>
+  <text x="376" y="219" font-size="13.5" font-weight="700" text-anchor="middle" class="best-txt mono">1.5020</text>
+  <rect x="427" y="200" width="78" height="28" rx="6" class="best-cell"/>
+  <text x="466" y="219" font-size="13.5" font-weight="700" text-anchor="middle" class="best-txt mono">1.4895</text>
+  <rect x="532" y="208" width="65.8" height="12" rx="3" class="bar-v"/>
+  <text x="603.8" y="218.5" font-size="12" font-weight="600" class="vi mono">11,206</text>
+  <rect x="696" y="208" width="54.4" height="12" rx="3" class="bar-t"/>
+  <text x="756.4" y="218.5" font-size="12" font-weight="600" class="am mono">7.900 s</text>
+  <rect x="16" y="238" width="828" height="44" rx="7" class="row-alt"/>
+  <text x="26" y="265" font-size="13.5" font-weight="700" class="ink">+ both (T,T)</text>
+  <text x="196" y="265" font-size="13.5" font-weight="400" text-anchor="middle" class="ink mono">2.1165</text>
+  <text x="286" y="265" font-size="13.5" font-weight="400" text-anchor="middle" class="ink mono">2.0470</text>
+  <text x="376" y="265" font-size="13.5" font-weight="400" text-anchor="middle" class="ink mono">1.5358</text>
+  <text x="466" y="265" font-size="13.5" font-weight="400" text-anchor="middle" class="ink mono">1.5037</text>
+  <rect x="532" y="254" width="93.9" height="12" rx="3" class="bar-v"/>
+  <text x="631.9" y="264.5" font-size="12" font-weight="600" class="vi mono">15,979</text>
+  <rect x="696" y="254" width="71.0" height="12" rx="3" class="bar-t"/>
+  <text x="773.0" y="264.5" font-size="12" font-weight="600" class="am mono">10.312 s</text>
+
+  <path class="line" d="M24 292H836"/>
+  <rect x="24" y="303" width="12" height="12" rx="3" class="best-cell"/>
+  <text x="42" y="313.5" font-size="12" class="sub">Best BPB-∞ per evaluation column (2.0563 / 2.0315 / 1.5020 / 1.4895)</text>
+  <text x="836" y="313.5" font-size="12" text-anchor="end" class="sub mono">B/token: 1.89 / 3.44 / 2.35 / 3.22</text>
+</svg>

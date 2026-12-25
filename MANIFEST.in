@@ -1,6 +1,5 @@
-include README.md README_en.md LICENSE
-include any_gram/*.cpp
-recursive-include docs *.md *.svg
-recursive-include tests *.py *.cpp *.md
-include tools/convert_v1.py
-include benchmarks/*.py benchmarks/*.cpp benchmarks/*.csv
+include README.md README_en.md LICENSE pyproject.toml
+include any_gram/*.py any_gram/_core.cpp
+recursive-include docs *.md *.svg *.csv
+recursive-include tests *.py *.md
+global-exclude *.so *.pyd *.so.lock *.agm *.py[cod] __pycache__

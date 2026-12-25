@@ -1,17 +1,22 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 860 134" width="860" height="134" role="img" aria-labelledby="title subtitle">
-  <title id="title">any-gram</title>
-  <desc id="subtitle">Any-order Modified Kneser-Ney language models</desc>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 860 134" width="860" height="134" role="img" aria-labelledby="title desc">
+  <title id="title">any-gram 0.2.0</title>
+  <desc id="desc">Statistical language models from order one to infinity</desc>
   <style>
-    text { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; }
+    text { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "DejaVu Sans", Helvetica, Arial, sans-serif; }
+    .mono { font-family: "DejaVu Sans Mono", "SFMono-Regular", Consolas, monospace; }
     .paper { fill: #f8f7fe; stroke: #e6e1f6; }
     .name { fill: #231c3c; }
     .sub { fill: #514e6b; }
+    .pill { fill: #ede7ff; stroke: #cbbcf6; }
+    .pill-txt { fill: #5c3db5; }
     .track { stroke: #d3c8f6; }
     .ink { stroke: #6244b3; }
     @media (prefers-color-scheme: dark) {
       .paper { fill: #1b192c; stroke: #383351; }
       .name { fill: #f7f4ff; }
       .sub { fill: #c9c4df; }
+      .pill { fill: #2d244c; stroke: #5d4a96; }
+      .pill-txt { fill: #d0c0ff; }
       .track { stroke: #514677; }
       .ink { stroke: #b7a3ff; }
     }
@@ -20,11 +25,13 @@
   <rect x="34" y="34" width="66" height="66" rx="15" fill="#6041b6"/>
   <path d="M50 53h9 M50 67h21 M50 81h27" stroke="#fff" stroke-width="7" stroke-linecap="round"/>
   <circle cx="85" cy="53" r="4.5" fill="#ffca66"/>
-  <text class="name" x="122" y="65" font-size="41" font-weight="700" letter-spacing="-1.1">any-gram</text>
-  <text class="sub" x="123" y="93" font-size="17">Any-order Modified Kneser-Ney language models</text>
+  <text class="name" x="122" y="66" font-size="40" font-weight="700" letter-spacing="-1.0">any-gram</text>
+  <rect class="pill" x="346" y="40" width="64" height="26" rx="13"/>
+  <text class="pill-txt mono" x="378" y="57.5" font-size="13.5" font-weight="700" text-anchor="middle">0.2.0</text>
+  <text class="sub" x="123" y="96" font-size="15">Statistical language models from order one to infinity</text>
   <g fill="none" stroke-linecap="round">
-    <path class="track" d="M635 45h54q13 0 22 12l16 20q9 12 22 12h73 M635 89h54q13 0 22-12l16-20q9-12 22-12h73 M601 67h232" stroke-width="1.6"/>
-    <path class="ink" d="M719 67C701 40 693 36 679 36a31 31 0 0 0 0 62c14 0 22-4 40-31s26-31 40-31a31 31 0 0 1 0 62c-14 0-22-4-40-31Z" stroke-width="5"/>
+    <path class="track" d="M645 45h48q13 0 22 12l16 20q9 12 22 12h72 M645 89h48q13 0 22-12l16-20q9-12 22-12h72 M612 67h224" stroke-width="1.6"/>
+    <path class="ink" d="M724 67C706 40 698 36 684 36a31 31 0 0 0 0 62c14 0 22-4 40-31s26-31 40-31a31 31 0 0 1 0 62c-14 0-22-4-40-31Z" stroke-width="5"/>
   </g>
-  <circle cx="790" cy="67" r="6" fill="#e79e28"/>
+  <circle cx="795" cy="67" r="6" fill="#e79e28"/>
 </svg>

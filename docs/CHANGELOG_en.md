@@ -4,41 +4,13 @@
 
 ## [0.2.0]
 
-**Fit once per tokenization.** `fit()` builds the full-order word index and class statistics together. Select the order, word classes and document cache on the same model for scoring, prediction, generation and deletion estimates.
+- **Any-order language modeling.** Fit 84 discounts to the unbounded-order document-level leave-one-out loss. The same index supports any query order. `bits()` and `bpb()` can score a sequence of orders. See [Algorithm](algorithm_en.md).
+- **Document-prefix cache and word-class modeling.** `cache=True` uses earlier tokens in the current document. `cls=True` shares statistics among words with similar successors. Enable either or both, and choose which extensions to store with `save()`. See the [Guide](guide_en.md).
+- **Replacement scoring.** `delta_bits()` and `delta_bpb()` evaluate each rule independently. Negative values mean savings. Screen a batch, check a shortlist with `exact=True`, then edit the training corpus with `replace()`. See [Perturbation](perturbation_en.md).
 
-### Upgrading from 0.1.x
+**Upgrading from 0.1.3:** Refit and save from the original tokenized corpus. Choose `order` at query time, use `bits()` for total bits, and pass `loo=True` to exclude one whole-document match. See the [API reference](guide_en.md#7-api-reference) for signatures.
 
-| Change | Migration |
-| :--- | :--- |
-| Python 3.8 and later | Install or upgrade with `pip install -U any-gram`. Standard CPython builds on the same platform and architecture share a `cp38-abi3` wheel. |
-| Order is a query parameter | Replace `AnyGram(order=6).fit(docs).score(test)` with `AnyGram().fit(docs).score(test, order=6)`. Omitting the order selects unbounded context. |
-| Keyword-only constructor | For example, `AnyGram(n_threads=32, verbose=True)`. |
-| Single-file `ANYGRAM2` format | `load()` requires a complete word index, class statistics and lookup directory. Run `python tools/convert_v1.py old.agm new.agm` to rebuild from the token stream in `ANYGRAM1`. Legacy unigram-only files contain just frequencies and require refitting from the original corpus. |
-| C query options | The final argument of `ag_score_ex`, `ag_score_delete_words_ex` and `ag_sample_ex` is a bit mask: 1 for the document cache, 2 for classes and 3 for both. |
-
-### Prediction and evaluation
-
-- **Word class learning**: The model learns up to 64 classes from follower sets. `cls=True` lets similar words share evidence during backoff. Document exclusion keeps the partition and selected rows fixed and removes the votes lost with the document.
-- **Online document cache**: `cache=True` predicts before updating within each document and uses a half-count discount. Both features default to off. Either or both can be combined with `loo`.
-- **Deletion estimates**: `score_delete_words` supports all four prediction settings. Each candidate is evaluated independently. The estimated loss increment in bits is `-(left + right)`.
-
-We fit one model on 900 MB tokenized with BytePiece 100k and varied the prediction options on a separate 900 MB held-out set. Enabling both options reduced BPB-inf by **23.4%** relative to the word model.
-
-| Scoring mode | Words only | `cls` only | `cache` only | `cls` + `cache` |
-| :--- | ---: | ---: | ---: | ---: |
-| BPB-inf ↓ | 1.7110 | 1.6357 | 1.3519 | **1.3106** |
-
-<details>
-<summary>Algorithms, implementation and validation</summary>
-
-- **Class backoff**: Each distinct within-document bigram casts one vote. The model groups left neighbors by their follower distributions. When backing off to a shorter context, it uses the class of the neighbor being dropped to predict the next word. Class evidence redistributes probability within the current row, preserving the mass passed to the next layer. See [Word class learning](algorithm_en.md#8-word-class-learning-cls).
-- **Combining classes and caching**: The global model returns both the target probability and the backoff mass. The cache uses these to weight document frequencies and suffix matches. Order 1 can use document frequencies; orders 2 and above also support suffix matches and classes. See [Online document cache](algorithm_en.md#7-online-document-cache-cache).
-- **Leave-one-out and deletion estimates**: A new chapter separates gains at replacement positions from gains elsewhere and explains the approximations for local contexts, cache prefixes and fixed classes. We checked estimates and deletion decisions against 128 individual refits: the same 32 candidates from one pruning snapshot under all four settings.
-- **Reproducible benchmarks**: We remeasured 15 models on corpora ranging from 96 MB to 30 GB and verified document boundaries in training and evaluation. The main WuDao results use 60,000 documents after excluding training overlaps. Data for scoring by order, build costs, storage layout, cross-engine comparisons and deletion estimates accompany the [benchmark scripts](../benchmarks/).
-
-</details>
-
-[Usage and migration](guide_en.md) · [Deletion estimates](perturbation_en.md) · [Measurements](benchmarks_en.md) · [Test protocol](../tests/README_en.md)
+---
 
 ## [0.1.3] - 2026-12-16
 
@@ -69,7 +41,7 @@ Added flat-view fitting and deletion perturbation. Per-field index widths reduce
 
 ### Added
 - **In-memory flat view fit (`AnyGram.fit(..., compact=False)` / C API `ag_fit_trainer`)**: Fuses 32/64-byte cache-line-aligned `FlatNode` population directly into the backoff pass and immediately frees build-time arrays, skipping `tot_cs / gamma_cont` allocation and compact/`unpack()` roundtrips (~1.5 s at 32T / ~1.3 s at 64T on 300 MB); calling `save()` later still compacts in place to the standard `ANYGRAM1` format with zero format changes.
-- **General $`k \ge 2`$ token-replacement LOO perturbation engine (`AnyGram.score_delete_words(docs, splits, order=None, loo=1.0)` / C API `ag_score_delete_words`; derivations in [Deletion perturbations](perturbation_en.md))**:
+- **General $`k \ge 2`$ token-replacement LOO perturbation engine (`AnyGram.score_delete_words(docs, splits, order=None, loo=1.0)` / C API `ag_score_delete_words`; derivations in [Perturbation](https://github.com/bojone/any-gram/blob/v0.1.3/docs/algorithm_en.md))**:
   - Accepts arbitrary replacement sequences $`w \to (a_0, \dots, a_{k-1})`$ ($`k \ge 2`$) and evaluates the first-order document-level LOO $`n`$-gram NLL perturbation in a single pass—combining $`k`$-step left conditional prediction (exact finite-order raw-count top layers and overlap-conserving continuation counts) with $`(k - 1)`$-layer right backoff-bridge restoration across any query order ($`1 \le n \le \infty`$);
   - Works identically on compact and unpacked views and 32/64-bit indices; extracts shared `detect_own_corpus` (largest-first parallel first-token bucketing + neighbor-LCP `doc_leaf_from`), `Cursor::advance<Compact, LOO>`, exact bottom-up tail folding `tail_p` and shift-1 right-side upper-segment cache `Up1Slot` in `score_step` (covering `order='inf'` and `2..9`, sparsely populated via `up_lim` to eliminate repeated downstream upper walks), precomputed candidate suffix states `suf_dst`, in-place bridge cursor advance inside `del_bridge_layer` (eliminating duplicate `extend_exact` transitions), cross-step `AncCache` caching `cw / par_cs`, precomputed `pair_dst`, and bounded per-worker lazy `aux_sd` caching for high-degree ($`\ge 16`$) non-standard top nodes; reaches **96–108 MB/s (32T)** and **161–166 MB/s (64T)** on 300 MB deletion perturbation.
 
@@ -82,7 +54,7 @@ Added flat-view fitting and deletion perturbation. Per-field index widths reduce
   - **`FlatMap` sparse clear + L1 shrink & `loo_root_cs` cache**: Tracks occupied slots for $`O(L_e)`$ clears, shrinks bloated maps back to L1 size after giant documents, iterates only active tokens in `build_excl_table`, and guards unigram LOO lookups with `ex->lost_c1` + cached `loo_root_cs`; `detect_own_corpus` buckets documents by first token for parallel sorting across millions of documents;
   - **Measured throughput** (300 MB open corpus, 32 threads, `compact=False`): clean held-out `loo=1` jumps from **236 MB/s to 580 MB/s (2.46×, matching non-LOO 544 MB/s)**, `loo=0.5` jumps from **227 MB/s to 498 MB/s (2.19×)**, and in-corpus training `loo=1` reaches **218 MB/s** (1.38 s for full 300 MB LOO).
 - **Document-level LOO engine refactoring (bit-equivalent within $`2.1 \times 10^{-16}`$ max rel diff; zero public API, C ABI, or `ANYGRAM1` format changes)**:
-  - **Kahn topological aggregation on the induced suffix-link tree**: `build_excl_table` records only each position's representative state $`r_i`$ and merges counts and outgoing edges bottom-up in $`O(|T|)`$ via a Kahn queue (replacing per-position full ancestor walks), then propagates `eff_e` and `d_cstar` directly along cached local `parent[vi]` indices;
+  - **Kahn topological aggregation on the induced suffix-link tree**: `build_excl_table` records only each position's representative state $`r_i`$ and merges counts and outgoing edges bottom-up in $`O(\vert T\vert)`$ via a Kahn queue (replacing per-position full ancestor walks), then propagates `eff_e` and `d_cstar` directly along cached local `parent[vi]` indices;
   - **Unified open-addressing map & inlined first edge**: Replaces per-document `std::unordered_map` allocations with a compact `FlatMap<K>` template and inlines each `ExclNode`'s first outgoing edge (`tok0 / cnt0`);
   - **Training-stream fast path & neighbor LCPs**: Parallel slice verification detects when the queried batch matches the stored training stream, bypassing per-document searches and computing document-start uniqueness (`leaf_from`) once from lexicographically adjacent document LCPs;
   - **Shared `score_step` & many-core scaling**: Extracts `score_step<Compact, LOO>` and reduces per-ancestor exclusion lookups from 5 to 2 (with lazy backoff-cache updates); raises the internal thread cap from `64` to `256`;
@@ -98,7 +70,7 @@ Added document-level leave-one-out scoring and near-duplicate detection. Fixed r
 <summary>Full release notes</summary>
 
 ### Added
-- **Zero-retrain document-level leave-one-out (LOO) & anti-contamination scoring (`loo` parameter on `score / scores / bpb / ppl`)**: Without changing the `.agm` index or adding a single byte of storage, a unified numeric `loo` argument (default `-1.0`; negative disables LOO, `[0, 1]` sets the overlap threshold; requires a model fitted with `order >= 2` or `'inf'`) serves both in-corpus cross-validation and contamination-aware evaluation of unknown test sets (derivations in [algorithm_en.md](algorithm_en.md) Section 5):
+- **Zero-retrain document-level leave-one-out (LOO) & anti-contamination scoring (`loo` parameter on `score / scores / bpb / ppl`)**: Without changing the `.agm` index or adding a single byte of storage, a unified numeric `loo` argument (default `-1.0`; negative disables LOO, `[0, 1]` sets the overlap threshold; requires a model fitted with `order >= 2` or `'inf'`) serves both in-corpus cross-validation and contamination-aware evaluation of unknown test sets (derivations in [algorithm_en.md](https://github.com/bojone/any-gram/blob/v0.1.3/docs/algorithm_en.md)):
   - **Exact dynamic deduction engine**: Exploiting suffix-automaton `endpos` subset invariance and an exact three-way decomposition of left-continuation count $`c^\ast`$ deduction, a single $`O(L_e)`$ scan of excluded document $`e`$ dynamically deducts its raw counts, $`c^\ast`$, per-level backoff weights $`\gamma`$, and unique leaves at scoring time while preserving $`O(1)`$ telescoping interval jumps. Under fixed global discounts $`\hat{D}_k`$, per-token error versus brute-force leave-one-doc-out retraining is $`\lt 10^{-12}`$ (max `3.6e-13` across 20,000 randomized corpora / 744k document–order pairs); on the first 80 documents (21,784 tokens) of the open mixed corpus, BPB-inf differs from 80× brute-force retraining by only `3.5e-5`;
   - **Continuous threshold semantics**:
     - **`loo=1`**: Deducts iff the input matches a training document 100% (exact `SEP · d · SEP` membership, including duplicated training documents, or 100% unique-span union coverage such as verbatim excerpts)—implements exact document-level LOO **under fixed global discounts** on training sets (differing from discount-refit LOO only by $`O(L_e / N)`$, the single-document token share), and automatically becomes a no-op on clean test documents with no 100% match (`0.0000` BPB shift on clean ZH/EN);
@@ -121,7 +93,7 @@ Initial release. One Shrinkage-MKN model supports orders from 1 to infinity, `.a
 <summary>Full release notes</summary>
 
 ### Core Algorithm & Mathematical Model
-- **Strictly unified any-order Shrinkage-MKN**: One mathematical definition and one index support every order $`1 \le n \le \infty`$ (derivations in [algorithm_en.md](algorithm_en.md) Sections 1–2):
+- **Strictly unified any-order Shrinkage-MKN**: One mathematical definition and one index support every order $`1 \le n \le \infty`$ (derivations in [algorithm_en.md](https://github.com/bojone/any-gram/blob/v0.1.3/docs/algorithm_en.md)):
   - **Corpus-wide prior & empirical-Bayes shrinkage**: Pools per-order histograms weighted by effective sample size $`n_{k,2}`$ to estimate a shared global prior $`\bar{D} = (\bar{D}_1, \bar{D}_2, \bar{D}_3)`$, shrinks each order's Chen & Goodman discounts toward $`\bar{D}`$ by $`n_{k,r+1}`$, and takes the suffix minimum capped at $`\bar{D}`$, eliminating both high-order Good-Turing singleton degeneration ($`D_1 \to 1`$) and mid-to-high-order non-monotone humps without any fixed order cutoff or bucket;
   - **Fit once, query any order**: The global prior, continuation discounts, and repeat-only suffix automaton depend only on the corpus, never on $`n`$. Fitting `AnyGram(order='inf')` once answers any finite-order query via `score(docs, order=n)` bit-identically to fitting order $`n`$ separately, and converges strictly to $`\infty`$ once $`n - 1`$ exceeds the longest matched context;
   - **Strictly positive normalized distributions**: Produces valid positive probabilities at every order and context with built-in `ppl` and `bpb` (overcoming raw infini-gram's 56–59% zero-probability rate on deduplicated held-out sets).
@@ -133,9 +105,9 @@ Initial release. One Shrinkage-MKN model supports orders from 1 to infinity, `.a
 
 ### API, Benchmarks & Verification
 - **Lightweight Python API & minimal dependencies**: Pure C++17 core with `numpy` as the sole runtime dependency; exposes `AnyGram.fit` (nested sequences, 2D NumPy arrays, or zero-copy `(flat_uint32, lens_uint32)` / `memmap`), `score / scores / bpb / ppl`, exact next-token distributions (`next_probs`), autoregressive sampling (`generate` with optional empty prefix, greedy/temperature decoding, `eos_token`, and deterministic `SplitMix64` seeding), and context-manager cleanup (`with AnyGram.load(...) as lm:`).
-- **Open benchmarks & large-scale validation** (see [benchmarks_en.md](benchmarks_en.md) and [distinction_en.md](distinction_en.md)):
+- **Open benchmarks & large-scale validation** (see [benchmarks_en.md](https://github.com/bojone/any-gram/blob/v0.1.3/docs/benchmarks_en.md)):
   - **96 MB / 300 MB / 900 MB open mixed corpora**: 900 MB (100k vocab) trains and saves in **7.2 s / 6.69 GB peak RSS** (**82× / 117×** faster than KenLM-6 probing / trie-q8 and **29×** faster than official infini-gram's SA indexer) with a **2.81 GB** model and **273–303 MB/s** 32-thread throughput; BPB-6 matches KenLM-6 within 0.01%–0.11%, while $`n = \infty`$ on the same index beats KenLM-6 across all six settings (**0.25%–1.31%** lower mixed BPB, **0.8%–4.4%** lower code BPB);
   - **10 GB / 30 GB scaling**: 10 GB mixed ZH/EN/code (2.06B tokens, 64 threads) builds in **2.1 min / 118.5 GB** with a **28.4 GB** model (`1.1820 / 1.1535` BPB-6 / BPB-inf); 30 GB WuDao Chinese (6.94B tokens, 64 threads) builds in **7.6 min / 390.6 GB** with a **109.8 GB** model (`1.3247 / 1.2786` BPB-6 / BPB-inf).
-- **Test suite, bilingual docs & cross-platform wheels**: Independent pure-Python brute-force enumeration parity (`< 1e-14`), 32/64-bit and compact/`mmap`/`unpack` roundtrip checks, long-document parallel sorting, depth->512 HLD fallback, and ASan + UBSan / TSan verification; full bilingual documentation and `cibuildwheel` Linux / macOS / Windows wheels with automated PyPI publishing.
+- **Test suite, bilingual docs & cross-platform wheels**: Independent pure-Python brute-force enumeration parity ($`\lt 10^{-14}`$), 32/64-bit and compact/`mmap`/`unpack` roundtrip checks, long-document parallel sorting, depth-over-512 HLD fallback, and ASan + UBSan / TSan verification; full bilingual documentation and `cibuildwheel` Linux / macOS / Windows wheels with automated PyPI publishing.
 
 </details>
