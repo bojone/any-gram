@@ -781,6 +781,27 @@ class TestNtpGen(unittest.TestCase):
                             )
                             self.assertEqual(g1, g2)
 
+    def test_greedy_sparse_successors(self):
+        # Token 0 has many successors. Token 1 leads back to 0.
+        docs = [[0, i, 0] for i in range(1, 513)] + [[1, 0, 1, 0]] * 64
+        docs += [[600, 7, 0], [601, 9], [601, 8], [602, 0], [602, 0]]
+        with AnyGram(1).fit(docs, vocab_size=1024) as m:
+            for pref in ([], [1], [600], [601], [602], [1, 0, 1], [999]):
+                for order in (1, 2, 6, 'inf'):
+                    cur = pref.copy()
+                    for _ in range(12):
+                        cur.append(int(m.ntp(cur, order=order).argmax()))
+                    expected = cur[len(pref):]
+                    for n in (1, 2, 12):
+                        self.assertEqual(m.gen(pref, order=order, max_tokens=n, temperature=0),
+                                         expected[:n])
+
+        with AnyGram(1).fit([[700, 200], [700, 100]], vocab_size=1024) as m:
+            self.assertEqual(m.gen([], order=1, max_tokens=8, temperature=0, eos_token=700),
+                             [700])
+            self.assertEqual(m.gen([700], order=2, max_tokens=8, temperature=0, eos_token=100),
+                             [100])
+
     def test_gen_four_quadrants_and_validation(self):
         V = 64
         rng = np.random.default_rng(161)

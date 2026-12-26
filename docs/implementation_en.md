@@ -185,7 +185,7 @@ At the top layer of a finite-order query, `raw_buckets` reads the raw count buck
 2. `build_base_plan` walks the backoff chain, collecting weights by layer, pair and leaf contributions, and the final mass left for the unigram base. Word-class modeling adds the relevant class rows.
 3. `predict_next_probs` writes the dense base, adds sparse successor contributions, and mixes in `MixPlan` when requested. The output alone takes $`O(V)`$ writes, in addition to processing the prefix and visiting the chain and outgoing edges. Tiny probabilities may trigger an extra vocabulary sweep.
 
-`gen()` reuses the cursor, history, and probability buffer within one native call, computing a full distribution at each step. With `temperature=0` it chooses the maximum probability, breaking ties by smallest ID. Positive temperatures sample in proportion to $`p^{1/T}`$; for non-unit temperatures the implementation rescales by the maximum first. On reaching `eos_token`, the returned sequence includes that token.
+`gen()` reuses the cursor and probability buffer within one native call. At `temperature=0`, it chooses the most probable token and breaks ties by smallest ID. With the cache and word classes disabled, multi-step greedy generation can reuse the maximum of the unigram base. Only successors of the last token can gain extra probability from the context. For sparse rows, it suffices to compare these successors with the scaled base maximum. Dense rows still use the full distribution. Positive temperatures sample in proportion to $`p^{1/T}`$, rescaling by the maximum first for non-unit temperatures. The returned sequence includes `eos_token` if reached.
 
 ### 4.2 Shared computation in batch perturbation evaluation
 

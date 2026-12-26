@@ -15,7 +15,7 @@ python3 -B -m unittest discover -s tests -v
 python3 -B tests/check_docs.py
 ```
 
-[单元测试](test_any_gram.py)包含 8 个测试类、28 个用例，数据均在本地生成。全部通过时输出 `Ran 28 tests` 和 `OK`。脚本接受类名或 `类名.方法名`，例如单独运行 §3.1 的一阶微扰用例：
+[单元测试](test_any_gram.py)包含 8 个测试类，数据均在本地生成。全部通过时最后一行输出 `OK`。脚本接受类名或 `类名.方法名`，例如单独运行 §3.1 的一阶微扰用例：
 
 ```bash
 python3 -B tests/test_any_gram.py TestPerturbation.test_order1_closed_form_analytical_exactness
@@ -28,7 +28,7 @@ python3 -B tests/test_any_gram.py TestPerturbation.test_order1_closed_form_analy
 | 验证项目 | 测试类 | 用例数 |
 | :--- | :--- | ---: |
 | 总分、逐词分数、BPB、文档重排 | `TestScoring` | 5 |
-| 下一词概率或采样 | `TestNtpGen` | 2 |
+| 下一词概率、贪心生成与采样 | `TestNtpGen` | 3 |
 | 替换前后的代价差 | `TestPerturbation` | 7 |
 | 按需拟合、保存、加载、文件损坏 | `TestPersistence` | 4 |
 | 词类留一打分、存读与重新拟合 | `TestCls` | 2 |
@@ -94,6 +94,10 @@ with AnyGram().fit(docs, vocab_size=5) as lm:
 将 60 篇训练文档按种子 101、202、303 分别重排，用 4 个线程重新拟合。与原排列相比，基座、前缀缓存和词类参数的最大绝对差须依次小于 $`10^{-13}`$、$`10^{-12}`$ 和 $`10^{-11}`$；词类标签逐项相等。另用 10 篇文档检查四种配置的无穷阶总分，绝对差须小于 $`10^{-10}`$ 比特。重排保留每篇内部的 token 顺序和文档边界。
 
 ### 2.3 生成与采样验证
+
+**`test_greedy_sparse_successors`**
+
+在 1,024 词的词表中交替访问稀疏和稠密的后继集合，逐步对照 `ntp()` 的最大概率词。另检查概率相同时选取最小 ID，以及命中 `eos_token` 时立即停止。
 
 **`test_gen_four_quadrants_and_validation`**
 
