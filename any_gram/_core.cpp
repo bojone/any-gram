@@ -7,9 +7,9 @@
 //   [3]  L2620-3525   84-Param 4-Bin LOO-MLE Discounts, select_hash_docs, solve_box_lm<NP>, Box-Newton & ChainKernels
 //   [4]  L3526-4440   Online Document-Prefix Cache (16-Param PatriciaTrie, MixPlan, Split/Bridge)
 //   [4b] L4441-4683   Word-Class Modeling (24-Param 256->64 Hierarchical LOO-MLE)
-//   [5]  L4684-10929  ModelBase, CompactModel ([5.1]-[5.11]: ClsIndex, EdgeAccel, ExclTable, Scoring/ntp/gen, fit_cache, fit_cls, I/O, build)
-//   [6]  L10930-19660 Perturbation Foundations & Dual-Instantiated PerturbTurboEngine ([6.1]-[6.9]: 4-Quadrant & Order-1)
-//   [7]  L19661-20011 Session (std::variant<FittedState, PendingWords>) & C ABI (16 extern "C" ag_* exports)
+//   [5]  L4684-10966  ModelBase, CompactModel ([5.1]-[5.11]: ClsIndex, EdgeAccel, ExclTable, Scoring/ntp/gen, fit_cache, fit_cls, I/O, build)
+//   [6]  L10967-19697 Perturbation Foundations & Dual-Instantiated PerturbTurboEngine ([6.1]-[6.9]: 4-Quadrant & Order-1)
+//   [7]  L19698-20048 Session (std::variant<FittedState, PendingWords>) & C ABI (16 extern "C" ag_* exports)
 //
 // Core Invariant Contracts:
 //   1. Zero-Sampling, Order-Invariant Determinism: No random sampling and zero document-order dependence across
@@ -8344,6 +8344,10 @@ template <typename IdxT> struct CompactModel : ModelBase {
         }
       }
     }
+    add_base_terms(plan, order, mult, out);
+  }
+
+  void add_base_terms(const BasePlan& plan, uint32_t order, double mult, double* out) const {
     if (plan.leaf_tok < V) out[plan.leaf_tok] += mult * plan.leaf_mass;
     if (plan.p2_tok_a < V) out[plan.p2_tok_a] += mult * plan.p2_mass_a;
     if (plan.p2_tok_b < V) out[plan.p2_tok_b] += mult * plan.p2_mass_b;
@@ -8487,6 +8491,15 @@ template <typename IdxT> struct CompactModel : ModelBase {
     Cursor st = prefix_cursor(prefix, prefix_len, order, cs);
     const Statistics<false> full{*this, nullptr};
     const bool need_hist = q.cache || q.cls;
+    const bool greedy = temperature == 0.0 && !need_hist && max_tokens > 1 && V >= 256;
+    if (greedy && order == 1u) {
+      const auto w = uint32_t(std::max_element(p_emp.begin(), p_emp.end()) - p_emp.begin());
+      const size_t count = int64_t(w) == eos_token ? 1u : max_tokens;
+      std::fill_n(out_tokens, count, w);
+      return count;
+    }
+    uint32_t peak = V;
+    double left_max = 0.0;
     std::vector<uint32_t> hist;
     if (need_hist) {
       hist.reserve(prefix_len + max_tokens);
@@ -8498,13 +8511,37 @@ template <typename IdxT> struct CompactModel : ModelBase {
     SampleRng rng(seed);
     for (size_t gen = 0; gen < max_tokens; ++gen) {
       const size_t cur_len = prefix_len + gen;
-      predict_next_probs(st, need_hist ? hist.data() : nullptr, cur_len, order, cache_max_d, q.cache, q.cls, cs,
-                         q.cache ? &cfg : nullptr, base_plan, mix_plan, probs.data());
-      uint32_t next_w = 0u;
-      if (temperature == 0.0) {
-        double best = probs[0];
-        for (uint32_t w = 1; w < V; ++w) if (probs[w] > best) { best = probs[w]; next_w = w; }
+      uint32_t next_w = 0;
+      const uint32_t last = greedy && cur_len ? (gen ? out_tokens[gen - 1u] : prefix[prefix_len - 1u]) : V;
+      const IdxT root = last < V ? root_trans[last] : 0;
+      if (last < V && (!root || size_t(root) >= n_states || deg_non_sep(root) <= V / 8u)) {
+        // Only successors of the last token can gain mass above the scaled unigram base.
+        if (peak == V) {
+          peak = 0;
+          for (uint32_t w = 1; w < V; ++w) if (p1[w] > p1[peak]) { left_max = p1[peak]; peak = w; }
+        }
+        build_base_plan(st, order, nullptr, cur_len, false, base_plan);
+        const double scale = base_plan.keep_total;
+        next_w = peak;
+        double best = scale * p1[peak];
+        // Rounding may tie an earlier token with the scaled maximum.
+        if (peak && scale * left_max == best) {
+          for (uint32_t w = 0; w < peak; ++w) if (scale * p1[w] == best) { next_w = w; break; }
+        }
+        for_root_successors(last, [&](uint32_t w) { probs[w] = scale * p1[w]; });
+        add_base_terms(base_plan, order, 1.0, probs.data());
+        for_root_successors(last, [&](uint32_t w) {
+          if (probs[w] > best || (probs[w] == best && w < next_w)) { best = probs[w]; next_w = w; }
+        });
       } else {
+        predict_next_probs(st, need_hist ? hist.data() : nullptr, cur_len, order, cache_max_d, q.cache, q.cls, cs,
+                           q.cache ? &cfg : nullptr, base_plan, mix_plan, probs.data());
+        if (temperature == 0.0) {
+          double best = probs[0];
+          for (uint32_t w = 1; w < V; ++w) if (probs[w] > best) { best = probs[w]; next_w = w; }
+        }
+      }
+      if (temperature != 0.0) {
         double sum = 1.0;
         if (temperature != 1.0) {
           double pmax = 0.0;

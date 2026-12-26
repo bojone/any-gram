@@ -15,7 +15,7 @@ python3 -B -m unittest discover -s tests -v
 python3 -B tests/check_docs.py
 ```
 
-The [unit tests](test_any_gram.py) comprise 28 cases in eight classes. All test data are generated locally. A successful run ends with `Ran 28 tests` and `OK`. The script accepts a class name or `ClassName.method_name`, as in this example for the unigram perturbation case in §3.1:
+The [unit tests](test_any_gram.py) span eight classes. All test data are generated locally. A successful run ends with `OK`. The script accepts a class name or `ClassName.method_name`, as in this example for the unigram perturbation case in §3.1:
 
 ```bash
 python3 -B tests/test_any_gram.py TestPerturbation.test_order1_closed_form_analytical_exactness
@@ -28,7 +28,7 @@ The [documentation checker](check_docs.py) uses just the Python standard library
 | Coverage | Test class | Cases |
 | :--- | :--- | ---: |
 | Totals, per-token costs, BPB, or document order | `TestScoring` | 5 |
-| Next-token probabilities or sampling | `TestNtpGen` | 2 |
+| Next-token probabilities, greedy generation and sampling | `TestNtpGen` | 3 |
 | Cost differences after replacement | `TestPerturbation` | 7 |
 | On-demand fitting, saving, loading, or damaged files | `TestPersistence` | 4 |
 | Word-class leave-one-out scores, persistence, or refitting | `TestCls` | 2 |
@@ -94,6 +94,10 @@ Every document has the form `[0, 1, y]`, so the contexts `[1]` and `[0, 1]` have
 Reorder 60 training documents with seeds 101, 202, and 303, then refit with four threads. Relative to the original ordering, maximum absolute differences must be below $`10^{-13}`$, $`10^{-12}`$, and $`10^{-11}`$ for base, cache, and class parameters respectively. Labels must match element by element. On ten evaluation documents the unbounded total for each setting must differ by less than $`10^{-10}`$ bits. Reordering preserves document boundaries and the tokens within each document.
 
 ### 2.3 Generation and sampling checks
+
+**`test_greedy_sparse_successors`**
+
+Compare each greedy step with the first maximum of `ntp()` while alternating between sparse and dense successor sets in a 1,024-token vocabulary. Check that ties favor the lowest ID and generation stops at the first `eos_token`.
 
 **`test_gen_four_quadrants_and_validation`**
 
