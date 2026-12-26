@@ -15,7 +15,7 @@ python3 -B -m unittest discover -s tests -v
 python3 -B tests/check_docs.py
 ```
 
-The [unit tests](test_any_gram.py) comprise 28 cases in eight classes. All test data are generated locally. A successful run ends with `Ran 28 tests` and `OK`. The script accepts a class name or `ClassName.method_name`, as in this example for the unigram perturbation case in §3.1:
+The [unit tests](test_any_gram.py) span eight classes. All test data are generated locally. A successful run ends with `OK`. The script accepts a class name or `ClassName.method_name`, as in this example for the unigram perturbation case in §3.1:
 
 ```bash
 python3 -B tests/test_any_gram.py TestPerturbation.test_order1_closed_form_analytical_exactness
@@ -32,7 +32,7 @@ The [documentation checker](check_docs.py) uses just the Python standard library
 | Cost differences after replacement | `TestPerturbation` | 7 |
 | On-demand fitting, saving, loading, or damaged files | `TestPersistence` | 4 |
 | Word-class leave-one-out scores, persistence, or refitting | `TestCls` | 2 |
-| Argument checks, input format, or edits | `TestCoreAPI` | 4 |
+| Argument checks, input format, or edits | `TestCoreAPI` | 5 |
 | Sharing a model, threads, or child processes | `TestConcurrency` | 2 |
 | Compilation cache or C interface | `TestBindingAndCABI` | 2 |
 
@@ -215,6 +215,7 @@ Start with a valid file and vary the input to separate structural checks from ch
 | `test_version_api_surface_and_diagnostics` | Version, public names, read-only `vocab_size` and `total_tokens`, and finite `base_params` of shape `(7, 4, 3)`. |
 | `test_constructor_validation_unfitted_and_freed_errors` | Constructor arguments and the range of `n_threads`; parameter access, scoring, prediction, edits, perturbation, and saving raise `RuntimeError` before fitting and after `free()`. |
 | `test_single_vocab_empty_corpus_and_repeated_expanding_replace` | An empty corpus with explicit vocabulary yields a uniform distribution. A one-entry vocabulary costs zero bits. Successive edits grow the vocabulary from 4 to 5 to 8, with match and token counts checked. |
+| `test_pack_reused_document_buffer` | The packed tokens and lengths must match a list of independent documents when an iterator reuses a `uint32` or `int32` buffer or resizes a buffer between iterations. |
 | `test_pack_edge_cases_int32_zero_copy_loo_and_bpb` | A tuple of lists denotes two documents; a pair of 1D NumPy arrays denotes `(flat, lengths)`. `np.shares_memory` checks buffer reuse for contiguous `uint32` and nonnegative `int32` arrays. Other cases cover negative IDs, `loo` types, and `byte_lens`. |
 
 ### 5.2 Threads and processes
