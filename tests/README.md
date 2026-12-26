@@ -15,7 +15,7 @@ python3 -B -m unittest discover -s tests -v
 python3 -B tests/check_docs.py
 ```
 
-[单元测试](test_any_gram.py)包含 8 个测试类、28 个用例，数据均在本地生成。全部通过时输出 `Ran 28 tests` 和 `OK`。脚本接受类名或 `类名.方法名`，例如单独运行 §3.1 的一阶微扰用例：
+[单元测试](test_any_gram.py)包含 8 个测试类，数据均在本地生成。全部通过时最后一行输出 `OK`。脚本接受类名或 `类名.方法名`，例如单独运行 §3.1 的一阶微扰用例：
 
 ```bash
 python3 -B tests/test_any_gram.py TestPerturbation.test_order1_closed_form_analytical_exactness
@@ -32,7 +32,7 @@ python3 -B tests/test_any_gram.py TestPerturbation.test_order1_closed_form_analy
 | 替换前后的代价差 | `TestPerturbation` | 7 |
 | 按需拟合、保存、加载、文件损坏 | `TestPersistence` | 4 |
 | 词类留一打分、存读与重新拟合 | `TestCls` | 2 |
-| 参数校验、输入格式与编辑 | `TestCoreAPI` | 4 |
+| 参数校验、输入格式与编辑 | `TestCoreAPI` | 5 |
 | 共享模型、线程或子进程 | `TestConcurrency` | 2 |
 | 编译缓存和 C 接口 | `TestBindingAndCABI` | 2 |
 
@@ -215,6 +215,7 @@ $$
 | `test_version_api_surface_and_diagnostics` | 版本号、公开名称、只读的 `vocab_size` 与 `total_tokens`，以及 `base_params` 的形状 `(7, 4, 3)` 和有限性。 |
 | `test_constructor_validation_unfitted_and_freed_errors` | 构造参数与 `n_threads` 的取值范围；未拟合及 `free()` 后，访问参数、打分、预测、编辑、微扰和保存等操作应抛出 `RuntimeError`。 |
 | `test_single_vocab_empty_corpus_and_repeated_expanding_replace` | 空训练集显式指定词表时返回均匀分布；单词项词表的预测代价为零；连续替换使词表大小从 4 变为 5 再到 8，并核对命中数和 token 数。 |
+| `test_pack_reused_document_buffer` | 迭代器复用同一块 `uint32` 或 `int32` 缓冲区，或在两次迭代之间调整缓冲区长度时，打包结果和各篇长度须与独立列表一致。 |
 | `test_pack_edge_cases_int32_zero_copy_loo_and_bpb` | 两个列表组成的元组按两篇文档读取；两个一维 NumPy 数组组成的元组表示 `(flat, lengths)`。用 `np.shares_memory` 检查连续 `uint32` 和非负 `int32` 数组的复用，并检查负 ID、`loo` 类型和 `byte_lens`。 |
 
 ### 5.2 线程与进程

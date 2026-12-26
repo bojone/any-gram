@@ -146,9 +146,14 @@ def _pack(docs):
                     out[pos:pos + ln] = _ids(d, MAX_VOCAB, _UINT32_MAX)
                     pos += ln
             return out, lens
-    pieces = [_ids(doc, MAX_VOCAB, _UINT32_MAX) for doc in docs]
-    lens = np.asarray([len(p) for p in pieces], dtype=np.uint32)
-    return np.concatenate(pieces) if pieces else np.empty(0, np.uint32), lens
+    flat, lens = bytearray(), array('I')
+    for doc in docs:
+        ids = _ids(doc, MAX_VOCAB, _UINT32_MAX)
+        flat.extend(ids.view(np.uint8))
+        lens.append(len(ids))
+        # Release views before the iterator reuses or resizes its buffer.
+        del ids, doc
+    return np.frombuffer(flat, dtype=np.uint32), np.asarray(lens, dtype=np.uint32)
 
 
 def _prefix(values, vocab):
