@@ -4,6 +4,7 @@ Run directly with: python3 tests/test_any_gram.py
 Also compatible with: python3 -m unittest / pytest
 """
 
+from array import array
 import ctypes as c
 import errno
 import math
@@ -209,6 +210,32 @@ class TestCoreAPI(unittest.TestCase):
             self.assertEqual(mr.total_tokens, 11)
             b = mr.train_bits(order='inf', loo=True)
             self.assertTrue(math.isfinite(b) and b > 0.0)
+
+    def test_pack_reused_document_buffer(self):
+        docs = [[0, 1, 0], [], [0], [1, 2]]
+
+        def reused_docs(dtype):
+            buf = np.empty(3, dtype=dtype)
+            for doc in docs:
+                buf[:len(doc)] = doc
+                yield buf[:len(doc)]
+
+        def resizable_docs():
+            buf = array('I')
+            for doc in docs:
+                buf[:] = array('I', doc)
+                yield memoryview(buf)
+
+        expected, lengths = _pack(docs)
+        for name, stream in [
+            ('uint32', reused_docs(np.uint32)),
+            ('int32', reused_docs(np.int32)),
+            ('resizable', resizable_docs()),
+        ]:
+            with self.subTest(buffer=name):
+                flat, lens = _pack(stream)
+                np.testing.assert_array_equal(flat, expected)
+                np.testing.assert_array_equal(lens, lengths)
 
     def test_pack_edge_cases_int32_zero_copy_loo_and_bpb(self):
         x, lens = _pack(([1, 2, 3], [1, 2]))
