@@ -606,6 +606,28 @@ class TestScoring(unittest.TestCase):
                 np.testing.assert_allclose(p, np.exp2([-v[-1] for v in bits]), rtol=1e-12)
                 self.assertAlmostEqual(p.sum(), 1.0, places=12)
 
+    def test_prefix_cache_deep_suffix_disambiguation(self):
+        with AnyGram(1).fit([[0, 1]], vocab_size=272) as lm:
+            keep = lm.cache_params[29 + 4 * 56]
+            for n in (64, 95, 128, 256):
+                h = list(range(10, n + 10))
+                prefix = [2] + h + [4, 3] + h + [5, 2] + h
+                # Both 4 and 5 follow h; only 4 follows [2] + h.
+                short = lm.ntp(prefix, order=n + 1, cache=True)
+                expected = keep * short
+                expected[4] += 1 - keep
+                self.assertGreater(expected[4], short[4])
+                for order in (n + 2, 'inf'):
+                    p = lm.ntp(prefix, order=order, cache=True)
+                    np.testing.assert_allclose(p, expected, rtol=1e-12)
+                    docs = [prefix + [w] for w in (4, 5, 6)]
+                    bits = lm.bits(docs, order=order, cache=True, token_wise=True)
+                    np.testing.assert_allclose(np.exp2([-v[-1] for v in bits]), p[4:7], rtol=1e-12)
+                seq = list(prefix)
+                for _ in range(3):
+                    seq.append(int(lm.ntp(seq, cache=True).argmax()))
+                self.assertEqual(list(lm.gen(prefix, max_tokens=3, temperature=0, cache=True)), seq[-3:])
+
     def test_probability_distribution_normalization(self):
         V = 24
         docs = _sample_docs(seed=23, n_docs=25, vocab=V, min_len=15, max_len=45)
@@ -2316,6 +2338,7 @@ class TestNumericalStability(unittest.TestCase):
 
             base = 1.0 / 10
             history, prefix = Counter(), Counter()
+            buf = bytes(doc)
             expected = 0.0
             i = 0
             while i < len(doc):
@@ -2326,8 +2349,8 @@ class TestNumericalStability(unittest.TestCase):
                 for k in (j, j + 1):
                     # All nonempty suffix rows are pure hits. Gate once per support and octave.
                     keep, previous = 1.0, None
-                    for depth in range(1, min(64, i + k) + 1):
-                        count = history[tuple(doc[i - max(0, depth - k):i])]
+                    for depth in range(1, i + k + 1):
+                        count = history[buf[i - max(0, depth - k):i]]
                         if not count:
                             break
                         band = (depth - 1).bit_length()
@@ -2346,8 +2369,8 @@ class TestNumericalStability(unittest.TestCase):
                             local += gates[23 + ub] * (max(c - 1, 0) / (z - u) - local)
                         p = gates[ub] * base + (1 - gates[ub]) * local
                         expected -= sign * math.log2(keep * p + (1 - keep))
-                for d in range(min(64, i) + 1):
-                    history[tuple(doc[i - d:i])] += 1
+                for d in range(i + 1):
+                    history[buf[i - d:i]] += 1
                 prefix.update(dst)
                 i += len(src)
             self.assertAlmostEqual(a - b, expected, places=9, msg=(src, dst))

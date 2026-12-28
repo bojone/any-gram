@@ -419,7 +419,7 @@ $$
 
 例如，前文 `[w, x]` 中 `w` 拆为 `[a, a, b]`。再次遇到 `w`、准备预测第二个 `a` 时，展开后的前文是 `[a, a, b, x, a]`，长度 5，其中 `a` 出现 3 次，共 3 种词。$`m_x^{(j)}`$ 正好补上本次拆分已经读到的词。
 
-`cache_split_step` 先用上式和更新后的 $`b_{\mathrm{ref}}`$ 分桶调用 `cache_uni_step` 恢复一阶词频层。随后沿匹配的倍频程深度段（`[1,1], [2,2], [3,4], [5,8], [9,16], [17,32], [33,64]`，映射到 5 个后缀深度档 `1, 2, 3..4, 5..8, 9+`）在**原前缀的 Patricia 树**上近似重放后缀层。每个后缀倍频程层使用经验计数比 $`c/Z`$ 与近因门控 $`\psi_{\mathrm{rec}}`$（当后继种数 $`U \gt 1`$ 时；$`U = 1`$ 时直接取 $`\mathbf{1}[c \gt 0]`$）：
+拆分与通用替换共用 `cache_replace_step`。它先用上式和更新后的 $`b_{\mathrm{ref}}`$ 分桶调用 `cache_uni_step` 恢复一阶词频层，再在**原前缀的 Patricia 树**上近似重放后缀层。每个匹配段与倍频区间 `[1,1], [2,2], [3,4], [5,8], …` 的每个非空交集各更新一次，深度 9 及以上共享同一深度档。每个后缀倍频程层使用经验计数比 $`c/Z`$ 与近因门控 $`\psi_{\mathrm{rec}}`$（当后继种数 $`U \gt 1`$ 时；$`U = 1`$ 时直接取 $`\mathbf{1}[c \gt 0]`$）：
 
 $$
 q_{\mathrm{loc}} = \psi_{\mathrm{rec}} \thinspace \mathbf{1}[\text{hit last}] + (1 - \psi_{\mathrm{rec}}) \frac{c}{Z},
@@ -434,17 +434,17 @@ $$
 
 多个拆分块之间还可能形成新的跨块后缀。因此，前缀词频的计数公式与后缀重放的近似要分开理解。
 
-对通用替换，令 $`h`$ 为此前完成的命中数，$`s=q-p`$，把词频式中的 $`m_x-\mathbf{1}[x=w]`$ 换成 §4.1 的净重数 $`a_x`$ 即可。后缀层另用 `GenMatchHistory` 按规则维护本篇此前全部命中的反向压缩前缀树。先查询再插入当前命中，可得到原文左上文在各深度的匹配次数与最近位置。后缀深度上限为 64，对改写后上文的重放仍属近似。
+对通用替换，令 $`h`$ 为此前完成的命中数，$`s=q-p`$，把词频式中的 $`m_x-\mathbf{1}[x=w]`$ 换成 §4.1 的净重数 $`a_x`$ 即可。后缀层另用 `GenMatchHistory` 按规则维护本篇此前全部命中的反向压缩前缀树。先查询再插入当前命中，可得到原文左上文的匹配次数与最近位置。`QueryPath` 的每一段对应同一组历史位置，限制到某条规则的命中子集后，段内的位置集合仍相同。因此只需逐段保存命中统计，重放时按插入长度平移深度区间。由于沿用原文的匹配位置，对改写后上文的重放仍属近似。
 
 ### 5.3 右端窗口内的双链重放
 
-对 §4.3 的拆分，右端目标位置为 $`i=e+1+t`$，缓存生效时 $`0\le t\lt8`$。`cache_right_step` 接收更新后的全局预测 $`p_{\mathrm{glob}}`$ 与参考回退质量 $`b_{\mathrm{ref}}`$，在原篇内词频统计上按新的 $`b_{\mathrm{ref}}`$ 分桶运行 `cache_uni_step`，再将原缓存后缀路径分成三段串行重放（深度上限为 64，每层同样使用经验计数比 $`c/Z`$ 与近因门控 $`\psi_{\mathrm{rec}}`$）：
+对 §4.3 的拆分，右端目标位置为 $`i=e+1+t`$，缓存生效时 $`0\le t\lt8`$。`cache_right_step` 接收更新后的全局预测 $`p_{\mathrm{glob}}`$ 与参考回退质量 $`b_{\mathrm{ref}}`$，在原篇内词频统计上按新的 $`b_{\mathrm{ref}}`$ 分桶运行 `cache_uni_step`，再将原缓存后缀路径分成三段串行重放（每层同样使用经验计数比 $`c/Z`$ 与近因门控 $`\psi_{\mathrm{rec}}`$）：
 
 1. **短后缀**（深度 1 至 $`t`$）：沿用 `orig_path` 的原有计数，按新的 $`b_{\mathrm{ref}}`$ 分桶查后缀门控 $`\pi_{\mathrm{suf}}`$。
 2. **桥层**（深度 $`t+j`$，$`1\le j\le s`$）：将原后缀 $`a_{k-j}\cdots a_{k-1}R_t`$ 和源后缀 $`wR_t`$ 的篇内后继行合并。此处使用篇内**出现次数**：计数与总数直接相加，不同后继种数取支持集的并集大小（`union_size`），近因标记取较晚出现的 `ref_pos` 对应的后继。
 3. **长后缀**：将原深度 $`d\gt t`$ 平移至 $`d+s`$，按平移后的深度区间触发对应倍频程档位的后缀门控。
 
-通用替换则按 §4.3 对齐 $`t+p`$ 与 $`t+q`$ 两个深度：合并时包括完整目标行，只平移原深度大于 $`t+p`$ 的部分。共享尾串直接复用。缓存重放受 64 词深度限制，§4.3 的 32 词真后缀限制只用于通用分支的基座。
+通用替换则按 §4.3 对齐 $`t+p`$ 与 $`t+q`$ 两个深度：合并时包括完整目标行，只平移原深度大于 $`t+p`$ 的部分。共享尾串直接复用。缓存重放覆盖完整匹配路径。§4.3 的 32 词真后缀限制只用于通用分支的基座。
 
 **双链差值分解。** 固定词频统计，记全局输入更新前后的参考回退质量为 $`b_0,b_1`$，相应的词频层输出为 $`r_0,r_1`$。令 $`T_0,T_1`$ 分别代表原后缀路径和插入桥层的串行后缀路径。定义
 
@@ -587,9 +587,9 @@ $$
 | 后缀链记录 | `[6.8]` | `StepOutT`、`StepTraceT`、`score_step_fast_loo` |
 | 拆分块与右端桥 | `[6.5]`、`[6.8]` | `del_bridge_layer`、`del_score_step`、`del_score_restored` |
 | 通用替换的命中块与右端重放 | `[6.4]`、`[6.8]` | `GenIndex`、`GenDoc`、`gen_fold`、`gen_score_match`、`gen_score_right` |
-| 通用替换的篇内历史与带符号修正 | `[4b]`、`[6.9]` | `GenMatchHistory`、`cache_gen_match_step`、`cache_hit_gain_corr_signed` |
+| 通用替换的篇内历史与带符号修正 | `[4b]`、`[6.9]` | `GenMatchHistory`、`cache_replace_step`、`cache_hit_gain_corr_signed` |
 | 候选准备、文档扫描与线程汇总 | `[6.6]`、`[6.8]` | `LooCtx`、`prepare_candidates`、`scan_corpus`、`scan_corpus_local` |
-| 缓存的查询、重放和命中修正 | `[4b]` | `cache_uni_step`、`cache_query_only`、`cache_split_step`、`cache_right_step`、`cache_hit_gain_corr` |
+| 缓存的查询、重放和命中修正 | `[4b]` | `cache_uni_step`、`cache_query_only`、`cache_replace_step`、`cache_right_step`、`cache_hit_gain_corr` |
 | 缓存路径的区间求和 | `[6.9]` | `scan_corpus_cache`、`CacheDocCand`、`close_interval` |
 | 全局计数变化与损失结算 | `[6.7]` | `accumulate_global_adjoint`、`finalize_gains` |
 

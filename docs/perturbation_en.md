@@ -419,7 +419,7 @@ $$
 
 For example, suppose `w` splits into `[a, a, b]` and the preceding sequence is `[w, x]`. When predicting the second `a` in the next occurrence of `w`, the expanded prefix is `[a, a, b, x, a]`. Its length is five, `a` occurs three times, and there are three types. The term $`m_x^{(j)}`$ accounts for pieces already read in this split.
 
-`cache_split_step` evaluates the unigram prefix tier directly from the formula above via `cache_uni_step` at the updated $`b_{\mathrm{ref}}`$ bin. To avoid rebuilding a separate suffix trie per candidate, it replays the suffix octave bands (`[1,1], [2,2], [3,4], [5,8], [9,16], [17,32], [33,64]`, mapped to the 5 suffix depth bins `1, 2, 3..4, 5..8, 9+`) on **the original Patricia trie**. Each suffix band blends the empirical count ratio $`c/Z`$ with the recency indicator via the recency gate $`\psi_{\mathrm{rec}}`$ (for $`U \gt 1`$; deterministic $`\mathbf{1}[c \gt 0]`$ when $`U = 1`$):
+Splits and general replacements share `cache_replace_step`. It evaluates the unigram prefix tier via `cache_uni_step` at the updated $`b_{\mathrm{ref}}`$ bin and replays the suffix tiers on **the original Patricia trie**. Each nonempty intersection of a matched segment with an octave interval `[1,1], [2,2], [3,4], [5,8], …` contributes one update. Depths from 9 onward share the same parameter bin. Each suffix band blends the empirical count ratio $`c/Z`$ with the recency indicator via the recency gate $`\psi_{\mathrm{rec}}`$ (for $`U \gt 1`$; deterministic $`\mathbf{1}[c \gt 0]`$ when $`U = 1`$):
 
 $$
 q_{\mathrm{loc}} = \psi_{\mathrm{rec}} \thinspace \mathbf{1}[\text{hit last}] + (1 - \psi_{\mathrm{rec}}) \frac{c}{Z},
@@ -434,17 +434,17 @@ where $`\pi_{\mathrm{suf}}`$ is indexed by depth band, $`b_{\mathrm{ref}}`$ bin,
 
 Several splits can create new suffixes spanning multiple blocks. This is where suffix replay can differ from rebuilding, even with exact prefix unigram counts.
 
-For general replacements, let $`h`$ count earlier completed matches, set $`s=q-p`$, and replace $`m_x-\mathbf{1}[x=w]`$ in the frequency formula by the net multiplicity $`a_x`$ from §4.1. For suffix replay, `GenMatchHistory` indexes all earlier matches of each rule in the document using a compressed reverse trie. Querying before insertion gives counts and the latest position at each depth of the original left context. Depth is capped at 64 and replay of edited contexts remains approximate.
+For general replacements, let $`h`$ count earlier completed matches, set $`s=q-p`$, and replace $`m_x-\mathbf{1}[x=w]`$ in the frequency formula by the net multiplicity $`a_x`$ from §4.1. For suffix replay, `GenMatchHistory` indexes all earlier matches of each rule in the document using a compressed reverse trie. Querying before insertion gives counts and the latest position for the original left context. All depths of a `QueryPath` segment match the same set of historical positions. Restricting that set to occurrences of a rule preserves this equality. The engine records one result per segment and shifts its depth interval by the inserted length during replay. Replay remains approximate because it uses the original match positions.
 
 ### 5.3 Replay of both chains in the right-side window
 
-For a split in §4.3 the target position is $`i=e+1+t`$, with $`0\le t\lt8`$ when the cache is active. `cache_right_step` receives the updated global probability $`p_{\mathrm{glob}}`$ and anchor reference backoff $`b_{\mathrm{ref}}`$, runs `cache_uni_step` on the original unigram frequencies at the updated $`b_{\mathrm{ref}}`$ bin, and replays the cached suffix path in three serial segments (depth capped at 64, each band using the empirical count ratio $`c/Z`$ and the recency gate $`\psi_{\mathrm{rec}}`$):
+For a split in §4.3 the target position is $`i=e+1+t`$, with $`0\le t\lt8`$ when the cache is active. `cache_right_step` receives the updated global probability $`p_{\mathrm{glob}}`$ and anchor reference backoff $`b_{\mathrm{ref}}`$, runs `cache_uni_step` on the original unigram frequencies at the updated $`b_{\mathrm{ref}}`$ bin, and replays the cached suffix path in three serial segments (each band using the empirical count ratio $`c/Z`$ and the recency gate $`\psi_{\mathrm{rec}}`$):
 
 1. **Short suffixes** (depth 1 through $`t`$): reuse the original counts in `orig_path` and look up $`\pi_{\mathrm{suf}}`$ under the updated $`b_{\mathrm{ref}}`$ bin.
 2. **Bridge layers** (depth $`t+j`$, $`1\le j\le s`$): pool the document successor rows for $`a_{k-j}\cdots a_{k-1}R_t`$ and $`wR_t`$. Here the units are **occurrences in the document**: add counts and totals, compute `union_size` for the distinct successor count, and take the recency hit from the later `ref_pos`.
 3. **Long suffixes**: shift original depth $`d\gt t`$ to $`d+s`$ and evaluate octave bands at the shifted depth range.
 
-For general replacements, align depths $`t+p`$ and $`t+q`$ as in §4.3. Include the full destination row in the merge, shift only original depths greater than $`t+p`$, and reuse shared suffixes. Cache replay is limited to depth 64. The 32-token proper-suffix limit in §4.3 applies only to the base in the general branch.
+For general replacements, align depths $`t+p`$ and $`t+q`$ as in §4.3. Include the full destination row in the merge, shift only original depths greater than $`t+p`$, and reuse shared suffixes. Cache replay covers the entire matched path. The 32-token proper-suffix limit in §4.3 applies only to the base in the general branch.
 
 **Decomposition of the difference between chains.** Hold prefix unigram counts fixed. Write $`b_0,b_1`$ for anchor reference backoff masses before and after updating the global inputs, with corresponding unigram outputs $`r_0,r_1`$. Let $`T_0,T_1`$ represent the original and bridged serial suffix paths. Define
 
@@ -587,9 +587,9 @@ Batch evaluation starts at `Session::delta_bits` in [`_core.cpp`](../any_gram/_c
 | Recording the suffix chain | `[6.8]` | `StepOutT`, `StepTraceT`, `score_step_fast_loo` |
 | Split blocks and right bridges | `[6.5]`, `[6.8]` | `del_bridge_layer`, `del_score_step`, `del_score_restored` |
 | General replacements: matched blocks and right replay | `[6.4]`, `[6.8]` | `GenIndex`, `GenDoc`, `gen_fold`, `gen_score_match`, `gen_score_right` |
-| General replacements: prefix history and signed corrections | `[4b]`, `[6.9]` | `GenMatchHistory`, `cache_gen_match_step`, `cache_hit_gain_corr_signed` |
+| General replacements: prefix history and signed corrections | `[4b]`, `[6.9]` | `GenMatchHistory`, `cache_replace_step`, `cache_hit_gain_corr_signed` |
 | Candidate preparation, document scan, and worker reduction | `[6.6]`, `[6.8]` | `LooCtx`, `prepare_candidates`, `scan_corpus`, `scan_corpus_local` |
-| Cache query, replay, and hit correction | `[4b]` | `cache_uni_step`, `cache_query_only`, `cache_split_step`, `cache_right_step`, `cache_hit_gain_corr` |
+| Cache query, replay, and hit correction | `[4b]` | `cache_uni_step`, `cache_query_only`, `cache_replace_step`, `cache_right_step`, `cache_hit_gain_corr` |
 | Interval sums on the cache path | `[6.9]` | `scan_corpus_cache`, `CacheDocCand`, `close_interval` |
 | Global count effects and loss aggregation | `[6.7]` | `accumulate_global_adjoint`, `finalize_gains` |
 

@@ -35,7 +35,7 @@ The table shows counts before discounting and interpolation. Raw counts measure 
 
 **Changing the order.** Query the same any-gram index at `order=2` and `B` becomes the top layer: its counts change from `(1, 2)` to `(3, 2)`. With `order='inf'`, `AB` also uses distinct left neighbors, changing its counts from `(3, 0)` to `(1, 0)`. When comparing orders, check which rows use raw counts. See [Algorithm](algorithm_en.md).
 
-**Enabling the cache.** The trigram base sees `AB` at both positions. With `cache=True`, the model also uses token frequencies and suffix matches in the document prefix. The second prediction can use the first occurrence of `ABY`. Splitting `ABYABY` into two documents `ABY` starts each with an empty cache. Cache suffixes are limited to 64 tokens and, for finite orders, to `order - 1`. Unigrams use only within-document token frequencies for caching.
+**Enabling the cache.** The trigram base sees `AB` at both positions. With `cache=True`, the model also uses token frequencies and suffix matches in the document prefix. The second prediction can use the first occurrence of `ABY`. Splitting `ABYABY` into two documents `ABY` starts each with an empty cache. The cache uses suffixes up to `order - 1` tokens long at finite orders and all matching suffixes with observed successors at unbounded order. Unigrams use only within-document token frequencies for caching.
 
 ## 3. Checking per-token costs
 

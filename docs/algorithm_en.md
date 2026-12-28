@@ -162,7 +162,7 @@ $$
 
 Here $`P_m`$ denotes the result of starting at $`P_0`$ and applying $`m`$ continuation rows. For `reads`, $`m=1`$ and the prediction stabilizes at order three. For `reads books`, the final word occurs only at document ends, so $`m=0`$ and the prediction stabilizes at order two. An empty history uses $`P_{\mathrm{emp}}`$ at every order.
 
-This limit applies to the base model. Section 3.5 derives the product over a full interval of backoff layers. The document-prefix cache has a separate depth limit of 64 tokens for within-document suffix matches (§6).
+Section 3.5 derives the product over a full interval of backoff layers. Section 6 covers within-document suffix matches in the document-prefix cache.
 
 ## 2. Hierarchical Gated Model and One-Pass Stationary Calibration
 
@@ -572,7 +572,7 @@ $$
 \Pi_{a:b}=\left(\prod_{j=a}^{\min(b,6)}d_j\right)x^n,\qquad n=\max(0,b-\max(a,7)+1).
 $$
 
-`Discounts::product` uses a short-span table and prefix products for the head. The tail power table covers $`n\le64`$; for longer tails `std::pow` evaluates the full $`x^n`$. For example, 100 factors of $`0.99`$ give $`0.99^{100}\approx0.3660`$. Base computations in calibration, scoring, next-token prediction, and perturbation all use the actual span length. Section 6.1 gives the separate suffix match depth limit for the document-prefix cache.
+`Discounts::product` uses a short-span table and prefix products for the head. The tail power table covers $`n\le64`$; for longer tails `std::pow` evaluates the full $`x^n`$. For example, 100 factors of $`0.99`$ give $`0.99^{100}\approx0.3660`$. Base computations in calibration, scoring, next-token prediction, and perturbation all use the actual span length.
 
 **Example of interval composition.** At unbounded order with fixed absolute discount $`1/2`$, let $`p_j = P_j(\text{books})`$. From §1.2, $`p_1 = 1/6 + q_0/3`$. Lengths 2 and 3 form one non-maximal interval with $`g_v = 2`$ (`books`, `newspapers`) and combined product $`\Pi_{2:3} = 1/4`$. Length 4 is maximal with continuation counts `(2, 1)`, $`Z = 3`$, $`S_D = 1`$, $`\gamma_4 = 1/3`$, and $`R_4(\text{books}) = 1/2`$:
 
@@ -791,9 +791,15 @@ $$
 - For `order >= 2` (including `order='inf'`): $`\pi_0`$ indexes `pi0[4 × 6]` (24 gates, by `(b4, u0_bin)`), and $`\phi_0`$ indexes `phi0[5]` (5 gates, by `u0_bin - 1` whenever $`Z_0 \gt U_0`$).
 - For `order == 1`: no suffix stage runs and the incoming distribution is $`P_{\mathrm{emp}}`$ directly, so `order=1` uses 11 dedicated gates: `pi0_u1[6]` (by `u0_bin`) and `phi0_u1[5]` (by `u0_bin - 1`). In the same document-level LOO pass, `fit()` takes one projected fixed-point step (§2.5) for these 11 gates on their separate unigram LOO MAP objective.
 
-#### Stage 2: Suffix-tree prefix cache ($`1 \le d \le \min(i, 64, n - 1)`$)
+#### Stage 2: Within-document suffix matches
 
-For `order >= 2` (with depth limit $`\min(i, 64)`$ at unbounded order), a compressed Patricia trie matches suffixes of $`w_{0:i}`$ from right to left. Partition depths $`1\text{--}64`$ into 7 octave intervals $`[1, 1], [2, 2], [3, 4], [5, 8], [9, 16], [17, 32], [33, 64]`$, mapped into 5 octave depth bands `ob` (`0: 1`, `1: 2`, `2: 3..4`, `3: 5..8`, `4: 9+`, via $`\mathrm{ob} = \min(b, 4)`$). For each matched trie node covering $`[d_{\mathrm{lo}}, d_{\mathrm{hi}}]`$, emit one serial gating step for every octave interval intersecting $`[d_{\mathrm{lo}}, d_{\mathrm{hi}}]`$, ordered from short to long.
+Let $`L_i`$ be the length of the longest suffix of $`w_{0:i}`$ with a previously observed successor in this document, or zero if none exists. Unbounded queries use depths 1 through $`L_i`$; at finite order $`n`$ the last depth is $`\min(L_i,n-1)`$. Let $`c_{i,d}(y)`$ be the successor count at position $`i`$ and depth $`d`$, with $`c_{i,0}(y)`$ equal to the prefix frequency. After reading $`w_i`$, the suffix of length $`d+1`$ has a historical match exactly when $`w_i`$ previously followed the context of length $`d`$. Thus $`L_0=0`$ and
+
+$$
+L_{i+1}=\max\bigl(\lbrace 0\rbrace\cup\lbrace d+1:0\le d\le L_i,\thinspace c_{i,d}(w_i)\gt 0\rbrace\bigr).
+$$
+
+A Patricia trie groups consecutive depths with the same set of historical match positions into a single segment. The octave index $`b(d)=\lceil\log_2 d\rceil`$ partitions positive depths into $`[1,1],[2,2],[3,4],[5,8],[9,16],\ldots`$. Each nonempty intersection of a segment and an octave interval contributes one gating step, in increasing depth order. Parameters are shared by $`\mathrm{ob}=\min(b,4)`$. For example, a single segment spanning depths 9 through 100 contributes four updates, at 9–16, 17–32, 33–64, and 65–100, all with `ob=4`.
 
 Classify the node's local counts $`(Z, U)`$ into 8 bins `zu_bin`:
 

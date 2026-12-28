@@ -2,7 +2,7 @@
 
 # Benchmarks
 
-With the tokenizer and held-out set fixed, increasing the word-level training corpus from 96 MB to 900 MB reduced unbounded-order Base BPB from 1.849307 to 1.473586. Enabling the document-prefix cache on the same 900M model reduced BPB further to **1.166092** and increased scoring time for the entire set from 0.275 to 0.392 seconds.
+With the tokenizer and held-out set fixed, increasing the word-level training corpus from 96 MB to 900 MB reduced unbounded-order Base BPB from 1.849307 to 1.473585. Enabling the document-prefix cache on the same 900M model reduced BPB further to **1.166028** and increased scoring time for the entire set from 0.256 to 0.346 seconds.
 
 [1. Data and metrics](#1-data-and-metrics) · [2. Fitting and storage](#2-fitting-and-storage) · [3. Held-out scoring](#3-held-out-scoring) · [4. Perturbation](#4-batched-splits-speed-and-accuracy) · [5. Pruning](#5-bytepiece-vocabulary-pruning) · [6. Inference](#6-single-thread-prediction-and-generation) · [7. Measurement code](#7-measurement-code)
 
@@ -44,14 +44,14 @@ $$
 
 ## 2. Fitting and storage
 
-Each training set runs in a fresh process with pretokenized contiguous `uint32` arrays `(flat, lengths)`. After constructing the model, we time a single `fit()` call that builds the index and calibrates 84 base and 324 cache parameters in one leave-one-out pass. Both settings and all query orders share this fit. `VmHWM` is the process high-water mark at the end of fitting, including input and workspace. RSS is the resident process memory after releasing the input arrays.
+Each training set runs in a fresh process with pretokenized contiguous `uint32` arrays `(flat, lengths)`. After constructing the model, we time a single `fit()` call that builds the index and calibrates 84 base and 324 cache parameters in one leave-one-out pass. Both settings and all query orders share this fit. `VmHWM` is the process high-water mark at the end of fitting, including input and workspace. RSS is the resident process memory after releasing the input arrays. Timing for fitting and scoring uses 16 pinned CPUs. The memory and file measurements come from separate runs.
 
 | Training set | `fit()` (s) | VmHWM (MiB) | RSS (MiB) | Base file (MiB) | Default file (MiB) |
 | :--- | ---: | ---: | ---: | ---: | ---: |
-| 96M | 1.934 | 731 | 442 | 298.423 | 298.425 |
-| 300M | 6.241 | 2,103 | 947 | 896.915 | 896.918 |
-| 900M | 19.905 | 6,539 | 2,808 | 2,758.152 | 2,758.155 |
-| byte96M | 8.613 | 2,132 | 831 | 781.508 | 781.511 |
+| 96M | 1.687 | 731 | 442 | 298.423 | 298.425 |
+| 300M | 5.565 | 2,103 | 947 | 896.915 | 896.918 |
+| 900M | 18.115 | 6,539 | 2,808 | 2,758.152 | 2,758.155 |
+| byte96M | 7.931 | 2,132 | 831 | 781.508 | 781.511 |
 
 `save(path, cache=False)` writes a base file. After fitting, `save(path)` also stores the cache gates by default. The size difference covers 324 `float64` values, section metadata and alignment. If you plan to use the cache, the default file avoids calibrating the cache gates on first use after loading a base file. See the [Guide](guide_en.md).
 
@@ -76,16 +76,16 @@ Each row reports median time over three `bpb()` calls on the entire held-out set
 
 | Training set | Setting | Overall BPB ↓ | Reduction | Chinese | English | Code | Time (s) |
 | :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: |
-| 96M | Base | 1.849307 | — | 2.033689 | 1.806583 | 1.707331 | 0.167 |
-| 96M | Base + Cache | 1.379201 | 25.42% | 1.670307 | 1.515595 | 0.951216 | 0.254 |
-| 300M | Base | 1.664972 | — | 1.901696 | 1.668363 | 1.424453 | 0.215 |
-| 300M | Base + Cache | 1.276900 | 23.31% | 1.581796 | 1.422296 | 0.826102 | 0.303 |
-| 900M | Base | 1.473586 | — | 1.735857 | 1.556875 | 1.127587 | 0.275 |
-| 900M | Base + Cache | 1.166092 | 20.87% | 1.474130 | 1.348743 | 0.674896 | 0.392 |
-| byte96M | Base | 1.846281 | — | 2.040582 | 1.805119 | 1.692807 | 0.866 |
-| byte96M | Base + Cache | 1.417385 | 23.23% | 1.728402 | 1.541160 | 0.982076 | 1.276 |
+| 96M | Base | 1.849307 | — | 2.033689 | 1.806582 | 1.707331 | 0.148 |
+| 96M | Base + Cache | 1.379126 | 25.42% | 1.670287 | 1.515566 | 0.951042 | 0.241 |
+| 300M | Base | 1.664971 | — | 1.901695 | 1.668363 | 1.424452 | 0.191 |
+| 300M | Base + Cache | 1.276821 | 23.31% | 1.581776 | 1.422269 | 0.825911 | 0.283 |
+| 900M | Base | 1.473585 | — | 1.735857 | 1.556874 | 1.127586 | 0.256 |
+| 900M | Base + Cache | 1.166028 | 20.87% | 1.474112 | 1.348716 | 0.674749 | 0.346 |
+| byte96M | Base | 1.846270 | — | 2.040576 | 1.805112 | 1.692788 | 0.771 |
+| byte96M | Base + Cache | 1.416534 | 23.28% | 1.728213 | 1.541013 | 0.979855 | 1.203 |
 
-Overall BPB on 900M fell by 20.87%. Code showed the largest relative reduction of the three domains, from 1.127587 to 0.674896 (40.15%).
+Overall BPB on 900M fell by 20.87%. Code showed the largest relative reduction of the three domains, from 1.127586 to 0.674749 (40.16%).
 
 ### 3.2 Query order in the word-level models
 
@@ -96,16 +96,16 @@ The upper panels plot BPB by order. The lower panels show the **absolute gap** t
 | Order | 96M · Base | 96M · + Cache | 300M · Base | 300M · + Cache | 900M · Base | 900M · + Cache |
 | :--- | ---: | ---: | ---: | ---: | ---: | ---: |
 | 1 | 3.272272 | 2.736202 | 3.271413 | 2.734825 | 3.268651 | 2.734449 |
-| 2 | 2.315307 | 1.839333 | 2.271398 | 1.829786 | 2.241056 | 1.835303 |
-| 3 | 2.006166 | 1.519230 | 1.903328 | 1.473074 | 1.817434 | 1.434880 |
-| 4 | 1.910894 | 1.437021 | 1.774605 | 1.369447 | 1.650369 | 1.306520 |
-| 5 | 1.875557 | 1.409411 | 1.720075 | 1.329598 | 1.570766 | 1.250711 |
-| 6 | 1.863704 | 1.396103 | 1.697770 | 1.309510 | 1.534649 | 1.221856 |
-| 8 | 1.855598 | 1.388727 | 1.681042 | 1.295849 | 1.504364 | 1.198945 |
-| 16 | 1.851026 | 1.382085 | 1.670141 | 1.283605 | 1.483261 | 1.177645 |
-| ∞ | 1.849307 | 1.379201 | 1.664972 | 1.276900 | 1.473586 | 1.166092 |
+| 2 | 2.315307 | 1.839337 | 2.271398 | 1.829789 | 2.241056 | 1.835304 |
+| 3 | 2.006166 | 1.519246 | 1.903328 | 1.473086 | 1.817434 | 1.434889 |
+| 4 | 1.910894 | 1.437045 | 1.774605 | 1.369463 | 1.650369 | 1.306532 |
+| 5 | 1.875556 | 1.409434 | 1.720075 | 1.329612 | 1.570766 | 1.250721 |
+| 6 | 1.863704 | 1.396127 | 1.697770 | 1.309522 | 1.534649 | 1.221863 |
+| 8 | 1.855598 | 1.388753 | 1.681042 | 1.295862 | 1.504365 | 1.198951 |
+| 16 | 1.851025 | 1.382132 | 1.670141 | 1.283634 | 1.483262 | 1.177661 |
+| ∞ | 1.849307 | 1.379126 | 1.664971 | 1.276821 | 1.473585 | 1.166028 |
 
-At order one, the cache still uses token frequencies in the current document prefix through 11 dedicated gates. On 900M, moving from order 16 to unbounded order reduces BPB by a further 0.009675 for Base and 0.011553 for Base + Cache.
+At order one, the cache still uses token frequencies in the current document prefix through 11 dedicated gates. On 900M, moving from order 16 to unbounded order reduces BPB by a further 0.009676 for Base and 0.011633 for Base + Cache.
 
 ### 3.3 Byte-level comparison and timing by order
 
@@ -114,28 +114,28 @@ At order one, the cache still uses token frequencies in the current document pre
 | Order | Base | Base + Cache | Reduction |
 | :--- | ---: | ---: | ---: |
 | 1 | 6.066163 | 5.217080 | 14.00% |
-| 2 | 4.147959 | 4.025318 | 2.96% |
-| 3 | 3.216840 | 2.811691 | 12.59% |
-| 4 | 2.647226 | 2.106847 | 20.41% |
-| 5 | 2.291183 | 1.827437 | 20.24% |
-| 6 | 2.114813 | 1.656608 | 21.67% |
-| 8 | 1.964824 | 1.540420 | 21.60% |
-| 16 | 1.862141 | 1.440428 | 22.65% |
-| ∞ | 1.846281 | 1.417385 | 23.23% |
+| 2 | 4.147959 | 4.025311 | 2.96% |
+| 3 | 3.216840 | 2.811758 | 12.59% |
+| 4 | 2.647226 | 2.107052 | 20.41% |
+| 5 | 2.291182 | 1.827587 | 20.23% |
+| 6 | 2.114809 | 1.656782 | 21.66% |
+| 8 | 1.964820 | 1.540594 | 21.59% |
+| 16 | 1.862138 | 1.440915 | 22.62% |
+| ∞ | 1.846270 | 1.416534 | 23.28% |
 
 The next table gives scoring time for the full set in milliseconds, with **Base / Base + Cache** in each cell. Finite orders use a single call each; ∞ uses the same measurements as Section 3.1.
 
 | Order | 96M | 300M | 900M | byte96M |
 | :--- | ---: | ---: | ---: | ---: |
-| 1 | 9.9 / 15.3 | 8.7 / 13.6 | 8.2 / 14.9 | 20.8 / 39.3 |
-| 2 | 75.6 / 94.1 | 74.8 / 92.5 | 81.4 / 103.4 | 99.6 / 168.8 |
-| 3 | 121.3 / 165.8 | 132.8 / 170.7 | 152.6 / 190.7 | 168.4 / 308.0 |
-| 4 | 142.7 / 208.5 | 173.6 / 227.7 | 201.9 / 259.6 | 252.3 / 457.0 |
-| 5 | 158.1 / 235.3 | 194.8 / 262.0 | 234.0 / 302.4 | 351.5 / 594.2 |
-| 6 | 163.3 / 252.6 | 204.6 / 282.4 | 251.6 / 332.8 | 443.8 / 732.9 |
-| 8 | 164.4 / 259.9 | 215.7 / 298.3 | 273.9 / 357.4 | 592.1 / 950.6 |
-| 16 | 169.6 / 265.8 | 225.5 / 311.1 | 280.5 / 371.5 | 818.0 / 1,214.3 |
-| ∞ | 167.1 / 254.2 | 215.5 / 302.9 | 275.3 / 392.4 | 866.4 / 1,276.3 |
+| 1 | 6.3 / 11.2 | 6.6 / 11.4 | 6.6 / 11.4 | 18.2 / 29.3 |
+| 2 | 60.1 / 88.3 | 66.4 / 88.2 | 75.0 / 94.2 | 94.5 / 165.5 |
+| 3 | 97.7 / 145.3 | 111.1 / 154.7 | 138.5 / 174.0 | 160.5 / 303.2 |
+| 4 | 121.4 / 189.2 | 145.3 / 209.2 | 190.3 / 244.7 | 242.3 / 447.6 |
+| 5 | 137.9 / 210.8 | 170.2 / 239.7 | 214.3 / 288.1 | 330.6 / 580.1 |
+| 6 | 142.7 / 219.9 | 177.6 / 256.9 | 233.2 / 313.5 | 410.8 / 700.4 |
+| 8 | 146.8 / 227.7 | 188.1 / 279.2 | 247.4 / 331.4 | 549.5 / 879.3 |
+| 16 | 148.0 / 233.3 | 199.8 / 285.4 | 259.9 / 343.6 | 737.1 / 1,133.4 |
+| ∞ | 148.3 / 240.7 | 191.2 / 282.9 | 255.5 / 346.0 | 771.5 / 1,203.1 |
 
 ## 4. Batched splits: speed and accuracy
 

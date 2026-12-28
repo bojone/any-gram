@@ -69,7 +69,7 @@ order    base  +cache
 
 - **Any-order queries.** With `order=n`, the base model uses at most `n-1` preceding tokens. The default `order='inf'` uses all matching suffixes. `bits()` and `bpb()` accept multiple orders in one call.
 - **Leave-one-out and overlap filtering.** External scoring defaults to `loo=-1`; negative values use the full training corpus. Training scores and replacement deltas default to `loo=1`, excluding one copy of each document in turn. For external queries a threshold in `[0, 1]` excludes at most one matching training document per query. Use `1` for whole documents and fully covered excerpts, or a lower threshold for partial overlap. See the [guide](docs/guide_en.md#22-document-level-leave-one-out-scoring).
-- **Document-prefix cache.** `cache=True` uses token frequencies in the observed document prefix at every order. Higher-order queries also use within-document suffix matches of up to 64 tokens. The cache updates after each prediction, resets at document boundaries, and works with leave-one-out scoring.
+- **Document-prefix cache.** `cache=True` uses token frequencies in the observed document prefix at every order. Higher-order queries also use matching suffixes within the document, up to `n-1` tokens at order `n` and at all matching depths for `'inf'`. The cache updates after each prediction, resets at document boundaries, and works with leave-one-out scoring.
 - **Prediction and generation.** `ntp()` returns the full next-token distribution. `gen()` supports greedy decoding and temperature sampling. `bits(..., token_wise=True)` returns per-token negative log probabilities in bits.
 - **General sequence replacement.** `delta_bits()` and `delta_bpb()` evaluate each `p → q` rule independently on the same training corpus. Negative values indicate savings. Growing and pruning a vocabulary follow the same steps: estimate a batch, check individual candidates with `exact=True`, and apply the selected rule with `replace()`. See [Replacement perturbation](docs/perturbation_en.md).
 - **Single-file storage.** `save(path)` writes the training corpus, index, and available gate parameters to an `.agm` file. `AnyGram.load()` opens it via a read-only memory map. `save(path, cache=False)` omits the cache parameters, which the loaded model can rebuild from the stored corpus on demand.
@@ -91,9 +91,9 @@ All three training sets use the same BytePiece vocabulary (29,814 tokens) and th
 
 | Training size | Training tokens | `fit()` | Full file | Base BPB | BPB with prefix cache |
 | :--- | ---: | ---: | ---: | ---: | ---: |
-| 96 MB | 31,118,957 | 1.93 s | 312.92 MB | 1.84931 | 1.37920 |
-| 300 MB | 95,054,347 | 6.24 s | 940.49 MB | 1.66497 | 1.27690 |
-| 900 MB | 289,712,857 | 19.91 s | 2,892.13 MB | 1.47359 | 1.16609 |
+| 96 MB | 31,118,957 | 1.69 s | 312.92 MB | 1.84931 | 1.37913 |
+| 300 MB | 95,054,347 | 5.56 s | 940.49 MB | 1.66497 | 1.27682 |
+| 900 MB | 289,712,857 | 18.12 s | 2,892.13 MB | 1.47359 | 1.16603 |
 
 [Evaluation and benchmarks](docs/benchmarks_en.md) · [Engine comparison](docs/distinction_en.md)
 

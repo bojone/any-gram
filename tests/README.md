@@ -15,7 +15,7 @@ python3 -B -m unittest discover -s tests -v
 python3 -B tests/check_docs.py
 ```
 
-[单元测试](test_any_gram.py)包含 8 个测试类、68 个用例，数据均在本地生成。全部通过时输出 `Ran 68 tests` 和 `OK`。脚本接受类名或 `类名.方法名`，例如单独运行 §3.1 的一阶微扰用例：
+[单元测试](test_any_gram.py)包含 8 个测试类、69 个用例，数据均在本地生成。全部通过时输出 `Ran 69 tests` 和 `OK`。脚本接受类名或 `类名.方法名`，例如单独运行 §3.1 的一阶微扰用例：
 
 ```bash
 python3 -B tests/test_any_gram.py TestPerturbation.test_order1_closed_form_analytical_exactness
@@ -72,6 +72,10 @@ with AnyGram().fit(docs, vocab_size=5) as lm:
 **`test_ntp_exactness`**
 
 正式用例使用含重复片段和共享前缀的合成文档。词表大小为 220；15 个前缀、5 个阶数（1、2、3、5、无穷阶）和两种模式共得到 150 个分布。每个向量必须是长度为 220 的 `float64` 数组，元素有限且非负。概率和偏离 1 至多 $`10^{-13}`$，代价最大绝对差至多 $`10^{-12}`$ 比特。
+
+**`test_prefix_cache_deep_suffix_disambiguation`**
+
+令长度为 64、95、128、256 的后缀各有两个不同后继，再向左延长一个词时只剩一个后继。按该层的门控直接计算期望分布，与有限阶及无穷阶的 `ntp()` 和逐词打分核对；另将逐步取最大概率的结果与贪心生成对照。
 
 **`test_probability_distribution_normalization`**
 

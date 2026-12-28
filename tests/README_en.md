@@ -15,7 +15,7 @@ python3 -B -m unittest discover -s tests -v
 python3 -B tests/check_docs.py
 ```
 
-The [unit tests](test_any_gram.py) comprise 68 cases in eight classes. All test data are generated locally. A successful run ends with `Ran 68 tests` and `OK`. The script accepts a class name or `ClassName.method_name`, as in this example for the unigram perturbation case in §3.1:
+The [unit tests](test_any_gram.py) comprise 69 cases in eight classes. All test data are generated locally. A successful run ends with `Ran 69 tests` and `OK`. The script accepts a class name or `ClassName.method_name`, as in this example for the unigram perturbation case in §3.1:
 
 ```bash
 python3 -B tests/test_any_gram.py TestPerturbation.test_order1_closed_form_analytical_exactness
@@ -72,6 +72,10 @@ with AnyGram().fit(docs, vocab_size=5) as lm:
 **`test_ntp_exactness`**
 
 The full test uses synthetic documents with repeated segments and shared prefixes. A vocabulary of 220 tokens, 15 prefixes, five orders (1, 2, 3, 5, and unbounded), and two modes yield 150 distributions. Each vector must be a length-220 `float64` array with finite, nonnegative entries. Its sum must be within $`10^{-13}`$ of 1, and the maximum absolute cost discrepancy must be at most $`10^{-12}`$ bits.
+
+**`test_prefix_cache_deep_suffix_disambiguation`**
+
+A suffix of length 64, 95, 128, or 256 has two observed successors. Extending the suffix one token to the left leaves only one. Apply the extra gate directly to compute the expected distribution and compare it to finite- and unbounded-order `ntp()` and per-token scoring. Check greedy generation against repeated next-token argmax queries.
 
 **`test_probability_distribution_normalization`**
 

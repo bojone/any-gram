@@ -239,7 +239,9 @@ $$
 
 Buckets with no attribution retain the prior center $`c_j`$. Every `fit()` and post-`replace()` rebuild starts at $`c`$ and takes just this step (`kCalibSteps = 1`). Attributions are evaluated before the update. Updating all gates together guarantees neither monotonic improvement of the joint objective nor a stationary point at the new parameters. Floating-point reduction order can affect the last digits.
 
-**Document-prefix cache.** Suffix matching in `PatriciaTrie` has its own depth limit, `kMaxTrieDepth = 64`, or $`\min(n-1,64)`$ at finite order $`n`$. A single follower is stored inline and multiple followers use a linked list. When the distinct follower count reaches 16 (`kIndexAt`), the node indexes its followers in the same `edge` hash table used for trie edges. The high bit (bit 63) is set for followers and clear for trie edges. The remaining bits of a follower key encode a stable row ID and token ID.
+**Document-prefix cache.** `State::longest` stores the current longest match in the document. Before inserting a token, `walk_and_update_trie` reads its successor counts and applies the [longest-match recurrence](algorithm_en.md#61-hierarchical-gated-cache-structure-324-parameters) to obtain the next depth, capped at $`n-1`$ for finite order $`n`$. Each compressed edge of `PatriciaTrie` requires a lookup of its first token. The match ends at the smaller of the edge depth and `longest`. Per-worker buffers grow with the number of segments and gating steps and are reused. Long copied passages can skip entire compressed edges. A short-period string with explicit nodes at every depth can still take quadratic time over the document.
+
+A single follower is stored inline and multiple followers use a linked list. When the distinct follower count reaches 16 (`kIndexAt`), the node indexes its followers in the same `edge` hash table used for trie edges. The high bit (bit 63) is set for followers and clear for trie edges. The remaining bits of a follower key encode a stable row ID and token ID.
 
 `prepare_em_tree_query` sizes the workspace from the longest context reachable in the query. If every target is at the beginning of a document, the prefix is empty and the scorer uses the unigram frequency distribution directly. For a finite order $`n \ge 2`$, it reserves `raw_buckets` slots for top-layer raw counts only if a context can reach length $`n-1`$. For `gen()`, the context bound is the prefix length plus `max_tokens - 1`.
 
@@ -324,7 +326,7 @@ In order, a file contains **an 832-byte fixed header, a section directory, and d
 | `96..767` | `double[84]` | `discounts[84]` | Calibrated 84 normalized base gate coordinates (672 B; `base_params` returns `g[j] * (1 + j % 3)`) |
 | `768..775` | `uint64_t` | `checksum` | File checksum built from `xxHash64` blocks (see §5.4) |
 | `776..783` | `uint64_t` | `n_sections` | Number of `SectionEntry` records (`1..256`) |
-| `784..791` | `uint64_t` | `reserved64[0]` | Layout tag `kSchemaTag`: `0x4634303880000000 \| (84 << 20) \| (324 << 8)`. The high 32 bits encode `F408`. The checksum covers this field. |
+| `784..791` | `uint64_t` | `reserved64[0]` | Layout tag `kSchemaTag`: `0x4634303880000001 \| (84 << 20) \| (324 << 8)`. The high 32 bits encode `F408`. The checksum covers this field. |
 | `792..831` | `uint64_t[5]` | `reserved64[1..5]` | Reserved tail (40 B, zero-filled) |
 
 The loader validates magic `ANYGRAM2`, `version == 1`, `reserved64[0] == kSchemaTag`, and the joint consistency of `idx_bytes`, `flat_bytes`, and `node_layout`. Valid layout triples are `(4, 24, 0)` and `(8, 32, 1)`.
@@ -389,7 +391,7 @@ from any_gram import AnyGram
 def align64(n):
     return (n + 63) // 64 * 64
 
-EXPECTED_SCHEMA_TAG = (0x46343038 << 32) | 0x80000000 | (84 << 20) | (324 << 8)
+EXPECTED_SCHEMA_TAG = (0x46343038 << 32) | 0x80000001 | (84 << 20) | (324 << 8)
 
 with TemporaryDirectory() as folder:
     path = Path(folder) / "example.agm"

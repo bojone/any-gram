@@ -5,11 +5,11 @@
 //   [1b] L411-1361    ANYGRAM2 SectionTable I/O, xxHash64, mmap, Containers, Maps & Documents
 //   [2]  L1362-3004   Parallel Repeat-Only Suffix Index (EdgeStore, Hot/Cold Nodes, PackedRep)
 //   [3]  L3005-3073   84-Param 4-Bin Discounts & Base Layer Helpers
-//   [4]  L3074-3404   Online Document-Prefix Cache (PatriciaTrie, Split/Bridge for Turbo)
-//   [4b] L3405-4319   408-Param Hierarchical Gated Model & One-Pass Stationary Calibration
-//   [5]  L4320-8787   ModelBase, CompactModel, Unified EdgeAccel, Gated Scoring/ntp/gen & build_model
-//   [6]  L8788-18386  Perturbation Foundations & PerturbTurboEngine (Wavefront, General p->q, 4 Emit -> 3 Settle)
-//   [7]  L18387-18890 Session (std::variant State Machine) & C ABI (extern "C" ag_*)
+//   [4]  L3074-3393   Online Document-Prefix Cache (PatriciaTrie, Split/Bridge for Turbo)
+//   [4b] L3394-4200   408-Param Hierarchical Gated Model & One-Pass Stationary Calibration
+//   [5]  L4201-8656   ModelBase, CompactModel, Unified EdgeAccel, Gated Scoring/ntp/gen & build_model
+//   [6]  L8657-18262  Perturbation Foundations & PerturbTurboEngine (Wavefront, General p->q, 4 Emit -> 3 Settle)
+//   [7]  L18263-18766 Session (std::variant State Machine) & C ABI (extern "C" ag_*)
 //
 // Training uses the full leave-one-document-out objective. Floating-point reductions may vary.
 //
@@ -3075,8 +3075,8 @@ struct Discounts {
 // [4] Online Document-Prefix Cache (PatriciaTrie, Split/Bridge for Turbo)
 // ============================================================================
 namespace doc_cache {
-constexpr uint32_t kLeafDepth = UINT32_MAX, kMaxTrieDepth = 64u, kDirectVMax = 262144u;
-inline uint32_t max_depth_for(uint32_t order) { return order ? std::min(order - 1u, kMaxTrieDepth) : kMaxTrieDepth; }
+constexpr uint32_t kLeafDepth = UINT32_MAX, kDirectVMax = 262144u;
+inline uint32_t max_depth_for(uint32_t order) { return order ? order - 1u : UINT32_MAX; }
 
 using EdgeMap = OpenHashTable<uint64_t, false, 1024u, true>;
 struct RootTable {
@@ -3214,16 +3214,11 @@ struct PatriciaTrie {
   }
 };
 
-struct QueryPath {
-  struct Seg {
-    uint32_t nid, d_lo, d_hi, Z, U, old_c, ref_pos;
-    uint8_t hit_last;
-  };
-
-  Seg segs[kMaxTrieDepth];
-  uint32_t n_segs = 0, max_d = 0;
-  inline void clear() { n_segs = 0; max_d = 0; }
+struct Segment {
+  uint32_t nid, d_lo, d_hi, Z, U, old_c, ref_pos;
+  uint8_t hit_last;
 };
+using QueryPath = std::vector<Segment>;
 
 struct QueryOut {
   double P = 0.0, p_uni = 0.0, K_eff = 1.0, k_0 = 1.0;
@@ -3236,8 +3231,9 @@ struct QueryOut {
 struct State {
   RootTable rt;
   PatriciaTrie pat;
+  uint32_t longest = 0;
   void init(uint32_t V) { rt.init(V); }
-  void reset() { rt.clear(); pat.reset(); }
+  void reset() { rt.clear(); pat.reset(); longest = 0u; }
   inline void observe_first(uint32_t w) { rt.uni_get_and_inc(w); }
   inline uint32_t get_child(uint32_t parent, uint32_t tok) const {
     return (parent == 0u) ? rt.d1_get(tok) : pat.edge.get(PatriciaTrie::make_key(parent, tok));
@@ -3265,29 +3261,23 @@ struct State {
   }
 
   template <typename Fn>
-  inline void walk_readonly(const uint32_t* doc, uint32_t i, uint32_t max_d, Fn&& on_seg) const {
-    const uint32_t lim = std::min<uint32_t>(i, std::min<uint32_t>(max_d, kMaxTrieDepth));
-    uint32_t cur = 0u, cur_d = 0u;
-    while (cur_d < lim) {
-      const uint32_t nid = get_child(cur, doc[i - 1u - cur_d]);
-      if (!nid) break;
-      const auto& nd = pat.nodes[nid - 1u];
-      const uint32_t p1 = nd.ref_pos;
-      const bool is_leaf = (nd.depth == kLeafDepth);
-      const uint32_t edge_end = std::min(lim, is_leaf ? p1 : nd.depth);
-      uint32_t match_d = cur_d + 1u;
-      while (match_d < edge_end && doc[i - 1u - match_d] == doc[p1 - 1u - match_d]) ++match_d;
-      on_seg(nid, nd, cur_d + 1u, match_d);
-      if (is_leaf || match_d < nd.depth) break;
-      cur = nid;
-      cur_d = match_d;
+  inline void walk_readonly(const uint32_t* doc, uint32_t i, Fn&& on_seg) const {
+    uint32_t cur = 0u, d = 0u;
+    while (d < longest) {
+      cur = get_child(cur, doc[i - 1u - d]);
+      const auto& nd = pat.nodes[cur - 1u];
+      const uint32_t hi = std::min(longest, nd.depth);
+      on_seg(cur, nd, d + 1u, hi);
+      d = hi;
     }
   }
 
-  struct RangeHit { uint32_t d_lo, d_hi, Z, U, cnt; uint8_t hit_last; };
-  inline uint32_t walk_and_update_trie(const uint32_t* doc, uint32_t i, uint32_t w, uint32_t max_d, RangeHit* out = nullptr) {
-    const uint32_t lim = std::min<uint32_t>(i, std::min<uint32_t>(max_d, kMaxTrieDepth));
-    uint32_t cur = 0, cur_d = 0, n_hits = 0;
+  template <typename Fn>
+  inline void walk_and_update_trie(const uint32_t* doc, uint32_t i, uint32_t w, uint32_t max_d, uint32_t c0, Fn&& emit) {
+    const uint32_t lim = std::min(i, max_d);
+    // A suffix of length d extends to d+1 exactly when w was already one of its followers.
+    uint32_t next = uint32_t(c0 != 0u);
+    uint32_t cur = 0u, cur_d = 0u;
     while (cur_d < lim) {
       const uint32_t edge_tok = doc[i - 1u - cur_d];
       uint32_t nid = 0;
@@ -3301,45 +3291,44 @@ struct State {
       const auto nd_copy = pat.nodes[nid - 1u];
       const uint32_t p1 = nd_copy.ref_pos;
       const bool is_leaf = (nd_copy.depth == kLeafDepth);
-      const uint32_t edge_end = std::min(lim, is_leaf ? p1 : nd_copy.depth);
-      uint32_t match_d = cur_d + 1u;
-      while (match_d < edge_end && doc[i - 1u - match_d] == doc[p1 - 1u - match_d]) ++match_d;
-      const bool hit_last = (doc[p1] == w), split = !is_leaf && match_d < nd_copy.depth;
+      const uint32_t match_d = std::min(longest, nd_copy.depth);
+      const bool split = !is_leaf && match_d < nd_copy.depth;
       const uint32_t old_c = split ? pat.foll_count(nd_copy, w) : pat.get_and_update_node(pat.nodes[nid - 1u], w, i);
-      if (out) out[n_hits++] = {cur_d + 1u, match_d, nd_copy.Z, nd_copy.U, old_c, uint8_t(hit_last ? 1u : 0u)};
+      if (old_c) next = match_d + 1u;
+      emit(cur_d + 1u, match_d, nd_copy.Z, nd_copy.U, old_c, doc[p1] == w);
       if (is_leaf) { finish_leaf(doc, i, w, lim, nid, nd_copy, match_d); break; }
       if (split) { split_edge(doc, i, w, lim, cur, edge_tok, nid, nd_copy, match_d); break; }
       cur = nid;
       cur_d = match_d;
     }
-    return n_hits;
+    longest = std::min(next, max_d);
   }
 
   inline void update_only(const uint32_t* doc, uint32_t i, uint32_t w, uint32_t max_d) {
-    if (i == 0u) { observe_first(w); return; }
-    (void)rt.uni_get_and_inc(w);
-    if (max_d > 0u) (void)walk_and_update_trie(doc, i, w, max_d, nullptr);
+    const uint32_t c0 = rt.uni_get_and_inc(w);
+    if (i && max_d) walk_and_update_trie(doc, i, w, max_d, c0, [](auto...) {});
   }
 
-  inline void update_from_path(const uint32_t* doc, uint32_t i, uint32_t w, uint32_t max_d, const QueryPath& path) {
-    (void)rt.uni_get_and_inc(w);
-    if (max_d == 0u || i == 0u) return;
-    const uint32_t lim = std::min<uint32_t>(i, std::min<uint32_t>(max_d, kMaxTrieDepth));
-    if (path.n_segs == 0u) { rt.d1_set(doc[i - 1u], pat.add_leaf(i, w)); return; }
-    for (uint32_t si = 0u; si + 1u < path.n_segs; ++si) (void)pat.get_and_update_node(pat.nodes[path.segs[si].nid - 1u], w, i);
-    const auto& last = path.segs[path.n_segs - 1u];
-    const uint32_t nid = last.nid;
-    const auto nd_copy = pat.nodes[nid - 1u];
-    const uint32_t match_d = last.d_hi;
-    const bool is_leaf = (nd_copy.depth == kLeafDepth), split = !is_leaf && match_d < nd_copy.depth;
-    if (!split) {
-      (void)pat.get_and_update_node(pat.nodes[nid - 1u], w, i);
-      if (is_leaf) finish_leaf(doc, i, w, lim, nid, nd_copy, match_d);
-      else if (match_d < lim) link_edge(nid, doc[i - 1u - match_d], pat.add_leaf(i, w));
-      return;
+  inline void update_from_path(const uint32_t* doc, uint32_t i, uint32_t w, const QueryPath& path) {
+    longest = uint32_t(rt.uni_get_and_inc(w) != 0u);
+    if (path.empty()) { rt.d1_set(doc[i - 1u], pat.add_leaf(i, w)); return; }
+    for (size_t si = 0; si + 1u < path.size(); ++si) {
+      const auto& sg = path[si];
+      if (sg.old_c) longest = sg.d_hi + 1u;
+      pat.get_and_update_node(pat.nodes[sg.nid - 1u], w, i);
     }
-    const uint32_t parent = (path.n_segs >= 2u) ? path.segs[path.n_segs - 2u].nid : 0u;
-    split_edge(doc, i, w, lim, parent, doc[i - last.d_lo], nid, nd_copy, match_d);
+    const auto& last = path.back();
+    if (last.old_c) longest = last.d_hi + 1u;
+    const uint32_t nid = last.nid, match_d = last.d_hi;
+    const auto nd_copy = pat.nodes[nid - 1u];
+    if (nd_copy.depth != kLeafDepth && match_d < nd_copy.depth) {
+      const uint32_t parent = path.size() >= 2u ? path[path.size() - 2u].nid : 0u;
+      split_edge(doc, i, w, i, parent, doc[i - last.d_lo], nid, nd_copy, match_d);
+    } else {
+      pat.get_and_update_node(pat.nodes[nid - 1u], w, i);
+      if (nd_copy.depth == kLeafDepth) finish_leaf(doc, i, w, i, nid, nd_copy, match_d);
+      else link_edge(nid, doc[i - 1u - match_d], pat.add_leaf(i, w));
+    }
   }
 };
 
@@ -3351,8 +3340,7 @@ struct TrieCursor {
     alive = at_node = is_leaf = false;
     cur_nid = edge_end = edge_ref = 0u;
     if (t == 0u) { alive = at_node = true; return; }
-    for (uint32_t si = 0u; si < path.n_segs; ++si) {
-      const auto& sg = path.segs[si];
+    for (const auto& sg : path) {
       if (sg.d_lo <= t && t <= sg.d_hi) {
         const auto& nd = cache.pat.nodes[sg.nid - 1u];
         const bool leaf = (nd.depth == kLeafDepth);
@@ -3364,21 +3352,21 @@ struct TrieCursor {
     }
   }
 
-  inline uint32_t step(const State& cache, const uint32_t* doc, uint32_t d, uint32_t ch) {
+  inline uint32_t step(const State& cache, const uint32_t* doc, uint32_t lo, uint32_t hi, uint32_t ch) {
     if (!alive) return 0u;
     if (at_node) {
-      const uint32_t nxt = cache.get_child(cur_nid, ch);
-      if (!nxt) { alive = false; return 0u; }
-      const auto& nd = cache.pat.nodes[nxt - 1u];
-      const bool leaf = (nd.depth == kLeafDepth);
-      const uint32_t e_end = leaf ? nd.ref_pos : nd.depth;
-      if (d < e_end) { at_node = false; cur_nid = nxt; edge_end = e_end; edge_ref = nd.ref_pos; is_leaf = leaf; }
-      else if (!leaf) { at_node = true; cur_nid = nxt; }
-      else { alive = false; }
-      return nxt;
+      cur_nid = cache.get_child(cur_nid, ch);
+      if (!cur_nid) { alive = false; return 0u; }
+      const auto& nd = cache.pat.nodes[cur_nid - 1u];
+      is_leaf = (nd.depth == kLeafDepth);
+      edge_ref = nd.ref_pos;
+      edge_end = is_leaf ? edge_ref : nd.depth;
+    } else if (doc[edge_ref - lo] != ch) {
+      alive = false;
+      return 0u;
     }
-    if (doc[edge_ref - d] != ch) { alive = false; return 0u; }
-    if (d == edge_end) { if (!is_leaf) at_node = true; else alive = false; }
+    at_node = (hi == edge_end);
+    alive = !at_node || !is_leaf;
     return cur_nid;
   }
 };
@@ -3391,12 +3379,13 @@ struct SegRun {
     if (active) { fn(lo, hi, Z, U, c, hl); active = false; }
   }
   template <typename FlushFn, typename MakeFn>
-  inline void push(uint32_t d, uint64_t k, FlushFn&& on_flush, MakeFn&& make_vals) {
-    if (active && key == k) { hi = d; return; }
+  inline void push(uint32_t first, uint32_t last, uint64_t k, FlushFn&& on_flush, MakeFn&& make_vals) {
+    if (active && key == k) { hi = last; return; }
     flush(on_flush);
     make_vals(Z, U, c, hl);
     active = true;
-    lo = hi = d;
+    lo = first;
+    hi = last;
     key = k;
   }
 };
@@ -3424,7 +3413,7 @@ static constexpr size_t kCacheOrd1Phi0Off = kCacheOrd1Pi0Off + kU0Bins;         
 static constexpr size_t kCacheNP = (kCacheOrd1Phi0Off + (kU0Bins - 1)) - kCacheOff;         // 324
 
 static constexpr size_t kTotalNP = kCacheOff + kCacheNP;
-static constexpr uint64_t kSchemaTag = 0x4634303880000000ULL | (uint64_t(kBaseNP) << 20) | (uint64_t(kCacheNP) << 8);
+static constexpr uint64_t kSchemaTag = 0x4634303880000001ULL | (uint64_t(kBaseNP) << 20) | (uint64_t(kCacheNP) << 8);
 static constexpr double kProbEps = 1e-6;
 
 static inline uint32_t b7_of(double b_ref) {
@@ -3459,12 +3448,9 @@ static inline uint32_t zu_bin_of(uint64_t Z, uint64_t U) {
 
 template <typename Fn>
 static inline void for_octave_bands(uint32_t d_lo, uint32_t d_hi, Fn&& fn) {
-  // Intersecting disjoint trie segments with disjoint bands emits at most one step per depth.
-  static constexpr uint32_t kLo[7] = {1u, 2u, 3u, 5u, 9u, 17u, 33u};
-  static constexpr uint32_t kHi[7] = {1u, 2u, 4u, 8u, 16u, 32u, 64u};
-  for (uint32_t b = 0u; b < 7u; ++b) {
-    if (d_lo <= kHi[b] && d_hi >= kLo[b]) fn(std::min<uint32_t>(b, uint32_t(kSufOBins - 1u)));
-  }
+  const auto band = [](uint32_t d) { return d == 1u ? 0u : 32u - __builtin_clz(d - 1u); };
+  const uint32_t end = band(d_hi);
+  for (uint32_t b = band(d_lo); b <= end; ++b) fn(std::min(b, uint32_t(kSufOBins - 1u)));
 }
 
 static inline size_t idx_cache_pi0(uint32_t b4, uint32_t u0_bin) { return kCachePi0Off + size_t(b4) * kU0Bins + size_t(u0_bin); }
@@ -3684,7 +3670,7 @@ static inline double cache_uni_step(double p_glob, const Cfg& cfg, uint32_t b7, 
 
 static inline doc_cache::QueryOut cache_query_only(
     const doc_cache::State& cache, const uint32_t* doc, uint32_t i, uint32_t w,
-    double p_glob, double b_ref, uint32_t max_d, const Cfg& cfg, doc_cache::QueryPath& path) {
+    double p_glob, double b_ref, const Cfg& cfg, doc_cache::QueryPath& path) {
   doc_cache::QueryOut q{};
   path.clear();
   const uint32_t U0 = cache.rt.distinct(), c0 = cache.rt.uni_get(w);
@@ -3699,15 +3685,12 @@ static inline doc_cache::QueryOut cache_query_only(
   q.p_uni = p;
   q.k_0 = pi0;
   double K_suf = 1.0;
-  if (max_d > 0u) {
-    cache.walk_readonly(doc, i, max_d, [&](uint32_t nid, const doc_cache::PatriciaTrie::Node& nd, uint32_t d_lo, uint32_t d_hi) {
-      const uint32_t old_c = cache.pat.foll_count(nd, w);
-      const bool hit_last = (doc[nd.ref_pos] == w);
-      path.segs[path.n_segs++] = {nid, d_lo, d_hi, nd.Z, nd.U, old_c, nd.ref_pos, uint8_t(hit_last)};
-      path.max_d = d_hi;
-      apply_cache_range<true>(p, &K_suf, cfg, b_bin, d_lo, d_hi, uint64_t(nd.Z), nd.U, old_c, hit_last);
-    });
-  }
+  cache.walk_readonly(doc, i, [&](uint32_t nid, const auto& nd, uint32_t lo, uint32_t hi) {
+    const uint32_t old_c = cache.pat.foll_count(nd, w);
+    const bool hit_last = (doc[nd.ref_pos] == w);
+    path.push_back({nid, lo, hi, nd.Z, nd.U, old_c, nd.ref_pos, uint8_t(hit_last)});
+    apply_cache_range<true>(p, &K_suf, cfg, b_bin, lo, hi, nd.Z, nd.U, old_c, hit_last);
+  });
   q.P = p;
   q.K_eff = K_suf;
   if (q.valid_uni && q.P > kProbFloor && q.P < 1.0) {
@@ -3729,72 +3712,6 @@ static inline double cache_hit_gain_corr(const doc_cache::QueryOut& q, const Cfg
   return (bits_00 - token_bits(P_pre_n)) - (-q.g_i * double(delta_Z) + q.u_i * double(delta_U));
 }
 
-static inline double cache_split_step(
-    const doc_cache::State& cache, const uint32_t* doc, uint32_t i, uint32_t src_w, const uint32_t* seq, uint32_t j,
-    uint32_t h_src, uint32_t last_w_pos, uint32_t max_d, double p_glob, double b_ref,
-    uint64_t Z_uni, uint32_t U_uni, uint64_t c_uni, const Cfg& cfg, const doc_cache::QueryPath& orig_path) {
-  if (Z_uni == 0ULL) return p_glob;
-  const uint32_t b_bin = b7_of(b_ref);
-  double p = cache_uni_step(p_glob, cfg, b_bin, Z_uni, U_uni, c_uni);
-  if (max_d == 0u) return p;
-  const uint32_t piece = seq[j];
-  if (j == 0u) {
-    for (uint32_t si = 0u; si < orig_path.n_segs; ++si) {
-      const auto& sg = orig_path.segs[si];
-      uint32_t cp = sg.old_c, Up = sg.U;
-      bool hlp = (sg.hit_last != 0u);
-      if (piece != src_w) {
-        const uint32_t ca = cache.pat.foll_count(cache.pat.nodes[sg.nid - 1u], piece);
-        cp = ca + sg.old_c;
-        Up = sg.U - ((ca > 0u && sg.old_c > 0u) ? 1u : 0u);
-        hlp = hlp || (doc[sg.ref_pos] == piece);
-      }
-      apply_cache_range(p, nullptr, cfg, b_bin, sg.d_lo, sg.d_hi, uint64_t(sg.Z), Up, cp, hlp);
-    }
-    return p;
-  }
-  const uint32_t lim = std::min<uint32_t>(i + j, std::min<uint32_t>(max_d, doc_cache::kMaxTrieDepth));
-  doc_cache::TrieCursor cur;
-  doc_cache::SegRun run;
-  uint32_t oseg = 0u;
-  auto emit_run = [&](uint32_t lo, uint32_t hi, uint32_t Z, uint32_t U, uint32_t c, bool hl) {
-    apply_cache_range(p, nullptr, cfg, b_bin, lo, hi, uint64_t(Z), U, c, hl);
-  };
-  for (uint32_t d = 1u; d <= lim; ++d) {
-    const uint32_t ch = (d <= j) ? seq[j - d] : doc[i - (d - j)];
-    const uint32_t nid_A = cur.step(cache, doc, d, ch);
-    uint32_t add = 0u, inj_ref = 0u;
-    bool inj_hl = false;
-    if (d <= j) { add = h_src; inj_hl = (h_src > 0u); inj_ref = last_w_pos; }
-    else {
-      const uint32_t d_orig = d - j;
-      while (oseg < orig_path.n_segs && orig_path.segs[oseg].d_hi < d_orig) ++oseg;
-      if (oseg < orig_path.n_segs && orig_path.segs[oseg].d_lo <= d_orig) {
-        const auto& sg = orig_path.segs[oseg];
-        add = sg.old_c;
-        inj_hl = (add > 0u && sg.hit_last != 0u);
-        inj_ref = sg.ref_pos;
-      }
-    }
-    if (!nid_A && !add) break;
-    // Injected supports are nested, so equal counts imply identical matches across the split boundary.
-    const uint64_t key = (uint64_t(nid_A) << 32) | add;
-    run.push(d, key, emit_run, [&](uint32_t& Zp, uint32_t& Up, uint32_t& cp, bool& hlp) {
-      if (!nid_A) { Zp = add; Up = 1u; cp = add; hlp = false; }
-      else {
-        const auto& nd = cache.pat.nodes[nid_A - 1u];
-        const uint32_t c_orig = cache.pat.foll_count(nd, piece);
-        Zp = nd.Z + add;
-        cp = c_orig + add;
-        Up = nd.U + ((add > 0u && c_orig == 0u) ? 1u : 0u);
-        hlp = (add > 0u && inj_hl && inj_ref >= nd.ref_pos) ? true : (doc[nd.ref_pos] == piece);
-      }
-    });
-  }
-  run.flush(emit_run);
-  return p;
-}
-
 static inline double cache_hit_gain_corr_signed(const doc_cache::QueryOut& q, const Cfg& cfg, double bits_00, uint32_t Z0,
                                                 int64_t delta_c, int64_t delta_Z, int32_t delta_U) {
   if (!q.valid_uni || (!delta_c && !delta_Z && !delta_U)) return 0.0;
@@ -3808,9 +3725,8 @@ static inline double cache_hit_gain_corr_signed(const doc_cache::QueryOut& q, co
 
 struct GenMatchPath {
   struct Hit { uint32_t count, last; };
-  Hit hits[doc_cache::kMaxTrieDepth + 1u];
-  uint32_t max_d;
-  inline Hit get(uint32_t d) const { return d <= max_d ? hits[d] : Hit{}; }
+  std::vector<Hit> hits;
+  inline Hit get(size_t segment) const { return segment < hits.size() ? hits[segment] : Hit{}; }
 };
 
 struct GenMatchHistory {
@@ -3824,126 +3740,94 @@ struct GenMatchHistory {
     return uint32_t(nodes.size());
   }
 
-  // Each rule has a compressed reverse trie over the original document. Snapshot each edge before insertion.
-  inline void observe(const uint32_t* doc, uint32_t i, uint32_t& root, GenMatchPath& prev) {
-    const uint32_t lim = std::min(i, doc_cache::kMaxTrieDepth);
-    if (!root) {
-      prev.max_d = 0u;
-      prev.hits[0] = {};
-      root = append(lim, 1u, i);
-      return;
-    }
+  // Restricting the historical positions to rule matches preserves equality along each original edge.
+  inline void observe(const uint32_t* doc, uint32_t i, uint32_t& root, const doc_cache::QueryPath& path, GenMatchPath& prev) {
+    prev.hits.clear();
+    if (!root) { root = append(i, 1u, i); return; }
+    prev.hits.push_back(nodes[root - 1u].hit);
     uint32_t* link = &root;
     uint32_t d = 0u;
     for (;;) {
       const uint32_t nid = *link;
       const auto nd = nodes[nid - 1u];
-      const uint32_t lo = d;
-      while (d < nd.depth && doc[i - 1u - d] == doc[nd.hit.last - 1u - d]) ++d;
-      std::fill(prev.hits + lo, prev.hits + d + 1u, nd.hit);
-      prev.max_d = d;
+      while (d < nd.depth && doc[i - 1u - d] == doc[nd.hit.last - 1u - d]) {
+        d = path[prev.hits.size() - 1u].d_hi;
+        prev.hits.push_back(nd.hit);
+      }
       if (d < nd.depth) {
         const uint32_t mid = append(d, nd.hit.count + 1u, i);
         *link = mid;
         edges.set_nz(key(mid, doc[nd.hit.last - 1u - d]), nid);
-        edges.set_nz(key(mid, doc[i - 1u - d]), append(lim, 1u, i));
+        edges.set_nz(key(mid, doc[i - 1u - d]), append(i, 1u, i));
         return;
       }
       nodes[nid - 1u].hit = {nd.hit.count + 1u, i};
-      if (d == lim) return;
       link = &edges.upsert(key(nid, doc[i - 1u - d]));
-      if (!*link) {
-        *link = append(lim, 1u, i);
-        return;
-      }
-      ++d;
+      if (!*link) { *link = append(i, 1u, i); return; }
     }
   }
 };
 
-static inline double cache_gen_match_step(
+template <typename HitAt>
+static inline double cache_replace_step(
     const doc_cache::State& cache, const uint32_t* doc, uint32_t i, uint32_t V,
-    const uint32_t* src, uint32_t p_len, const uint32_t* dst, uint32_t j,
-    const GenMatchPath& prev, bool all_s0_matched, uint32_t max_d,
-    double p_glob, double b_ref, uint64_t Z_uni, uint32_t U_uni, uint64_t c_uni,
-    const Cfg& cfg, const doc_cache::QueryPath& orig_path) {
+    uint32_t src_w, uint32_t p_len, const uint32_t* dst, uint32_t j,
+    bool all_matched, HitAt&& hit_at, double p_glob, double b_ref,
+    uint64_t Z_uni, uint32_t U_uni, uint64_t c_uni, const Cfg& cfg, const doc_cache::QueryPath& path) {
   if (Z_uni == 0ULL) return p_glob;
-  const uint32_t b_bin = b7_of(b_ref);
+  const uint32_t b_bin = b7_of(b_ref), piece = dst[j];
   double p = cache_uni_step(p_glob, cfg, b_bin, Z_uni, U_uni, c_uni);
-  const uint32_t d_lim = std::min<uint32_t>(max_d, doc_cache::kMaxTrieDepth);
-  if (d_lim == 0u) return p;
-  const uint32_t piece = dst[j];
-  if (j == 0u && all_s0_matched) {
-    // O(1) exact fast path: every prior s0 in this doc was replaced by dst[0]
-    for (uint32_t si = 0u; si < orig_path.n_segs; ++si) {
-      const auto& sg = orig_path.segs[si];
-      if (sg.d_lo > d_lim) break;
-      const uint32_t seg_hi = std::min(sg.d_hi, d_lim);
-      uint32_t cp = sg.old_c, Up = sg.U;
-      bool hlp = (sg.hit_last != 0u);
-      if (piece != src[0] && piece < V) {
-        const uint32_t ca = cache.pat.foll_count(cache.pat.nodes[sg.nid - 1u], piece);
-        cp = ca + sg.old_c;
-        Up = sg.U - ((ca > 0u && sg.old_c > 0u) ? 1u : 0u);
-        hlp = hlp || (doc[sg.ref_pos] == piece);
-      }
-      apply_cache_range(p, nullptr, cfg, b_bin, sg.d_lo, seg_hi, uint64_t(sg.Z), Up, cp, hlp);
-    }
-    return p;
-  }
   if (j == 0u) {
-    for (uint32_t si = 0u; si < orig_path.n_segs; ++si) {
-      const auto& sg = orig_path.segs[si];
-      if (sg.d_lo > d_lim) break;
-      const uint32_t seg_hi = std::min(sg.d_hi, d_lim);
-      uint32_t cp = sg.old_c, Up = sg.U;
-      bool hlp = (sg.hit_last != 0u);
-      if (piece != src[0]) {
-        // The original positions, hence also their matched subset, are constant along this edge.
-        const auto hit = prev.get(sg.d_lo);
-        const uint32_t ca = (piece < V) ? cache.pat.foll_count(cache.pat.nodes[sg.nid - 1u], piece) : 0u;
-        const uint32_t cb = std::min(hit.count, sg.old_c);
-        cp = ca + cb;
-        const int32_t du = (cb > 0u && ca == 0u ? 1 : 0) - (cb == sg.old_c && sg.old_c > 0u ? 1 : 0);
-        Up = uint32_t(std::max<int32_t>(1, int32_t(sg.U) + du));
-        hlp = (piece < V && doc[sg.ref_pos] == piece) || (cb > 0u && sg.ref_pos == hit.last && hit.last + p_len <= i);
+    for (size_t si = 0; si < path.size(); ++si) {
+      const auto& sg = path[si];
+      uint32_t c = sg.old_c, U = sg.U;
+      bool last = sg.hit_last;
+      if (piece != src_w) {
+        const uint32_t ca = piece < V ? cache.pat.foll_count(cache.pat.nodes[sg.nid - 1u], piece) : 0u;
+        uint32_t moved = sg.old_c;
+        if (!all_matched) {
+          const auto hit = hit_at(si + 1u);
+          moved = std::min(hit.count, sg.old_c);
+          last = moved && sg.ref_pos == hit.last && hit.last + p_len <= i;
+        }
+        c = ca + moved;
+        if (moved && !ca) ++U;
+        if (moved && moved == sg.old_c) --U;
+        last = last || doc[sg.ref_pos] == piece;
       }
-      apply_cache_range(p, nullptr, cfg, b_bin, sg.d_lo, seg_hi, uint64_t(sg.Z), Up, cp, hlp);
+      apply_cache_range(p, nullptr, cfg, b_bin, sg.d_lo, sg.d_hi, sg.Z, U, c, last);
     }
     return p;
   }
-  const uint32_t lim = std::min<uint32_t>(i + j, d_lim);
+
   doc_cache::TrieCursor cur;
-  bool trie_alive = true;
   doc_cache::SegRun run;
-  auto emit_run = [&](uint32_t lo, uint32_t hi, uint32_t Z, uint32_t U, uint32_t c, bool hl) {
-    apply_cache_range(p, nullptr, cfg, b_bin, lo, hi, uint64_t(Z), U, c, hl);
+  auto emit = [&](uint32_t lo, uint32_t hi, uint32_t Z, uint32_t U, uint32_t c, bool last) {
+    apply_cache_range(p, nullptr, cfg, b_bin, lo, hi, Z, U, c, last);
   };
-  for (uint32_t d = 1u; d <= lim; ++d) {
-    const uint32_t ch = (d <= j) ? dst[j - d] : doc[i - (d - j)];
-    uint32_t nid_A = 0u;
-    if (trie_alive) {
-      if (ch < V) nid_A = cur.step(cache, doc, d, ch);
-      else trie_alive = false;
-      if (!nid_A) trie_alive = false;
-    }
-    const auto hit = prev.get(d <= j ? 0u : d - j);
-    const uint32_t add = hit.count, last_mp = hit.last;
-    if (!nid_A && !add) break;
-    const uint64_t key = (uint64_t(nid_A) << 32) | add;
-    run.push(d, key, emit_run, [&](uint32_t& Zp, uint32_t& Up, uint32_t& cp, bool& hlp) {
-      if (!nid_A) { Zp = add; Up = 1u; cp = add; hlp = false; }
-      else {
-        const auto& nd = cache.pat.nodes[nid_A - 1u];
-        const uint32_t c_orig = (piece < V) ? cache.pat.foll_count(nd, piece) : 0u;
-        Zp = nd.Z + add;
-        cp = c_orig + add;
-        Up = nd.U + ((add > 0u && c_orig == 0u) ? 1u : 0u);
-        hlp = (add > 0u && last_mp >= nd.ref_pos) ? true : ((piece < V) && (doc[nd.ref_pos] == piece));
-      }
+  // After the inserted prefix, both the trie matches and the injected matches are subsets of the original row.
+  uint32_t hi = 0u;
+  size_t si = 0;
+  while (hi < j || si < path.size()) {
+    const uint32_t lo = hi + 1u;
+    const uint32_t ch = lo <= j ? dst[j - lo] : doc[i - (lo - j)];
+    hi = lo <= j ? lo : j + path[si++].d_hi;
+    if (ch >= V) cur.alive = false;
+    const uint32_t nid = cur.step(cache, doc, lo, hi, ch);
+    const auto hit = hit_at(si);
+    if (!nid && !hit.count) break;
+    const uint64_t key = (uint64_t(nid) << 32) | hit.count;
+    run.push(lo, hi, key, emit, [&](uint32_t& Z, uint32_t& U, uint32_t& c, bool& last) {
+      if (!nid) { Z = c = hit.count; U = 1u; last = true; return; }
+      const auto& nd = cache.pat.nodes[nid - 1u];
+      const uint32_t old_c = piece < V ? cache.pat.foll_count(nd, piece) : 0u;
+      Z = nd.Z + hit.count;
+      c = old_c + hit.count;
+      U = nd.U + uint32_t(hit.count && !old_c);
+      last = (hit.count && hit.last >= nd.ref_pos) || doc[nd.ref_pos] == piece;
     });
   }
-  run.flush(emit_run);
+  run.flush(emit);
   return p;
 }
 
@@ -3954,10 +3838,9 @@ static inline double cache_right_step(
     double p_glob, double b_ref, const doc_cache::QueryOut& q, const Cfg& cfg,
     const doc_cache::QueryPath& orig_path, bool* dst_survives) {
   if (!i) return p_glob;
-  constexpr uint32_t d_lim = doc_cache::kMaxTrieDepth;
   const uint32_t b_bin = b7_of(b_ref);
   double p = cache_uni_step(p_glob, cfg, b_bin, i, q.U0, q.c0);
-  doc_cache::State::RangeHit pending{};
+  struct { uint32_t d_lo, d_hi, Z, U, cnt; bool hit_last; } pending{};
   auto flush_seg = [&]() {
     if (pending.d_lo) apply_cache_range(p, nullptr, cfg, b_bin, pending.d_lo, pending.d_hi,
                                        pending.Z, pending.U, pending.cnt, pending.hit_last);
@@ -3968,22 +3851,22 @@ static inline double cache_right_step(
       return;
     }
     flush_seg();
-    pending = {lo, hi, Z, U, c, uint8_t(hl)};
+    pending = {lo, hi, Z, U, c, hl};
   };
   uint32_t si = 0u;
-  for (; si < orig_path.n_segs; ++si) {
-    const auto& sg = orig_path.segs[si];
+  for (; si < orig_path.size(); ++si) {
+    const auto& sg = orig_path[si];
     if (sg.d_lo > t) break;
     emit_seg(sg.d_lo, std::min(sg.d_hi, t), sg.Z, sg.U, sg.old_c, sg.hit_last);
     if (sg.d_hi > t) break;
   }
-  if (t > orig_path.max_d || t >= d_lim) { flush_seg(); return p; }
+  if (t > cache.longest) { flush_seg(); return p; }
   const uint32_t src_dep = t + p_len, dst_dep = t + q_len;
-  while (si < orig_path.n_segs && orig_path.segs[si].d_hi < src_dep) ++si;
-  const auto* src = si < orig_path.n_segs ? &orig_path.segs[si] : nullptr;
+  while (si < orig_path.size() && orig_path[si].d_hi < src_dep) ++si;
+  const auto* src = si < orig_path.size() ? &orig_path[si] : nullptr;
 
   // Splits shift the source row onto the full target; general rules merge it there first.
-  const uint32_t j_max = std::min(Split ? q_len - 1u : q_len, d_lim - t);
+  const uint32_t j_max = Split ? q_len - 1u : q_len;
   doc_cache::TrieCursor cur;
   cur.seek(cache, orig_path, t);
   doc_cache::SegRun run;
@@ -3992,9 +3875,9 @@ static inline double cache_right_step(
     if constexpr (!Split) {
       if (ch >= V || (shared_tail == p_len && j > p_len)) cur.alive = false;
     }
-    const uint32_t nid = cur.step(cache, doc, d, ch);
+    const uint32_t nid = cur.step(cache, doc, d, d, ch);
     if (!nid && !src) break;
-    run.push(d, nid, emit_seg, [&](uint32_t& Z, uint32_t& U, uint32_t& c, bool& hl) {
+    run.push(d, d, nid, emit_seg, [&](uint32_t& Z, uint32_t& U, uint32_t& c, bool& hl) {
       if (!nid || (src && nid == src->nid)) {
         Z = src->Z; U = src->U; c = src->old_c; hl = src->hit_last;
         return;
@@ -4015,12 +3898,11 @@ static inline double cache_right_step(
   }
   run.flush(emit_seg);
   const uint32_t first = Split ? src_dep : src_dep + 1u;
-  for (; si < orig_path.n_segs; ++si) {
-    const auto& sg = orig_path.segs[si];
+  for (; si < orig_path.size(); ++si) {
+    const auto& sg = orig_path[si];
     if (sg.d_hi < first) continue;
     const uint32_t lo = dst_dep + (std::max(sg.d_lo, first) - src_dep);
-    if (lo > d_lim) break;
-    const uint32_t hi = std::min(dst_dep + (sg.d_hi - src_dep), d_lim);
+    const uint32_t hi = dst_dep + (sg.d_hi - src_dep);
     emit_seg(lo, hi, sg.Z, sg.U, sg.old_c, sg.hit_last);
   }
   flush_seg();
@@ -4043,11 +3925,10 @@ struct LayerBack {
 };
 
 struct CacheStep {
-  uint64_t Z;
-  uint32_t U, c;
+  uint32_t Z, U, c;
   uint8_t dbin, hit_last;
 };
-static_assert(sizeof(CacheStep) == 24);
+using CacheSteps = std::vector<CacheStep>;
 
 template <size_t kCap = 64>
 struct LayerBuf {
@@ -4077,11 +3958,11 @@ struct LayerBuf {
   }
 };
 
-template <size_t kCap = 64>
+template <typename T, size_t kCap = 64>
 struct BackBuf {
-  LayerBack stk[kCap];
-  std::vector<LayerBack> heap;
-  [[gnu::always_inline]] inline LayerBack* ensure(size_t n) {
+  T stk[kCap];
+  std::vector<T> heap;
+  [[gnu::always_inline]] inline T* ensure(size_t n) {
     if (__builtin_expect(n <= kCap, 1)) return stk;
     if (heap.size() < n) heap.resize(n);
     return heap.data();
@@ -4148,9 +4029,9 @@ inline double eval_token(
     const BaseLayer* lays, size_t m_lay,
     bool use_cache_eff,
     uint64_t Z0_cache, uint32_t U0_cache, uint32_t c0_cache,
-    const CacheStep* csteps, uint32_t n_csteps,
-    double* acc_A, double* acc_B,
+    const CacheSteps& csteps, double* acc_A, double* acc_B,
     LayerBack* lback = nullptr, CacheBack* cback = nullptr) {
+  uint32_t n_csteps = uint32_t(csteps.size());
   double p = q_0;
 
   double b_ref = 1.0;
@@ -6582,21 +6463,16 @@ template <typename IdxT> struct CompactModel : ModelBase {
 
   [[gnu::always_inline]] static inline void em_run_cache_step(
       doc_cache::State& cs, const uint32_t* doc, uint32_t i, uint32_t w, uint32_t max_d,
-      uint32_t& U0_cache, uint32_t& c0_cache,
-      gated::CacheStep* csteps, uint32_t& n_csteps) {
+      uint32_t& U0_cache, uint32_t& c0_cache, gated::CacheSteps& csteps) {
     U0_cache = cs.rt.distinct();
     c0_cache = cs.rt.uni_get_and_inc(w);
-    n_csteps = 0u;
-    if (max_d > 0u) {
-      doc_cache::State::RangeHit hits[doc_cache::kMaxTrieDepth];
-      const uint32_t nh = cs.walk_and_update_trie(doc, i, w, max_d, hits);
-      for (uint32_t k = 0u; k < nh; ++k) {
-        const auto& h = hits[k];
-        gated::for_octave_bands(h.d_lo, h.d_hi, [&](uint32_t oband) {
-          csteps[n_csteps++] = {uint64_t(h.Z), h.U, h.cnt, uint8_t(oband), h.hit_last};
+    csteps.clear();
+    cs.walk_and_update_trie(doc, i, w, max_d, c0_cache,
+      [&](uint32_t lo, uint32_t hi, uint32_t Z, uint32_t U, uint32_t c, bool hit_last) {
+        gated::for_octave_bands(lo, hi, [&](uint32_t oband) {
+          csteps.push_back({Z, U, c, uint8_t(oband), uint8_t(hit_last)});
         });
-      }
-    }
+      });
   }
 
   template <bool OrderInf, typename OnLeaf, typename OnP2>
@@ -6668,9 +6544,9 @@ template <typename IdxT> struct CompactModel : ModelBase {
         FlatMap<uint32_t, 128> doc_cnt_fb;
         if (direct_v) doc_used.reserve(std::min<uint32_t>(V, 4096u));
         gated::LayerBuf<64> lays;
-        gated::BackBuf<64> lback_buf;
-        gated::CacheStep csteps[doc_cache::kMaxTrieDepth];
-        gated::CacheBack cback[doc_cache::kMaxTrieDepth];
+        gated::BackBuf<gated::LayerBack> lback_buf;
+        gated::CacheSteps csteps;
+        gated::BackBuf<gated::CacheBack> cback_buf;
         run_loop([&](size_t, const LooDocCtx& ctx) {
           ExclTable& ex = *ctx.ex;
           const uint32_t* doc = ctx.doc;
@@ -6703,8 +6579,8 @@ template <typename IdxT> struct CompactModel : ModelBase {
             const double q_0 = fold_conts ? (inv_fold_conts * double(rcs) + eps_over_V) : (1.0 / double(V));
             lays.clear();
             walk_loo_rep_step<false>(ex, ws, i, y, EmVis{lays});
-            uint32_t U0_cache = 0, c0_cache = 0, n_csteps = 0;
-            em_run_cache_step(cs, doc, i, y, doc_cache::kMaxTrieDepth, U0_cache, c0_cache, csteps, n_csteps);
+            uint32_t U0_cache = 0, c0_cache = 0;
+            em_run_cache_step(cs, doc, i, y, UINT32_MAX, U0_cache, c0_cache, csteps);
             const uint64_t r_occ = uint64_t(root_occ[y]);
             const uint64_t d_cnt = uint64_t(direct_v ? doc_cnt[y] : doc_cnt_fb.get(y));
             const double q_0_emp = (double(r_occ > d_cnt ? r_occ - d_cnt : 0ULL) + kUnigramEps) * inv_fold_emp;
@@ -6713,7 +6589,7 @@ template <typename IdxT> struct CompactModel : ModelBase {
             gated::LayerBack* lb = lback_buf.ensure(lays.size());
             (void)gated::eval_token<true>(
                 cfg, q_0, lays.data(), lays.size(), true, uint64_t(i), U0_cache, c0_cache,
-                csteps, n_csteps, acc.A.data(), acc.B.data(), lb, cback);
+                csteps, acc.A.data(), acc.B.data(), lb, cback_buf.ensure(csteps.size()));
             advance_loo_walk_state(ex, ws, i);
           }
         }, []() {});
@@ -6913,7 +6789,7 @@ template <typename IdxT> struct CompactModel : ModelBase {
   [[gnu::noinline]] double em_tree_score_doc_impl(
       const Statistics<true>* stats_p, const uint32_t* doc, uint32_t length, uint32_t order,
       const gated::Cfg& cfg, double* out, doc_cache::State* cs,
-      gated::LayerBuf<64>& lays, gated::CacheStep* csteps, Overlap* overlap = nullptr) const {
+      gated::LayerBuf<64>& lays, gated::CacheSteps& csteps, Overlap* overlap = nullptr) const {
     if (!length) return 0.0;
     const uint32_t w0 = doc[0];
     if (__builtin_expect(w0 >= V, 0)) return -1.0;
@@ -6957,11 +6833,11 @@ template <typename IdxT> struct CompactModel : ModelBase {
         em_tree_collect_layers<LOO, OrderInf, ES>(st, w, order, stats_p, lays);
         if constexpr (OrderInf && !LOO) if (overlap) overlap->observe(st, i + 1u);
         const double q_0 = LOO ? stats_p->continuation(w, totals) : p1[w];
-        uint32_t U0_cache = 0, c0_cache = 0, n_csteps = 0;
-        if (cs) em_run_cache_step(*cs, doc, i, w, max_d, U0_cache, c0_cache, csteps, n_csteps);
+        uint32_t U0_cache = 0, c0_cache = 0;
+        if (cs) em_run_cache_step(*cs, doc, i, w, max_d, U0_cache, c0_cache, csteps);
         P_final = gated::eval_token<false>(
             cfg, q_0, lays.data(), lays.size(), cs != nullptr, uint64_t(i), U0_cache, c0_cache,
-            csteps, n_csteps, nullptr, nullptr);
+            csteps, nullptr, nullptr);
       }
       const double bits = token_bits(P_final);
       sum += bits;
@@ -6979,7 +6855,7 @@ template <typename IdxT> struct CompactModel : ModelBase {
       ExclTable excluded;
       const Statistics<true> fold{*this, &excluded};
       gated::LayerBuf<64> lays;
-      gated::CacheStep csteps[doc_cache::kMaxTrieDepth];
+      gated::CacheSteps csteps;
       body(use_cache_eff ? &cs : nullptr, excluded, fold, lays, csteps);
     });
   }
@@ -6992,7 +6868,7 @@ template <typename IdxT> struct CompactModel : ModelBase {
     const bool do_loo = loo >= 0 && total_tokens;
     run_score_workers((docs.nonempty.size() + batch - 1) / batch, use_cache_eff,
       [&](doc_cache::State* cs, ExclTable& excluded, const Statistics<true>& fold,
-          gated::LayerBuf<64>& lays, gated::CacheStep* csteps) {
+          gated::LayerBuf<64>& lays, gated::CacheSteps& csteps) {
         Overlap overlap;
         uint32_t excluded_first = V;
         std::vector<uint32_t> buffer;
@@ -7126,7 +7002,7 @@ template <typename IdxT> struct CompactModel : ModelBase {
         doc_cache::State cs;
         if (use_cache_eff) cs.init(V);
         gated::LayerBuf<64> lays;
-        gated::CacheStep csteps[doc_cache::kMaxTrieDepth];
+        gated::CacheSteps csteps;
         run_loop([&](size_t idx, const LooDocCtx& ctx) {
           const size_t d = dorder[idx];
           ExclTable& ex = *ctx.ex;
@@ -7152,11 +7028,11 @@ template <typename IdxT> struct CompactModel : ModelBase {
             const double q_0 = continuation_base(rcs, fold_conts);
             lays.clear();
             walk_loo_rep_step<false>(ex, ws, i, y, EmVis{lays});
-            uint32_t U0_cache = 0, c0_cache = 0, n_csteps = 0;
-            if (use_cache_eff) em_run_cache_step(cs, doc, i, y, doc_cache::kMaxTrieDepth, U0_cache, c0_cache, csteps, n_csteps);
+            uint32_t U0_cache = 0, c0_cache = 0;
+            if (use_cache_eff) em_run_cache_step(cs, doc, i, y, UINT32_MAX, U0_cache, c0_cache, csteps);
             const double P_final = gated::eval_token<false>(
                 cfg, q_0, lays.data(), lays.size(), use_cache_eff, uint64_t(i), U0_cache, c0_cache,
-                csteps, n_csteps, nullptr, nullptr);
+                csteps, nullptr, nullptr);
             const double bits = token_bits(P_final);
             sum += bits;
             if (out) out[i] = bits;
@@ -7232,7 +7108,7 @@ template <typename IdxT> struct CompactModel : ModelBase {
         std::atomic<size_t> next{0};
         run_score_workers(count, use_cache_eff,
           [&](doc_cache::State* cs, ExclTable& excluded, const Statistics<true>& stats,
-              gated::LayerBuf<64>& lays, gated::CacheStep* csteps) {
+              gated::LayerBuf<64>& lays, gated::CacheSteps& csteps) {
             std::vector<uint32_t> buffer;
             steal_range(next, count, chunk, [&](size_t k) {
               const size_t d = use_dorder ? dorder[k] : k;
@@ -7297,7 +7173,9 @@ template <typename IdxT> struct CompactModel : ModelBase {
 
   template <typename Mass>
   struct EmCachePlan {
+    struct RawStep { uint32_t nid, oband; };
     Mass scale_glob = 1.0, w0_unif = 0.0, w0_exc = 0.0;
+    std::vector<RawStep> raw;
     std::vector<EmCacheStepPlan<Mass>> steps;
   };
 
@@ -7462,7 +7340,7 @@ template <typename IdxT> struct CompactModel : ModelBase {
 
   template <typename Mass>
   void prepare_em_cache_plan(const doc_cache::State* cs, const uint32_t* hist, uint32_t pos,
-                             double b_ref, uint32_t max_d, const gated::Cfg& cfg, EmCachePlan<Mass>& cplan,
+                             double b_ref, const gated::Cfg& cfg, EmCachePlan<Mass>& cplan,
                              bool ord1 = false) const {
     cplan.steps.clear();
     cplan.scale_glob = 1.0;
@@ -7478,39 +7356,30 @@ template <typename IdxT> struct CompactModel : ModelBase {
     const double phi0 = has_phi0 ? cfg.p[ord1 ? gated::idx_cache_ord1_phi0(u0_bin)
                                               : gated::idx_cache_phi0(u0_bin)] : 0.0;
 
-    struct RawStep { uint32_t nid, last_tok, U, oband; uint64_t Z; double pi; };
-    RawStep raw_steps[doc_cache::kMaxTrieDepth];
-    uint32_t n_steps = 0u;
-    if (max_d > 0u) {
-      cs->walk_readonly(hist, pos, max_d, [&](uint32_t nid, const doc_cache::PatriciaTrie::Node& nd, uint32_t d_lo, uint32_t d_hi) {
-        const uint32_t last_tok = hist[nd.ref_pos];
-        const uint32_t zu_bin = gated::zu_bin_of(uint64_t(nd.Z), uint64_t(nd.U));
-        gated::for_octave_bands(d_lo, d_hi, [&](uint32_t oband) {
-          raw_steps[n_steps++] = {nid, last_tok, nd.U, oband, uint64_t(nd.Z), cfg.p[gated::idx_cache_pi_suf(oband, b7, zu_bin)]};
-        });
-      });
-    }
+    cplan.raw.clear();
+    cs->walk_readonly(hist, pos, [&](uint32_t nid, const auto&, uint32_t lo, uint32_t hi) {
+      gated::for_octave_bands(lo, hi, [&](uint32_t oband) { cplan.raw.push_back({nid, oband}); });
+    });
 
     Mass w_cur = 1.0;
-    for (uint32_t t = n_steps; t-- > 0;) {
-      const auto& rs = raw_steps[t];
-      const Mass w_loc = w_cur * (1.0 - rs.pi);
-      Mass w_last = 0.0, w_cnt = 0.0;
-      if (rs.U == 1u) {
-        w_last = w_loc;
-        w_cnt = 0.0;
-      } else {
-        const double psi = cfg.p[gated::idx_cache_psi_rec(rs.oband)];
+    for (size_t t = cplan.raw.size(); t-- > 0;) {
+      const auto [nid, oband] = cplan.raw[t];
+      const auto& nd = cs->pat.nodes[nid - 1u];
+      const double pi = cfg.p[gated::idx_cache_pi_suf(oband, b7, gated::zu_bin_of(nd.Z, nd.U))];
+      const Mass w_loc = w_cur * (1.0 - pi);
+      Mass w_last = w_loc, w_cnt = 0.0;
+      if (nd.U > 1u) {
+        const double psi = cfg.p[gated::idx_cache_psi_rec(oband)];
         w_last = w_loc * psi;
-        w_cnt = w_loc * (1.0 - psi) * fast_inv_count(rs.Z);
+        w_cnt = w_loc * (1.0 - psi) * fast_inv_count(nd.Z);
       }
-      if (!cplan.steps.empty() && cplan.steps.back().nid == rs.nid) {
+      if (!cplan.steps.empty() && cplan.steps.back().nid == nid) {
         cplan.steps.back().w_last += w_last;
         cplan.steps.back().w_cnt += w_cnt;
       } else {
-        cplan.steps.push_back({rs.nid, rs.last_tok, w_last, w_cnt});
+        cplan.steps.push_back({nid, hist[nd.ref_pos], w_last, w_cnt});
       }
-      w_cur *= rs.pi;
+      w_cur *= pi;
     }
 
     cplan.scale_glob = w_cur * pi0;
@@ -7603,7 +7472,7 @@ template <typename IdxT> struct CompactModel : ModelBase {
                        const gated::Cfg& cfg, const doc_cache::State* cs,
                        EmBasePlan<Mass>& base, EmCachePlan<Mass>& cache, Mass* out) const {
     build_em_base_plan(st, order, cfg, base);
-    if (cs) prepare_em_cache_plan(cs, hist, pos, base.b_ref, doc_cache::max_depth_for(order), cfg, cache);
+    if (cs) prepare_em_cache_plan(cs, hist, pos, base.b_ref, cfg, cache);
     const Mass scale = cs ? cache.scale_glob : Mass(1.0);
     if constexpr (std::is_same_v<Mass, double>) {
       // Every word receives at least keep_total * scale * kUnigramEps / V.
@@ -7625,7 +7494,7 @@ template <typename IdxT> struct CompactModel : ModelBase {
     }
     const uint32_t pos = uint32_t(cur_len);
     if (order == 1u) {
-      prepare_em_cache_plan(cs, hist, pos, 1.0, 0u, cfg, cache_plan, true);
+      prepare_em_cache_plan(cs, hist, pos, 1.0, cfg, cache_plan, true);
       const double sg = cache_plan.scale_glob;
       const double* __restrict__ pe = p_emp.data();
       for (uint32_t w = 0u; w < V; ++w) out_probs[w] = sg * pe[w];
@@ -17152,7 +17021,7 @@ template <typename IdxT> struct PerturbTurboEngine : PerturbTurboBase<IdxT> {
             qout.k_0 = 1.0;
             qout.p_glob = std::max(pred.p, kProbFloor);
           } else {
-            qout = gated::cache_query_only(cache, doc, i, w, pred.p, pred.b_ref, doc_cache::kMaxTrieDepth, em_cfg_, orig_path);
+            qout = gated::cache_query_only(cache, doc, i, w, pred.p, pred.b_ref, em_cfg_, orig_path);
           }
           const double bits_00 = fast_token_bits(qout.P);
           const double through_g = before_g + qout.g_i, through_u = before_u + qout.u_i;
@@ -17194,7 +17063,7 @@ template <typename IdxT> struct PerturbTurboEngine : PerturbTurboBase<IdxT> {
               bool any_g_alive = false;
               const bool more = (t + 1u < kH) && has_next;
               const bool orig_surv = l_after > t + 1u;
-              const bool doc_surv = (orig_path.max_d >= t) && (orig_path.max_d > t || cache.rt.uni_get(ch_ev.a_last) > 0u);
+              const bool doc_surv = (cache.longest >= t) && (cache.longest > t || cache.rt.uni_get(ch_ev.a_last) > 0u);
               if (sh == 1u) {
                 StateRef nxt_ref{};
                 uint8_t nxt_z = 0u;
@@ -17389,7 +17258,14 @@ template <typename IdxT> struct PerturbTurboEngine : PerturbTurboBase<IdxT> {
                   if (q < j) ++m_prev;
                 }
                 const uint64_t c_j = uint64_t(piece == w ? 0u : cache.rt.uni_get(piece)) + uint64_t(m_tot) * uint64_t(h_src) + uint64_t(m_prev);
-                const double P_j = gated::cache_split_step(cache, doc, i, w, seq, j, h_src, last_w_p, doc_cache::kMaxTrieDepth, g_preds[j].p, g_preds[j].b_ref, Z_cur, U_cur, c_j, em_cfg_, orig_path);
+                auto hit_at = [&](size_t k) -> gated::GenMatchPath::Hit {
+                  if (!k) return {h_src, last_w_p};
+                  const auto& sg = orig_path[k - 1u];
+                  return {sg.old_c, sg.hit_last ? sg.ref_pos : 0u};
+                };
+                const double P_j = gated::cache_replace_step(
+                    cache, doc, i, m.V, w, 1u, seq, j, true, hit_at, g_preds[j].p, g_preds[j].b_ref,
+                    Z_cur, U_cur, c_j, em_cfg_, orig_path);
                 cost += fast_token_bits(P_j);
                 ++Z_cur;
                 if (c_j == 0ULL) ++U_cur;
@@ -17441,16 +17317,16 @@ template <typename IdxT> struct PerturbTurboEngine : PerturbTurboBase<IdxT> {
               uint64_t Z_cur = uint64_t(std::max<int64_t>(0, int64_t(i) + int64_t(int32_t(gm.q) - int32_t(gm.p)) * int64_t(h_src)));
               uint32_t U_cur = uint32_t(std::max<int64_t>(0, int64_t(qout.U0) + int64_t(gs.cut_delta)));
               const bool all_s0_matched = gm.s0_once && cache.rt.uni_get(gm.src[0]) == h_src;
-              gen_history.observe(doc, i, gs.match_root, prev_matches);
+              gen_history.observe(doc, i, gs.match_root, orig_path, prev_matches);
               double cost = 0.0;
               for (uint32_t j = 0u; j < gm.q; ++j) {
                 const uint32_t piece = gm.dst[j];
                 const auto [net, prev] = gm.dst_freq[j];
                 const int64_t c_base = (piece < m.V) ? int64_t(cache.rt.uni_get(piece)) : 0;
                 const uint64_t c_j = uint64_t(std::max<int64_t>(0, c_base + int64_t(net) * int64_t(h_src) + prev));
-                const double P_j = gated::cache_gen_match_step(
-                    cache, doc, i, m.V, gm.src, gm.p, gm.dst, j, prev_matches, all_s0_matched,
-                    doc_cache::kMaxTrieDepth, match.preds[j].p, match.preds[j].b_ref,
+                const double P_j = gated::cache_replace_step(
+                    cache, doc, i, m.V, gm.src[0], gm.p, gm.dst, j, all_s0_matched,
+                    [&](size_t k) { return prev_matches.get(k); }, match.preds[j].p, match.preds[j].b_ref,
                     Z_cur, U_cur, c_j, em_cfg_, orig_path);
                 cost += fast_token_bits(P_j);
                 ++Z_cur;
@@ -17494,14 +17370,14 @@ template <typename IdxT> struct PerturbTurboEngine : PerturbTurboBase<IdxT> {
                   cache, doc, i, m.V, w, t, gm.p, gm.dst, gm.q, gm.shared_tail,
                   rp.p, rp.b_ref, qout, em_cfg_, orig_path, &dst_survives);
               if (P11 != qout.P) gs.gain += bits_00 - fast_token_bits(P11);
-              return t + 1u < kH && has_next && (gm.q >= 2u || dst_survives || l_after > t + 1u || orig_path.max_d > t + 1u);
+              return t + 1u < kH && has_next && (gm.q >= 2u || dst_survives || l_after > t + 1u || cache.longest > t + 1u);
             });
           }
           before_g = through_g;
           before_u = through_u;
           if (i == 0u) { if (L > 1u) { cache.observe_first(w); lpos_set(w, 0u); } }
           else {
-            cache.update_from_path(doc, i, w, doc_cache::kMaxTrieDepth, orig_path);
+            cache.update_from_path(doc, i, w, orig_path);
             lpos_set(w, i);
           }
           active_wins.swap(next_wins);
@@ -17752,7 +17628,7 @@ struct BigramDeltaEngine {
       }
       doc_cache::State cs;
       if (use_cache) cs.init(V);
-      gated::CacheStep csteps[doc_cache::kMaxTrieDepth];
+      gated::CacheSteps csteps;
       std::vector<uint32_t> rew_flat;
       std::vector<TouchedDoc> touched_docs;
 
@@ -17885,11 +17761,11 @@ struct BigramDeltaEngine {
                     lay.inv_val = __builtin_expect(kept <= 2048ULL, 1) ? inv_p[kept] : (1.0 / double(kept));
                     m_lay = 1;
                   }
-                  uint32_t U0_cache = 0, c0_cache = 0, n_csteps = 0;
-                  if (act_cache) CompactModel<IdxT>::em_run_cache_step(cs, doc, i, w, 1u, U0_cache, c0_cache, csteps, n_csteps);
+                  uint32_t U0_cache = 0, c0_cache = 0;
+                  if (act_cache) CompactModel<IdxT>::em_run_cache_step(cs, doc, i, w, 1u, U0_cache, c0_cache, csteps);
                   const double P_final = gated::eval_token<false>(
                       cfg, q_0, &lay, m_lay, act_cache, uint64_t(i), U0_cache, c0_cache,
-                      csteps, n_csteps, nullptr, nullptr);
+                      csteps, nullptr, nullptr);
                   doc_bits += token_bits(P_final);
                 }
               }
@@ -17950,11 +17826,11 @@ struct BigramDeltaEngine {
                     lay.inv_val = __builtin_expect(kept <= 2048ULL, 1) ? inv_p[kept] : (1.0 / double(kept));
                     m_lay = 1;
                   }
-                  uint32_t U0_cache = 0, c0_cache = 0, n_csteps = 0;
-                  if (act_cache) CompactModel<IdxT>::em_run_cache_step(cs, doc, i, w, 1u, U0_cache, c0_cache, csteps, n_csteps);
+                  uint32_t U0_cache = 0, c0_cache = 0;
+                  if (act_cache) CompactModel<IdxT>::em_run_cache_step(cs, doc, i, w, 1u, U0_cache, c0_cache, csteps);
                   const double P_final = gated::eval_token<false>(
                       cfg, q_0, &lay, m_lay, act_cache, uint64_t(i), U0_cache, c0_cache,
-                      csteps, n_csteps, nullptr, nullptr);
+                      csteps, nullptr, nullptr);
                   doc_bits += token_bits(P_final);
                 }
               }

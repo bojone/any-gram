@@ -20,7 +20,7 @@
 
 ### Calibration and storage
 
-- The unbounded-order objective jointly calibrates 84 base discount gates and 313 higher-order cache gates. A separate unigram objective calibrates the other 11 cache gates. All orders can use within-document frequencies; higher orders also match within-document suffixes of up to 64 tokens. See [Algorithm](algorithm_en.md).
+- The unbounded-order objective jointly calibrates 84 base discount gates and 313 higher-order cache gates. A separate unigram objective calibrates the other 11 cache gates. All orders can use within-document frequencies; higher orders also match within-document suffixes up to the requested order's context length. Successor counts determine the next position's longest match, allowing the cache to skip comparisons inside compressed edges. See [Algorithm](algorithm_en.md).
 - `save()` atomically writes a single `.agm` file. `load()` uses a read-only memory map; `verify=True` adds a full-file checksum and extra index checks. `save(path, cache=False)` omits the cache parameters. After loading, a query rebuilds them from the stored corpus only when it uses the document prefix for caching. See [Saving and loading](guide_en.md#6-saving-and-loading).
 
 ---

@@ -123,7 +123,7 @@ with AnyGram().fit([[0, 1, 2, 3], [4, 5]], vocab_size=7) as lm:
 
 Queries use the base model by default (`cache=False`). Set `cache=True` on the same fitted model to use token frequencies and suffix matches from the current document prefix. Scoring predicts each token before adding it to the cache and resets the cache at each document boundary. This causal information remains available during LOO scoring.
 
-Cache suffix matches are limited to depth 64, or `min(n-1, 64)` at finite order `n`. Token frequencies cover the entire prefix. Dedicated gates let `order=1` queries use these frequencies too. At the start of a document the prefix is empty, so both settings give the same predictive distribution for batches with at most one token per document, `ntp([])`, and `gen([], max_tokens=1)`.
+The cache uses the same query order as the base. At order `n` it matches suffixes of up to `n-1` tokens. At `order='inf'` it uses every matching suffix with an observed successor in the document. Token frequencies cover the entire prefix. Dedicated gates let `order=1` queries use these frequencies too. At the start of a document the prefix is empty, so both settings give the same predictive distribution for batches with at most one token per document, `ntp([])`, and `gen([], max_tokens=1)`.
 
 ```python
 from any_gram import AnyGram
