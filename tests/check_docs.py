@@ -1,4 +1,4 @@
-"""Automated 10-rule documentation, GitHub MathJax, and source-navigation linter.
+"""Automated 11-rule documentation, GitHub MathJax, and source-navigation linter.
 
 Zero third-party dependencies; compatible with Python 3.8+.
 Run directly from the repository root:
@@ -10,7 +10,7 @@ Enforced checks:
   3. No raw ``<`` or ``>`` inside display or inline math (require ``\\lt`` / ``\\gt``).
   4. No GitHub CommonMark unescaping hazards inside ``$$ ... $$`` (``\\,``, ``\\;``,
      ``\\!``, ``\\{``, ``\\}``, mid-line ``\\\\``, ``\\thickspace``, ``\\operatorname``,
-     raw ``_``/``^`` inside ``\\text{...}``, or paired emphasis underscores).
+     raw ``_``/``^`` inside ``\\text{...}``, paired emphasis underscores, or list markers).
   5. No unescaped ``|`` inside inline math on Markdown table rows.
   6. All relative Markdown links/images and HTML ``<a href>`` / ``<img src>`` paths
      and ``#anchor`` targets exist (GitHub-compatible Chinese + English slugs).
@@ -20,6 +20,7 @@ Enforced checks:
   9. Global version consistency across ``pyproject.toml``, ``any_gram/__init__.py``,
      ``README.md``, ``README_en.md``, and ``docs/CHANGELOG.md``.
  10. Internal development codename guard across all ``*.md`` and ``tests/test_any_gram.py``.
+ 11. Unit-test count sync in ``tests/README*.md`` and stale parameter-layout guard.
 """
 
 from __future__ import annotations
@@ -38,6 +39,10 @@ _FORBIDDEN_PATTERNS: list[tuple[re.Pattern[str], str]] = [
     (re.compile('旧' + r'\s*0\.2\.0'), 'internal historical-version reference'),
     (re.compile(r'(?<![A-Za-z0-9_])V' + '7' + r'(?![A-Za-z0-9_])'), 'internal dev milestone tag'),
     (re.compile(r'(?<![A-Za-z0-9_])V' + '8' + r'(?![A-Za-z0-9_])'), 'internal dev milestone tag'),
+    (re.compile(r'\bold' + r'\s+0\.2\.0\b', re.IGNORECASE), 'internal historical-version reference'),
+    (re.compile(r'\bR' + r'C\d+\b'), 'internal release-candidate tag'),
+    (re.compile('预' + '发布|' + r'\bpre' + r'release\b', re.IGNORECASE), 'internal prerelease reference'),
+    (re.compile(r'\bAG' + r'MLE1\b'), 'internal format magic codename'),
 ]
 
 
@@ -167,6 +172,9 @@ def check_markdown_file(path: Path, anchor_cache: dict[Path, set[str]]) -> list[
             line0 = l_start + 1
 
             # Rule 4: CommonMark hazards inside $$ blocks.
+            for i, line in enumerate(blk.splitlines(), line0):
+                if re.match(r' {0,3}(?:[-+*]|1[.)])[ \t]+', line):
+                    errs.append(f'{rel}:{i}: list marker splits $$ block; move the operator to the preceding line')
             emp = _emphasis_start(blk)
             if emp is not None:
                 ln = line0 + blk[:emp].count('\n')
@@ -417,6 +425,40 @@ def check_forbidden_terms(md_files: list[Path]) -> list[str]:
     return errs
 
 
+
+def check_test_and_param_sync(md_files: list[Path]) -> list[str]:
+    """Rule 11: check the test count and the public gate arrays in both guides."""
+    errs: list[str] = []
+    test_py = ROOT / 'tests' / 'test_any_gram.py'
+    if test_py.exists():
+        n_tests = len(re.findall(r'^    def test_', test_py.read_text(encoding='utf-8'), flags=re.M))
+        for name in ('README.md', 'README_en.md'):
+            p = ROOT / 'tests' / name
+            if not p.exists():
+                continue
+            txt = p.read_text(encoding='utf-8')
+            m = re.search(r'Ran (\d+) tests', txt)
+            if m and int(m.group(1)) != n_tests:
+                ln = txt[:m.start()].count('\n') + 1
+                errs.append(f'tests/{name}:{ln}: Ran {m.group(1)} tests disagrees with {n_tests} tests in test_any_gram.py')
+    expected = {'base_params': 'float64[7, 4, 3]', 'cache_params': 'float64[324]'}
+    row = re.compile(r'^\|\s*`(\w+_params)`\s*\|\s*`([^`]+)`', re.M)
+    for p in md_files:
+        rel = p.relative_to(ROOT)
+        text = p.read_text(encoding='utf-8')
+        if p.name in ('guide.md', 'guide_en.md'):
+            actual = dict(row.findall(text))
+            if actual != expected:
+                errs.append(f'{rel}:1: expected parameter shapes {expected}, got {actual}')
+        for idx, line in enumerate(text.splitlines(), 1):
+            for name in re.findall(r'`((?!ag_)\w+_params)`', line):
+                if name not in expected:
+                    errs.append(f'{rel}:{idx}: unknown parameter array {name}')
+                elif 'float64[' in line and expected[name] not in line:
+                    errs.append(f'{rel}:{idx}: expected {expected[name]} for {name}')
+    return errs
+
+
 def main() -> int:
     md_files = sorted(p for p in ROOT.rglob('*.md') if '.git' not in p.parts)
     anchor_cache: dict[Path, set[str]] = {}
@@ -426,6 +468,7 @@ def main() -> int:
     errs.extend(check_core_navigation())
     errs.extend(check_version_consistency())
     errs.extend(check_forbidden_terms(md_files))
+    errs.extend(check_test_and_param_sync(md_files))
 
     for p in md_files:
         errs.extend(check_markdown_file(p, anchor_cache))

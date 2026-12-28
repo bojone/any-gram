@@ -1,5 +1,6 @@
 """Python 3.8+ ctypes bindings for the C++17 any-gram engine."""
 
+from concurrent.futures import ThreadPoolExecutor
 import ctypes as c
 from functools import lru_cache
 import hashlib
@@ -25,8 +26,19 @@ Size = c.c_size_t
 Real = c.c_double
 
 
+@lru_cache(maxsize=4)
+def _source_meta(path_str, mtime_ns, size):
+    data = Path(path_str).read_bytes()
+    return hashlib.sha256(data).hexdigest()[:12], (b'#ifdef AG_PART' in data)
+
+
+def _source_info(source):
+    st = source.stat()
+    return _source_meta(str(source), st.st_mtime_ns, st.st_size)
+
+
 def _so_name(source):
-    h12 = hashlib.sha256(source.read_bytes()).hexdigest()[:12]
+    h12, _ = _source_info(source)
     plat = re.sub(r'[^A-Za-z0-9_.-]+', '_', f'{sys.platform}-{platform.machine()}')
     return f'_core.{plat}.{h12}.so'
 
@@ -102,26 +114,88 @@ def _compile_core(source, target):
             file=sys.stderr,
             flush=True,
         )
-    cmd = cxx_cmd + [
+    compile_flags = [
         '-std=c++17',
         '-O3',
         '-fPIC',
-        '-shared',
         '-pthread',
         '-fvisibility=hidden',
         '-fvisibility-inlines-hidden',
     ]
+    link_flags = ['-shared', '-pthread', '-fvisibility=hidden']
+    if any(tok.startswith('-flto') for tok in cxx_cmd):
+        link_flags.append('-O3')
     if sys.platform != 'darwin':
-        cmd.append('-Wl,-s')
+        link_flags.append('-Wl,-s')
+    n_cpu = os.cpu_count() or 1
+    _, has_parts = _source_info(source)
+    use_parallel = (
+        n_cpu >= 2
+        and os.environ.get('ANY_GRAM_SINGLE_TU') != '1'
+        and not any(tok in ('-c', '-S', '-E', '-shared') for tok in cxx_cmd)
+        and has_parts
+    )
     with tempfile.TemporaryDirectory(dir=str(target.parent)) as folder:
         build = Path(folder) / target.name
-        subprocess.run(cmd + [str(source), '-o', str(build)], check=True)
+        if use_parallel:
+            n_parts = 4
+            objs = [Path(folder) / f'_core_p{k}.o' for k in range(1, n_parts + 1)]
+
+            def _compile_part(idx):
+                part = idx + 1
+                subprocess.run(
+                    cxx_cmd + compile_flags + [f'-DAG_PART={part}', '-c', str(source), '-o', str(objs[idx])],
+                    check=True,
+                )
+
+            with ThreadPoolExecutor(max_workers=min(n_parts, n_cpu)) as pool:
+                list(pool.map(_compile_part, range(n_parts)))
+            subprocess.run(
+                cxx_cmd + link_flags + [str(o) for o in objs] + ['-o', str(build)],
+                check=True,
+            )
+        else:
+            subprocess.run(
+                cxx_cmd + compile_flags + link_flags + [str(source), '-o', str(build)],
+                check=True,
+            )
         build.replace(target)
 
 
 def _check(message, fn, args):
     if message is not None:
         raise ValueError(message.decode('utf-8', 'replace'))
+
+
+_CHECKED_SIGS = {
+    'ag_new': [Handle, Handle, Size, Index, Index, c.POINTER(Handle)],
+    'ag_bits': [Handle, Handle, Handle, Size, Index, c.c_bool, c.c_bool, Handle, c.POINTER(Real)],
+    'ag_next_probs': [Handle, Handle, Size, Index, c.c_bool, Handle],
+    'ag_generate': [Handle, Handle, Size, Size, Index, Real, c.c_int64, c.c_uint64, c.c_bool, Handle, c.POINTER(Size)],
+    'ag_base_params': [Handle, Handle],
+    'ag_cache_params': [Handle, Handle],
+    'ag_replace': [Handle, Handle, Size, Handle, Size, c.POINTER(Size)],
+    'ag_delta_bits': [Handle, Handle, Handle, Size, Index, c.c_bool, c.c_bool, c.c_bool, Handle],
+    'ag_save': [Handle, c.c_char_p, c.c_int32],
+    'ag_load': [c.c_char_p, Index, c.c_bool, c.POINTER(Handle), c.POINTER(Index), c.POINTER(Size)],
+}
+
+_SCORE_ARGS = [Handle, Handle, Handle, Size, c.c_int32, Real, c.c_int, Handle]
+_DELETE_ARGS = [
+    Handle, Handle, Handle, Size, Handle, Handle, Handle, Size, c.c_int32, Real,
+    c.c_int, Handle, Handle, Handle,
+]
+_RAW_SIGS = {
+    'ag_num_base_params': ([], Size),
+    'ag_num_cache_params': ([], Size),
+    'ag_free': ([Handle], None),
+    # BytePiece obtains these function pointers directly from get_lib().
+    'ag_fit_trainer': ([Handle, Handle, Size, Index, c.c_int32, Real, Real, c.c_int, c.c_int], Handle),
+    'ag_score_loo': (_SCORE_ARGS, Real),
+    'ag_score_delete_words': (_DELETE_ARGS, c.c_int),
+    'ag_score_ex': (_SCORE_ARGS + [c.c_int], Real),
+    'ag_score_delete_words_ex': (_DELETE_ARGS + [c.c_int], c.c_int),
+}
 
 
 @lru_cache(maxsize=1)
@@ -152,52 +226,16 @@ def library():
             _compile_core(source, target)
 
     lib = c.CDLL(str(target))
-    lib.ag_new.argtypes = [Handle, Handle, Size, Index, Index, c.POINTER(Handle)]
-    lib.ag_bits.argtypes = [
-        Handle, Handle, Handle, Size, Index, c.c_bool, c.c_bool, c.c_bool, Handle, c.POINTER(Real),
-    ]
-    lib.ag_next_probs.argtypes = [Handle, Handle, Size, Index, c.c_bool, c.c_bool, Handle]
-    lib.ag_generate.argtypes = [
-        Handle, Handle, Size, Size, Index, Real, c.c_int64, c.c_uint64,
-        c.c_bool, c.c_bool, Handle, c.POINTER(Size),
-    ]
-    lib.ag_base_params.argtypes = [Handle, Handle]
-    lib.ag_cache_params.argtypes = [Handle, Handle]
-    lib.ag_cls_params.argtypes = [Handle, Handle]
-    lib.ag_cls_labels.argtypes = [Handle, Handle]
-    lib.ag_replace.argtypes = [Handle, Handle, Size, Handle, Size, c.POINTER(Size)]
-    lib.ag_delta_bits.argtypes = [
-        Handle, Handle, Handle, Size, Index, c.c_bool, c.c_bool, c.c_bool, c.c_bool, Handle,
-    ]
-    lib.ag_save.argtypes = [Handle, c.c_char_p, c.c_int32, c.c_int32]
-    lib.ag_load.argtypes = [
-        c.c_char_p, Index, c.c_bool, c.POINTER(Handle),
-        c.POINTER(Index), c.POINTER(Size),
-    ]
-
-    for fn in (
-        lib.ag_new,
-        lib.ag_bits,
-        lib.ag_next_probs,
-        lib.ag_generate,
-        lib.ag_base_params,
-        lib.ag_cache_params,
-        lib.ag_cls_params,
-        lib.ag_cls_labels,
-        lib.ag_replace,
-        lib.ag_delta_bits,
-        lib.ag_save,
-        lib.ag_load,
-    ):
+    for name, argtypes in _CHECKED_SIGS.items():
+        fn = getattr(lib, name)
+        fn.argtypes = argtypes
         fn.restype = c.c_char_p
         fn.errcheck = _check
-
-    lib.ag_num_base_params.argtypes = []
-    lib.ag_num_base_params.restype = Size
-    lib.ag_num_cache_params.argtypes = []
-    lib.ag_num_cache_params.restype = Size
-    lib.ag_num_cls_params.argtypes = []
-    lib.ag_num_cls_params.restype = Size
-    lib.ag_free.argtypes = [Handle]
-    lib.ag_free.restype = None
+    for name, (argtypes, restype) in _RAW_SIGS.items():
+        fn = getattr(lib, name)
+        fn.argtypes = argtypes
+        fn.restype = restype
     return lib
+
+
+get_lib = library

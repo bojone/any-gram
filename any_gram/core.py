@@ -1,4 +1,4 @@
-"""All-order LOO-MLE language model on an editable corpus."""
+"""All-order hierarchical gated LOO-MLE language model on an editable corpus."""
 
 from array import array
 from collections.abc import Iterable
@@ -18,20 +18,18 @@ from ._binding import Handle, Index, Real, Size, library
 MAX_VOCAB = 2**23 - 1
 _UINT32_MAX = 2**32 - 1
 _BASE_PARAMS_SHAPE = (7, 4, 3)
-_CACHE_PARAMS = 16
-_CLS_PARAMS = 24
+_CACHE_PARAMS = 324
 
 
 def _verified_library():
     lib = library()
     n_base = int(lib.ag_num_base_params())
     n_cache = int(lib.ag_num_cache_params())
-    n_cls = int(lib.ag_num_cls_params())
     expected_base = math.prod(_BASE_PARAMS_SHAPE)
-    if n_base != expected_base or n_cache != _CACHE_PARAMS or n_cls != _CLS_PARAMS:
+    if n_base != expected_base or n_cache != _CACHE_PARAMS:
         raise RuntimeError(
-            f'ABI parameter mismatch: C++ ({n_base}, {n_cache}, {n_cls}) '
-            f'!= Python ({expected_base}, {_CACHE_PARAMS}, {_CLS_PARAMS})'
+            f'ABI parameter mismatch: C++ ({n_base}, {n_cache}) '
+            f'!= Python ({expected_base}, {_CACHE_PARAMS})'
         )
     return lib
 
@@ -42,14 +40,17 @@ def _bool_flag(value, name):
     raise ValueError(f'{name} must be a bool, got {value!r}')
 
 
+def _int_arg(value, name, lo=None, hi=None):
+    if isinstance(value, (bool, np.bool_)) or not isinstance(value, (int, np.integer)):
+        raise ValueError(f'{name} must be an integer, got {value!r}')
+    v = int(value)
+    if (lo is not None and v < lo) or (hi is not None and v > hi):
+        raise ValueError(f'{name} must be in [{lo}, {hi}], got {v}')
+    return v
+
+
 def _positive(value, name, maximum):
-    if (
-        isinstance(value, (int, np.integer))
-        and not isinstance(value, (bool, np.bool_))
-        and 1 <= int(value) <= maximum
-    ):
-        return int(value)
-    raise ValueError(f'{name} must be an integer in [1, {maximum}], got {value!r}')
+    return _int_arg(value, name, 1, maximum)
 
 
 def _is_order_seq(order):
@@ -146,9 +147,13 @@ def _pack(docs):
                     out[pos:pos + ln] = _ids(d, MAX_VOCAB, _UINT32_MAX)
                     pos += ln
             return out, lens
-    pieces = [_ids(doc, MAX_VOCAB, _UINT32_MAX) for doc in docs]
-    lens = np.asarray([len(p) for p in pieces], dtype=np.uint32)
-    return np.concatenate(pieces) if pieces else np.empty(0, np.uint32), lens
+    flat, lengths = bytearray(), array('I')
+    for doc in docs:
+        part = _ids(doc, MAX_VOCAB, _UINT32_MAX)
+        flat.extend(part.view(np.uint8))
+        lengths.append(len(part))
+        del doc, part  # Allow the iterator to resize its buffer on the next yield.
+    return np.frombuffer(flat, dtype=np.uint32), np.asarray(lengths, dtype=np.uint32)
 
 
 def _prefix(values, vocab):
@@ -190,6 +195,7 @@ def _pack_rules(rules, vocab):
             else:
                 ids.extend(part)
             offsets.append(len(ids))
+        del old, new, part  # Release borrowed buffers before advancing the iterator.
     return np.asarray(ids, dtype=np.uint32), np.asarray(offsets, dtype=np.uint32)
 
 
@@ -220,8 +226,7 @@ class AnyGram:
     """All-order interpolated LOO-MLE language model over uint32 token IDs.
 
     Supports any query order from ``1`` up to ``'inf'`` (unbounded context),
-    optional online document-prefix cache (``cache=True``), hierarchical
-    word-class smoothing (``cls=True``), corpus editing (``replace``),
+    optional online document-prefix caching (``cache=True``), corpus editing (``replace``),
     deterministic perturbation scoring (``delta_bits`` / ``delta_bpb``),
     next-token distributions (``ntp``), autoregressive generation (``gen``),
     and zero-copy mmap persistence (``save`` / ``load``).
@@ -252,8 +257,10 @@ class AnyGram:
         return self._tokens
 
     def fit(self, docs, vocab_size=None):
-        """Build the suffix index and fit the 84 global LOO-MLE discount parameters.
+        """Build the suffix index and calibrate 408 gates in one leave-one-document-out pass.
 
+        The 84 base discounts and 313 higher-order cache gates share the unbounded-order
+        objective. The 11 unigram cache gates use the order-one objective.
         ``docs`` may be an iterable of 1D integer sequences or a 2-tuple
         ``(flat, lens)`` of 1D NumPy arrays representing pre-packed documents.
         """
@@ -304,27 +311,25 @@ class AnyGram:
                 self._tokens += hits.value * (len(b) - len(a))
             return int(hits.value)
 
-    def save(self, path, cache=None, cls=None):
-        """Serialize the fitted model atomically to disk in AGMLE1 v4 SectionTable format.
+    def save(self, path, cache=None):
+        """Atomically save the index, training corpus and gates in ANYGRAM2 format.
 
-        ``cache`` / ``cls`` control optional sections:
-        ``None`` saves each section if already fitted in memory (no extra work),
-        ``True`` ensures it is fitted before saving, and ``False`` omits it.
+        ``cache=None`` writes cache parameters if available. ``True`` computes them
+        if necessary, and ``False`` omits the cache section.
         """
-        c_mode = -1 if cache is None else (1 if _bool_flag(cache, 'cache') else 0)
-        g_mode = -1 if cls is None else (1 if _bool_flag(cls, 'cls') else 0)
+        cache_mode = -1 if cache is None else int(_bool_flag(cache, 'cache'))
         with self._lock:
             self._require_model()
             dst = Path(path)
             dst.parent.mkdir(parents=True, exist_ok=True)
             with tempfile.TemporaryDirectory(dir=dst.parent) as folder:
                 tmp = Path(folder) / 'model.agm'
-                self._lib.ag_save(self._handle, os.fsencode(tmp), c_mode, g_mode)
+                self._lib.ag_save(self._handle, os.fsencode(tmp), cache_mode)
                 tmp.replace(dst)
 
     @classmethod
     def load(cls, path, n_threads=1, *, verify=False):
-        """Zero-copy mmap-load a saved AGMLE1 model (``verify=True`` checks xxHash64)."""
+        """Zero-copy mmap-load a saved ANYGRAM2 model (``verify=True`` checks xxHash64)."""
         nt = _positive(n_threads, 'n_threads', _UINT32_MAX)
         verify_flag = _bool_flag(verify, 'verify')
         lib = _verified_library()
@@ -358,6 +363,12 @@ class AnyGram:
                 self._vocab_size = None
                 self._tokens = 0
 
+    def __copy__(self):
+        raise TypeError('AnyGram instances cannot be copied')
+
+    def __deepcopy__(self, memo):
+        raise TypeError('AnyGram instances cannot be copied')
+
     def __enter__(self):
         return self
 
@@ -376,46 +387,26 @@ class AnyGram:
         if not self._handle:
             raise RuntimeError('fit the model first')
 
-    @property
-    def base_params(self):
-        """Learned 84-parameter LOO-MLE base discounts with shape ``(7, 4, 3)``."""
+    def _read_array(self, c_fn, shape):
         with self._lock:
             self._require_model()
-            out = np.empty(_BASE_PARAMS_SHAPE, dtype=np.float64)
-            self._lib.ag_base_params(self._handle, out.ctypes.data)
+            out = np.empty(shape, dtype=np.float64)
+            c_fn(self._handle, out.ctypes.data)
             return out
+
+    @property
+    def base_params(self):
+        """Calibrated 84-parameter base discounts with shape ``(7, 4, 3)``."""
+        return self._read_array(self._lib.ag_base_params, _BASE_PARAMS_SHAPE)
 
     @property
     def cache_params(self):
-        """Learned 16-parameter LOO-MLE prefix-cache weights (lazily fitted on first access)."""
-        with self._lock:
-            self._require_model()
-            out = np.empty(_CACHE_PARAMS, dtype=np.float64)
-            self._lib.ag_cache_params(self._handle, out.ctypes.data)
-            return out
+        """Calibrated 324-parameter prefix-cache gate probabilities (313 inf + 11 order-1)."""
+        return self._read_array(self._lib.ag_cache_params, _CACHE_PARAMS)
 
-    @property
-    def cls_params(self):
-        """Learned 24-parameter LOO-MLE word-class weights (lazily fitted on first access)."""
-        with self._lock:
-            self._require_model()
-            out = np.empty(_CLS_PARAMS, dtype=np.float64)
-            self._lib.ag_cls_params(self._handle, out.ctypes.data)
-            return out
-
-    @property
-    def cls_labels(self):
-        """Deterministic hierarchical 256->64 word-class label per token ID (lazily fitted)."""
-        with self._lock:
-            self._require_model()
-            out = np.empty(self._vocab_size, dtype=np.uint8)
-            self._lib.ag_cls_labels(self._handle, out.ctypes.data)
-            return out
-
-    def _eval_bits(self, packed, order, loo, cache, cls, output=None):
+    def _eval_bits(self, packed, order, loo, cache, output=None):
         drop = _loo(loo)
         use_cache = _bool_flag(cache, 'cache')
-        use_cls = _bool_flag(cls, 'cls')
         multi = _is_order_seq(order)
         if output is not None and multi:
             raise ValueError('token_wise=True requires a single order, not a sequence')
@@ -442,7 +433,7 @@ class AnyGram:
                 out_ptr = None if output is None else output.ctypes.data
                 self._lib.ag_bits(
                     self._handle, words, lengths, n, k, drop,
-                    use_cache, use_cls, out_ptr, c.byref(total),
+                    use_cache, out_ptr, c.byref(total),
                 )
                 return float(total.value)
 
@@ -451,7 +442,7 @@ class AnyGram:
                 return np.asarray([by_order[k] for k in orders], dtype=np.float64)
             return run_k(single_k)
 
-    def bits(self, docs, order='inf', loo=False, cache=False, cls=False, token_wise=False):
+    def bits(self, docs, order='inf', loo=False, cache=False, token_wise=False):
         """Total bits (float or 1D array for order sequences), or per-token bits if ``token_wise``.
 
         ``docs`` may be an iterable of 1D sequences or a packed ``(flat, lens)`` 2-tuple.
@@ -460,50 +451,51 @@ class AnyGram:
         x, lens = _pack(docs)
         if tw:
             values = np.empty(len(x), dtype=np.float64)
-            self._eval_bits((x, lens), order, loo, cache, cls, output=values)
+            self._eval_bits((x, lens), order, loo, cache, output=values)
             return np.split(values, lens.cumsum()[:-1].astype(np.intp)) if len(lens) else []
-        return self._eval_bits((x, lens), order, loo, cache, cls)
+        return self._eval_bits((x, lens), order, loo, cache)
 
-    def train_bits(self, order='inf', loo=True, cache=False, cls=False):
+    def train_bits(self, order='inf', loo=True, cache=False):
         """Total bits on the stored training corpus (excluding each document by default)."""
-        return self._eval_bits(None, order, loo, cache, cls)
+        return self._eval_bits(None, order, loo, cache)
 
-    def bpb(self, docs, byte_lens, order='inf', loo=False, cache=False, cls=False):
+    @staticmethod
+    def _scale_bpb(bits_val, size):
+        if not size:
+            return bits_val
+        return (bits_val / size) if isinstance(bits_val, np.ndarray) else float(bits_val / size)
+
+    def bpb(self, docs, byte_lens, order='inf', loo=False, cache=False):
         """Bits per byte on ``docs`` (float or 1D array matching order sequences)."""
         x, lens = _pack(docs)
         size = _total_bytes(byte_lens, len(x))
-        b = self._eval_bits((x, lens), order, loo, cache, cls)
-        if not size:
-            return b
-        return (b / size) if isinstance(b, np.ndarray) else float(b / size)
+        return self._scale_bpb(self._eval_bits((x, lens), order, loo, cache), size)
 
-    def train_bpb(self, byte_lens, order='inf', loo=True, cache=False, cls=False):
+    def train_bpb(self, byte_lens, order='inf', loo=True, cache=False):
         """Training bits per byte (float or 1D array matching order sequences)."""
         with self._lock:
             self._require_model()
             size = _total_bytes(byte_lens, self._tokens)
-            b = self._eval_bits(None, order, loo, cache, cls)
-        if not size:
-            return b
-        return (b / size) if isinstance(b, np.ndarray) else float(b / size)
+            return self._scale_bpb(self._eval_bits(None, order, loo, cache), size)
 
-    def ppl(self, docs, order='inf', loo=False, cache=False, cls=False):
+    def ppl(self, docs, order='inf', loo=False, cache=False):
         """Perplexity per token: ``2 ** (total_bits / max(n_tokens, 1))``."""
         _single_order(order, 'ppl')
         x, lens = _pack(docs)
-        b = self._eval_bits((x, lens), order, loo, cache, cls)
+        b = self._eval_bits((x, lens), order, loo, cache)
         return float(2.0 ** (b / max(len(x), 1)))
 
-    def delta_bits(self, rules, order='inf', loo=True, cache=False, cls=False, exact=False):
+    def delta_bits(self, rules, order='inf', loo=True, cache=False, exact=False):
         """Independent bit delta (``after - before``) per rule; negative means fewer bits.
 
-        ``exact=False`` uses a fast estimate for eligible batches and otherwise
-        falls back to the warm-start refits requested by ``exact=True``.
-        At order one without caching, both modes use the count formula.
+        ``exact=False`` uses frozen-gate analytical perturbation for eligible batches
+        (unbounded-order Turbo, order-2 BigramDelta, order-1 UnigramCache) and falls
+        back to frozen-gate/refit scoring for unsupported batches. ``exact=True``
+        runs full per-rule joint recalibration from the universal seed.
+        At order one without caching, both modes use the exact count formula.
         """
         ex_flag = _bool_flag(exact, 'exact')
         use_cache = _bool_flag(cache, 'cache')
-        use_cls = _bool_flag(cls, 'cls')
         n = _single_order(order, 'delta_bits')
         drop = _loo(loo)
         with self._lock:
@@ -513,39 +505,35 @@ class AnyGram:
             if len(deltas):
                 self._lib.ag_delta_bits(
                     self._handle, ids.ctypes.data, offsets.ctypes.data,
-                    len(deltas), n, drop, use_cache, use_cls, ex_flag, deltas.ctypes.data,
+                    len(deltas), n, drop, use_cache, ex_flag, deltas.ctypes.data,
                 )
             return deltas
 
-    def delta_bpb(self, rules, byte_lens, order='inf', loo=True, cache=False, cls=False,
-                  exact=False):
+    def delta_bpb(self, rules, byte_lens, order='inf', loo=True, cache=False, exact=False):
         """Independent bits-per-byte delta (``after - before``) per rule; negative is better."""
         _single_order(order, 'delta_bpb')
         with self._lock:
             self._require_model()
             size = _total_bytes(byte_lens, self._tokens)
-            db = self.delta_bits(
-                rules, order=order, loo=loo, cache=cache, cls=cls, exact=exact,
-            )
+            db = self.delta_bits(rules, order=order, loo=loo, cache=cache, exact=exact)
         return db / size if size else db
 
-    def ntp(self, prefix=(), order='inf', cache=False, cls=False):
+    def ntp(self, prefix=(), order='inf', cache=False):
         """Return the exact next-token probability distribution ``P(. | prefix)`` as float64[V]."""
         k = _single_order(order, 'ntp')
         use_cache = _bool_flag(cache, 'cache')
-        use_cls = _bool_flag(cls, 'cls')
         with self._lock:
             self._require_model()
             pref = _prefix(prefix, self._vocab_size)
             out = np.empty(self._vocab_size, dtype=np.float64)
             pref_ptr = pref.ctypes.data if pref.size else None
             self._lib.ag_next_probs(
-                self._handle, pref_ptr, len(pref), k, use_cache, use_cls, out.ctypes.data,
+                self._handle, pref_ptr, len(pref), k, use_cache, out.ctypes.data,
             )
             return out
 
     def gen(self, prefix=(), max_tokens=64, order='inf', temperature=1.0,
-            eos_token=None, seed=None, cache=False, cls=False):
+            eos_token=None, seed=None, cache=False):
         """Autoregressively sample up to ``max_tokens`` new token IDs given an optional prefix.
 
         ``temperature=0.0`` selects deterministic greedy decoding (smallest ID on ties).
@@ -553,42 +541,18 @@ class AnyGram:
         """
         k = _single_order(order, 'gen')
         use_cache = _bool_flag(cache, 'cache')
-        use_cls = _bool_flag(cls, 'cls')
-        if (
-            isinstance(max_tokens, (bool, np.bool_))
-            or not isinstance(max_tokens, (int, np.integer))
-        ):
-            raise ValueError(f'max_tokens must be a non-negative integer, got {max_tokens!r}')
-        max_tokens = int(max_tokens)
-        if max_tokens < 0 or max_tokens > _UINT32_MAX:
-            raise ValueError(f'max_tokens must be in [0, {_UINT32_MAX}], got {max_tokens}')
+        max_tokens = _int_arg(max_tokens, 'max_tokens', 0, _UINT32_MAX)
         if (
             isinstance(temperature, (bool, np.bool_))
             or not isinstance(temperature, (int, float, np.number))
+            or not (math.isfinite(float(temperature)) and float(temperature) >= 0.0)
         ):
             raise ValueError(
                 f'temperature must be a non-negative finite number, got {temperature!r}'
             )
         temp = float(temperature)
-        if not (math.isfinite(temp) and temp >= 0.0):
-            raise ValueError(
-                f'temperature must be a non-negative finite number, got {temperature!r}'
-            )
-        if eos_token is not None:
-            if (
-                isinstance(eos_token, (bool, np.bool_))
-                or not isinstance(eos_token, (int, np.integer))
-            ):
-                raise ValueError(f'eos_token must be an integer or None, got {eos_token!r}')
-            eos = int(eos_token)
-        else:
-            eos = -1
-        if seed is None:
-            seed_u64 = secrets.randbits(64)
-        else:
-            if isinstance(seed, (bool, np.bool_)) or not isinstance(seed, (int, np.integer)):
-                raise ValueError(f'seed must be an integer or None, got {seed!r}')
-            seed_u64 = int(seed) & ((1 << 64) - 1)
+        eos = -1 if eos_token is None else _int_arg(eos_token, 'eos_token')
+        seed_u64 = secrets.randbits(64) if seed is None else (_int_arg(seed, 'seed') & ((1 << 64) - 1))
         with self._lock:
             self._require_model()
             if eos_token is not None and not (0 <= eos < self._vocab_size):
@@ -603,6 +567,6 @@ class AnyGram:
             pref_ptr = pref.ctypes.data if pref.size else None
             self._lib.ag_generate(
                 self._handle, pref_ptr, len(pref), max_tokens, k, temp,
-                eos, seed_u64, use_cache, use_cls, out.ctypes.data, c.byref(out_len),
+                eos, seed_u64, use_cache, out.ctypes.data, c.byref(out_len),
             )
             return out[:int(out_len.value)].tolist()

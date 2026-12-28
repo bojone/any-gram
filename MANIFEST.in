@@ -1,5 +1,6 @@
 include README.md README_en.md LICENSE pyproject.toml
 include any_gram/*.py any_gram/_core.cpp
+recursive-include tools *.py *.md
 recursive-include docs *.md *.svg *.csv
 recursive-include tests *.py *.md
 global-exclude *.so *.pyd *.so.lock *.agm *.py[cod] __pycache__

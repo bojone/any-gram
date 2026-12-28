@@ -4,11 +4,32 @@
 
 ## [0.2.0]
 
-- **Any-order language modeling.** The base model fits 84 discounts using an unbounded-order, document-level leave-one-out objective. All query orders share one index. `bits()` and `bpb()` support multi-order scoring. See [Algorithm](algorithm_en.md).
-- **Document prefix cache and word-class modeling.** `cache=True` uses statistics from the current document prefix. `cls=True` shares statistics among words with similar successor distributions. The extensions can be enabled separately or together. `save()` accepts a choice of extensions to store. See the [Guide](guide_en.md).
-- **Replacement perturbations.** `delta_bits()` and `delta_bpb()` return the change in total bits and BPB, respectively, for each rule. Negative values indicate lower loss. The API supports batch estimation, verification by refitting with `exact=True`, and corpus edits with `replace()`. See [Replacement perturbations](perturbation_en.md).
+**One-pass leave-one-out calibration and document-prefix caching.** `fit()` builds a suffix index once and calibrates **408 gates** in one document-level leave-one-out pass. Set `order` at query time to compare prediction costs from unigram to unbounded order on one model. Queries use the base by default. Set `cache=True` to incorporate statistics from the part of the current document already read.
 
-**Upgrading from 0.1.3:** Refit and save the model from the original tokenized corpus. `order` specifies the query order, `bits()` returns total bits, and `loo=True` excludes one matching training document. See the [API reference](guide_en.md#7-api-reference).
+### Upgrading from 0.1.3
+
+- **Scoring and generation.** Use `bits(docs)` for total bits and `bits(docs, token_wise=True)` for per-token costs grouped by document. `train_bits()` and `train_bpb()` score the stored training corpus directly. `ntp()` returns the next-token distribution and `gen()` generates a continuation. Methods that accept multiple orders evaluate each distinct order once and return results in input order. See the [API reference](guide_en.md#7-api-reference).
+- **Leave-one-out scoring.** `loo` changes from an overlap threshold to a Boolean switch. `loo=True` excludes one copy of an exact whole-document match while keeping the gates fixed. Leave-one-out scoring defaults to off for external documents and on for training-set scoring and replacement perturbation.
+- **Model files.** `load()` reads `ANYGRAM2`. Run `python tools/convert_v1.py old.agm new.agm` to refit and save a model from the token stream in an `ANYGRAM1` file. Legacy unigram-only files store only frequencies and require refitting from the original corpus.
+
+### Model and calibration
+
+- **84 base gates** (`base_params`, `float64[7, 4, 3]`). Interpolated Modified Kneser–Ney uses raw counts at the finite-order top layer and distinct left-neighbor counts at backoff layers. Discounts depend on order, row total, and successor count. Orders eight and above share parameters while retaining their respective context lengths.
+- **324 document-prefix cache gates** (`cache_params`, `float64[324]`). All orders can use within-document token frequencies. Higher orders also match suffixes of up to 64 tokens. The cache updates after each prediction and resets at document boundaries.
+- **Two calibration objectives.** The unbounded-order objective jointly calibrates 397 gates (84 base + 313 higher-order cache). A separate unigram objective calibrates the remaining 11 cache gates. Each takes one projected fixed-point step from the modes of centered Beta priors. See [Algorithm](algorithm_en.md).
+
+### Replacement perturbation and BytePiece integration
+
+- `delta_bits()` and `delta_bpb()` evaluate each split, merge, or general sequence replacement independently. Negative values indicate savings. Rules can introduce new IDs. Batched splits use order-specific paths; `exact=True` checks each rule individually, rebuilding the index and recalibrating as needed. Both modes use a closed-form count formula for unigrams without caching.
+- `replace()` applies non-overlapping matches from left to right within each document. Consecutive edits trigger a single rebuild on the next query or save.
+- BytePiece 1.0.1 can call `ag_score_loo` and `ag_score_delete_words` directly. Both default to the base without caching. `ag_score_ex` and `ag_score_delete_words_ex` accept only `0` (base) or `1` (enable the document-prefix cache) for `options`. See [Replacement perturbation](perturbation_en.md).
+
+### Storage and construction
+
+- `ANYGRAM2` uses an 832-byte header and the `F408` parameter schema. `save(path, cache=None)` atomically writes a single `.agm` file containing the base index, base gates, training tokens, and document boundaries. By default it includes cache parameters already calibrated in memory. `cache=True` ensures their inclusion; `cache=False` omits the section. After loading, the model reconstructs missing cache parameters from the stored corpus on first use.
+- `AnyGram.load()` maps large arrays with read-only `mmap`; `verify=True` adds a full-file xxHash64 checksum check and index validation. Index fields widen independently by value range. Edges use 5 to 8 bytes and position pairs use 8 to 10 bytes. The first local build compiles the C++17 core in parallel and caches the binary. See [Implementation](implementation_en.md).
+
+[Benchmarks](benchmarks_en.md) · [Engine comparison](distinction_en.md) · [Test suite](../tests/README_en.md)
 
 ---
 

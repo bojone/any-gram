@@ -2,264 +2,143 @@
 
 # 引擎对比与选型
 
-infini-gram、KenLM 和 any-gram 均使用语料统计，但在检索能力、查询阶数和平滑方式上有所区别。本页概述三者的适用场景，并在统一的语料、分词和计分单位下比较 any-gram 与 KenLM 的预测损失、模型体积、打分吞吐量和加载时间。
+查找原文、给解码候选排序和评测分词方案都要用到语料统计。下面用一个未见三元组说明各引擎怎样利用上下文，再用六组中英代码混合语料比较 KenLM 与 any-gram 的预测代价和模型体积。
 
-[1. 适用场景](#1-引擎定位与适用场景) · [2. 实验设置](#2-对照实验设计) · [3. 损失与体积](#3-预测损失与模型体积) · [4. 速度与加载](#4-打分吞吐与加载时间) · [5. 复算与示例](#5-实验数据与复现示例) · [数据表](assets/engine_comparison.csv)
+[1. 选型](#1-按任务选引擎) · [2. 计数](#2-同一段上文的三种计数) · [3. 复算](#3-逐词核对预测代价) · [4. 同语料实测](#4-同语料实测) · [实测数据 CSV](assets/engine_comparison.csv)
 
-## 1. 引擎定位与适用场景
+## 1. 按任务选引擎
 
-| 任务 | 代表引擎 | 主要评测指标与功能 |
+| 任务 | 建议起点 | 需要考虑的取舍 |
 | :--- | :--- | :--- |
-| 原文片段的出现次数与位置 | [infini-gram](https://infini-gram.io/) | 精确匹配、文档定位及可索引语料规模。 |
-| 固定阶语言模型打分，如解码时的候选排序 | [KenLM](https://github.com/kpu/kenlm) | 固定阶数下哈希表 `probing` 的查询速度及量化前缀树 `trie-q8` 的文件大小。 |
-| 分词方案、查询阶数、文档前缀缓存及词类建模的评测 | [any-gram](guide.md) | 同一批原文的每字节比特数（BPB）。每种分词方案的各阶查询共用一个基座，扩展按需拟合。`delta_bits()` 支持词表调整前的候选筛选。 |
+| 查原文片段的频次、位置和来源文档 | [infini-gram](https://infini-gram.io/) 的后缀数组索引 | 保留匹配位置，可按最长匹配后缀估计经验分布。用它单独计算对数损失时，要检查零概率。 |
+| 在解码器中复用固定阶模型，给大量候选扩展打分 | [KenLM](https://github.com/kpu/kenlm) 的增量打分接口 | 训练时指定最高阶。可将同一 ARPA 模型转为 `probing` 哈希表或压缩 `trie`，按内存预算和实测延迟选布局。 |
+| 比较多个查询阶数、篇内适应或分词方案 | [any-gram](guide.md) 的 `bpb()`、`train_bpb()` 和 `delta_bits()` | 每种分词方案拟合一次；同一索引支持任意阶查询、文档级留一和可选的前缀缓存。可先筛选替换规则，再重训验证候选词表。 |
 
-### 精确匹配与平滑概率
+## 2. 同一段上文的三种计数
 
-假设训练集中「每晚 读」后面只出现过「书」，而「读」后面既有「书」也有「报」。
+训练集有五篇文档：`ABX`、`ABX`、`ABX`、`CBY`、`DBY`。每个字母是一个 token，重复文档分别计数，匹配不跨篇。测试文档是 `ABYABY`。预测第 3 和第 6 个 token 时，最后两个 token 都是 `AB`。
 
-- **检索**：「每晚 读 报」的精确匹配次数为 0，可直接用于语料重合度检查。
-- **预测**：在上文「每晚 读」下，「报」的相对频率为 0。平滑模型利用较短上文「读」的统计量，仍可为「报」分配正概率。
+下表列出折扣和插值前的计数。原始频次统计出现次数；续接计数统计不同左邻数，文首算一种左邻。篇内前缀只包含预测时已经读到的 token。
 
-infini-gram 可根据最长匹配后缀给出经验分布，也可与其他模型插值。如果只用未平滑的分布，一个真实词被赋予零概率就会让理论对数损失发散。以下 BPB、文件和速度实验比较 any-gram 与 KenLM 两种平滑模型。
+| 取数位置 | 上文 | X | Y | 怎样得到 |
+| :--- | :---: | ---: | ---: | :--- |
+| 训练集原始频次 | `AB` | 3 | 0 | 三篇 `ABX`，没有 `ABY`。 |
+| 训练集原始频次 | `B` | 3 | 2 | `BX` 出现三次，`BY` 出现两次。 |
+| 训练集不同左邻数 | `B` | 1 | 2 | `BX` 左侧只有 `A`；`BY` 左侧有 `C` 和 `D`。 |
+| 训练集不同左邻数 | `AB` | 1 | 0 | 三个 `ABX` 都从文首开始，共用一种左邻。 |
+| 篇内前缀 `AB` | `AB` | 0 | 0 | 还没读到第一个 `Y`。 |
+| 篇内前缀 `ABYAB` | `AB` | 0 | 1 | 第一个 `ABY` 已经完整出现。 |
 
-## 2. 对照实验设计
+**精确匹配。** `AB` 是两处都能在训练集中找到后继的最长匹配后缀。按 infini-gram 的未平滑相对频率估计，`Y` 的条件概率是 `0/3`。检索时这正好回答了 `ABY` 是否出现过。计算对数损失时，这一个零概率就会使总损失发散；可另与平滑分布插值。
 
-### 2.1 语料与分词设置
+**固定三阶。** 用 KenLM 的 `lmplz` 训练三阶 Modified Kneser–Ney 模型，或查询 any-gram 的 `order=3` 基座时，顶层 `AB` 使用原始频次，回退到 `B` 时使用不同左邻数。即使 `ABY` 没有出现过，`BY` 仍提供正概率。两种引擎的折扣估计和文首处理有差异，最终概率可以不同。
 
-实验使用中文、英文和代码混合语料。每种训练规模配两套 BytePiece 0.9.3 从左到右（L2R）的词表，`k` 代表一千个词项。一行代表一组实验。组内两种引擎使用相同的分词结果和文档边界；换词表时，重新编码训练集和留出集，再训练两种模型。
+**切换阶数。** 在同一 any-gram 索引上改为 `order=2`，`B` 成了顶层，计数从 `(1, 2)` 变为 `(3, 2)`。改为 `order='inf'`，`AB` 也用不同左邻数，计数从 `(3, 0)` 变为 `(1, 0)`。因此，比较阶数时还要看哪些行采用了原始频次，详见[算法原理](algorithm.md)。
 
-| 训练规模 · 词表 | 训练篇数 | 训练 token | 评测 token | 未见 ID 位置数 | 计时 token |
-| :--- | ---: | ---: | ---: | ---: | ---: |
-| 900 MB · 100k | 439,889 | 166,655,405 | 177,712,944 | 12 | 4,713,690 |
-| 900 MB · 16k | 439,889 | 238,989,596 | 249,805,020 | 12 | 6,623,767 |
-| 300 MB · 50k | 172,439 | 59,438,271 | 66,538,018 | 54 | 5,297,801 |
-| 300 MB · 16k | 172,439 | 75,622,521 | 83,572,094 | 54 | 6,646,329 |
-| 96 MB · 50k | 47,918 | 19,592,818 | 20,341,641 | 26 | 5,053,194 |
-| 96 MB · 16k | 47,918 | 25,195,207 | 25,552,757 | 25 | 6,359,827 |
+**启用缓存。** 三阶基座在两处看到的都是 `AB`。设 `cache=True` 后，模型还使用篇内词频和已读前缀中的后缀匹配。第二处可利用第一次出现的 `ABY`。若把 `ABYABY` 拆成两篇 `ABY`，两篇都会从空缓存开始。缓存后缀匹配深度至多为 64 个 token，有限阶时还受 `order - 1` 限制；一阶只使用篇内词频。
 
-**未见 ID** 指在指定词表内、训练词流中没有出现的 ID。上表按它们在完整留出集中的出现次数计数。例如 `900 MB · 100k` 的 100,000 个词项中有 99,947 个在训练时出现过，留出集中有 12 个位置用到了其余 ID。any-gram 对各 ID 分别平滑，KenLM 评分器将查不到的 ID 映射到 `<unk>`。
+## 3. 逐词核对预测代价
 
-本页的 `900 MB · 100k` 与[性能基准](benchmarks.md)的 `900M` 同为约 900 MB 的训练原文，但分词方案不同。前者含 166,655,405 个 token，后者含 162,615,111 个 token。本页各档另有配套留出集。
+### 3.1 any-gram：比较两次预测和文档边界
 
-### 2.2 预测损失与吞吐量的评测集
-
-**预测代价**用完整留出集。分别累加中文、英文和代码的预测比特数，再除以三域原文的 UTF-8 总字节数。**打分速度**用固定的文档子集：从每个域的第一篇开始取，直到原文字节数首次达到 8,000,000，保留最后一篇全文。
-
-| 训练规模 | 评测总字节数 | 计时字节数 | 计时篇数 |
-| :--- | ---: | ---: | ---: |
-| 900 MB | 900,037,372 | 24,003,290 | 12,176 |
-| 300 MB | 300,021,065 | 24,044,079 | 9,564 |
-| 96 MB | 96,012,916 | 24,062,370 | 10,205 |
-
-### 2.3 各引擎的打分配置
-
-- **any-gram 0.2.0**：每组拟合并保存一个基座，用 `bits(..., loo=False)` 查询三阶、六阶和无穷阶。`900 MB · 100k` 还保存一个带两种扩展的文件，以便分别测量三种扩展配置。每篇从空前文开始。
-- **KenLM 0.3.0**：用 `lmplz --discount_fallback` 训练固定阶模型。每组都测六阶，`900 MB · 100k` 加测三阶。每个阶数从同一份 ARPA 导出 `probing` 与 `trie-q8` 两种二进制布局。后者对概率和回退权重各用 8 位量化，并使用偏移数组压缩指针（`-q 8 -b 8 -a 64`）。每篇从 `<s>` 状态开始。
-
-两边都只累计文档中实际 token 的代价，篇末不额外预测 `</s>`。KenLM 返回以 10 为底的对数概率，换算为比特时乘以 $`-1/\log_{10}2`$。
-
-## 3. 预测损失与模型体积
-
-### 3.1 完整留出集的 BPB
-
-六阶结果对应相同的上文长度限制。any-gram 另在同一索引上评测无穷阶（`∞`，即 `order='inf'`）。BPB 越低越好。
-
-| 训练集 · 词表 | KenLM-6 probing | KenLM-6 trie-q8 | any-gram 3 | any-gram 6 | any-gram ∞ |
-| :--- | ---: | ---: | ---: | ---: | ---: |
-| 900 MB · 100k | 1.7237 | 1.7244 | 1.8027 | 1.7166 | **1.7061** |
-| 900 MB · 16k | 1.6600 | 1.6601 | 1.8692 | 1.6560 | **1.6305** |
-| 300 MB · 50k | 1.9031 | 1.9037 | 1.9715 | 1.8988 | **1.8909** |
-| 300 MB · 16k | 1.8525 | 1.8534 | 1.9923 | 1.8490 | **1.8345** |
-| 96 MB · 50k | 1.9287 | 1.9285 | 1.9685 | 1.9252 | **1.9206** |
-| 96 MB · 16k | 1.8503 | 1.8503 | 1.9458 | 1.8482 | **1.8388** |
-
-在六组混合评测中，any-gram 相对 KenLM-6 `probing` 的 BPB 降幅为六阶 0.11% 至 0.41%、无穷阶 0.42% 至 1.78%。分域结果的排序可能不同。例如 `96 MB · 16k` 的六阶混合 BPB 分别为 1.8482 和 1.8503，中文 BPB 分别为 1.9050 和 1.9022。
-
-换词表也会改变结论。以 `900 MB` 为例，any-gram 无穷阶基座使用 16k 词表时的 BPB 为 1.6305，使用 100k 时为 1.7061。两者的训练 token 数分别约为 2.39 亿和 1.67 亿。要同时考虑序列长度，可以结合下表的文件大小和第 4 节的吞吐来选。
-
-### 3.2 模型文件大小
-
-这里按十进制计算 GB（$`10^9`$ 字节）。比较的是单个可供打分的模型文件。any-gram 文件包含可还原的训练词流、文档边界和各阶共享的索引；两种 KenLM 文件各自服务于固定的六阶模型。最后两列是基座文件大小除以对应的 KenLM 文件大小。
-
-| 训练集 · 词表 | KenLM-6 probing | KenLM-6 trie-q8 | any-gram（基座 `.agm`） | 相对 trie-q8 | 相对 probing |
-| :--- | ---: | ---: | ---: | ---: | ---: |
-| 900 MB · 100k | 11.689 | 2.362 | **1.684** | 0.71× | 0.14× |
-| 900 MB · 16k | 11.716 | **2.148** | 2.397 | 1.12× | 0.20× |
-| 300 MB · 50k | 4.099 | 0.805 | **0.593** | 0.74× | 0.14× |
-| 300 MB · 16k | 4.157 | 0.765 | **0.756** | 0.99× | 0.18× |
-| 96 MB · 50k | 1.539 | 0.304 | **0.197** | 0.65× | 0.13× |
-| 96 MB · 16k | 1.612 | 0.298 | **0.254** | 0.85× | 0.16× |
-
-六组中有五组的 any-gram 基座小于 `trie-q8`。例外是 `900 MB · 16k`：基座为 2.397 GB，`trie-q8` 为 2.148 GB。同为 `900 MB`，使用 100k 词表时，基座缩至 1.684 GB。具体的字节开销取决于语料长度、重复状态数和边数，见[存储核算](implementation.md#7-内存占用与文件体积实测)。
-
-## 4. 打分吞吐与加载时间
-
-### 4.1 计时范围与统计方法
-
-在 Linux x86-64 上，将两个程序限制在同一组 32 个物理核上（`26-41,73-88`）。文档已在内存中，模型已加载。每种配置预热一次，随后连续计时三次，取中位数。`MB/s` 用计时部分的原文 UTF-8 字节数除以秒数再除以一百万；`M tok/s` 换用实际 token 数。
-
-- **any-gram** 计时覆盖一次 `bits((flat, lengths), ...)`，包括 Python 调用、输入检查和原生打分。线程池可以复用。
-- **KenLM** 在计时前将十进制 ID 字符串映射到内部词表。C++ 评分器通过 `BaseFullScore` 逐词打分，按篇累加。多线程时每次启动并回收工作线程，按每批 8 篇动态分配任务。
-
-以下吞吐描述这些调用方式下的整篇打分。单独生成下一个 token 的开销见[性能基准第 6 节](benchmarks.md#6-单线程预测与生成)。
-
-### 4.2 六组实验的 32 线程吞吐（MB/s）
-
-| 训练规模 · 词表 | KenLM-6 probing | KenLM-6 trie-q8 | any-gram 6 | any-gram ∞ |
-| :--- | ---: | ---: | ---: | ---: |
-| 900 MB · 100k | **428.6** | 221.9 | 352.6 | 368.2 |
-| 900 MB · 16k | 217.6 | 119.1 | **224.7** | 219.0 |
-| 300 MB · 50k | **546.6** | 210.5 | 462.7 | 475.2 |
-| 300 MB · 16k | 284.9 | 144.4 | 305.2 | **308.6** |
-| 96 MB · 50k | **799.6** | 332.9 | 685.4 | 696.3 |
-| 96 MB · 16k | **550.2** | 215.4 | 459.4 | 451.6 |
-
-在 50k 与 100k 的三组中，`probing` 最快。16k 的三组中，`probing` 在 96 MB 上最快，any-gram 在 300 MB 和 900 MB 上最快。以 `900 MB · 100k` 为例，六阶 `probing` 的三次读数为 71.1、56.0 和 44.7 ms；表中 428.6 MB/s 来自中间的 56.0 ms。判断相近的读数时，可以直接查看[三次计时](assets/engine_comparison.csv)。
-
-### 4.3 加载模式与初始化耗时
-
-`any-gram` 在 32 线程下先打开一次，再计三次取中位数。默认加载通过只读 `mmap` 访问大数组，检查结构并重建派生表；`verify=True` 还扫描文件做校验。KenLM 一列记录 32 线程评分进程中单次 `LoadVirtual` 的时间。其默认配置 `POPULATE_OR_READ` 在支持 `MAP_POPULATE` 的 Linux 上请求预先建立页面映射。
-
-下表单位为毫秒。两种引擎在打开阶段所做的工作和计时次数不同。估算短任务时，建议从打开文件一直计时到首批文档打分完成，把首次访问映射页的成本也包括进去。
-
-| 训练规模 · 词表 | KenLM-6 probing | KenLM-6 trie-q8 | 基座默认加载 | 基座 `verify=True` |
-| :--- | ---: | ---: | ---: | ---: |
-| 900 MB · 100k | 331.1 | 61.7 | 13.8 | 76.7 |
-| 900 MB · 16k | 329.3 | 58.8 | 21.7 | 122.6 |
-| 300 MB · 50k | 126.0 | 21.0 | 5.6 | 32.6 |
-| 300 MB · 16k | 133.1 | 23.4 | 7.9 | 41.6 |
-| 96 MB · 50k | 47.7 | 8.7 | 2.1 | 8.2 |
-| 96 MB · 16k | 53.5 | 10.6 | 3.0 | 11.5 |
-
-### 4.4 900 MB 语料与 100k 词表的配置对比
-
-本组实验增加 KenLM 的两种三阶存储格式和 any-gram 的扩展配置。图中各列按该列最大值缩放。末三行使用同一份全量文件，标签表示打分时启用的功能。
-
-![900 MB · 100k：BPB、单文件体积、加载耗时与单线程、32 线程吞吐对比](assets/engine_comparison.svg)
-
-下表 `1T`、`32T` 表示打分线程数。加载列沿用第 4.3 节的测法；括号内为 `verify=True` 时的总耗时。
-
-| 模型 | 体积 (GB) | 加载 (ms) | 1T MB/s | 32T MB/s | 32T M tok/s | 完整 BPB |
-| :--- | ---: | ---: | ---: | ---: | ---: | ---: |
-| KenLM-3 · probing | 2.410 | 78.0 | 27.17 | 692.5 | 136.00 | 1.8044 |
-| KenLM-3 · trie-q8 | 0.451 | 19.3 | 12.50 | 343.4 | 67.44 | 1.8056 |
-| KenLM-6 · probing | 11.689 | 331.1 | 19.52 | 428.6 | 84.17 | 1.7237 |
-| KenLM-6 · trie-q8 | 2.362 | 61.7 | 7.45 | 221.9 | 43.57 | 1.7244 |
-| any-gram · 3 | 1.684 | 13.8 (76.7) | 11.56 | 350.1 | 68.75 | 1.8027 |
-| any-gram · 6 | 1.684 | 13.8 (76.7) | 10.60 | 352.6 | 69.25 | 1.7166 |
-| any-gram · ∞ | 1.684 | 13.8 (76.7) | 10.28 | 368.2 | 72.30 | 1.7061 |
-| ∞ + `cls` | 1.818 | 255.0 (313.6) | 7.67 | 252.2 | 49.53 | 1.6232 |
-| ∞ + `cache` | 1.818 | 255.0 (313.6) | 8.18 | 265.1 | 52.06 | 1.3368 |
-| ∞ + `cls` + `cache` | 1.818 | 255.0 (313.6) | 6.04 | 199.0 | 39.08 | **1.2901** |
-
-该组实验中，文件体积、预测损失和吞吐量之间的权衡如下：
-
-- **文件预算。** 若限于 2 GB，KenLM-3 `trie-q8` 占 0.451 GB，any-gram 基座与全量文件分别占 1.684 和 1.818 GB，均能放下。六阶 `probing` 的 11.689 GB 文件换来 428.6 MB/s 的 32 线程吞吐。
-- **预测代价。** 同一份 any-gram 基座从六阶切到无穷阶，BPB 从 1.7166 降至 1.7061。再开启前缀缓存和词类建模，BPB 降至 1.2901，较无穷阶基座下降 24.38%，32 线程吞吐从 368.2 降至 199.0 MB/s。
-- **存盘策略。** 全量文件比基座大 134,472,512 字节，主要来自词类表。只需前缀缓存时可用 `lm.save(path, cache=True, cls=False)`。缓存参数本身占 128 字节，文件另有目录和对齐开销。
-
-## 5. 实验数据与复现示例
-
-### 5.1 吞吐量复算
-
-[附表 CSV](assets/engine_comparison.csv) 有 70 行数据，每行对应一组语料、词表、引擎、布局、阶数、功能和线程数。`bpb` 与 `bpb_zh`、`bpb_en`、`bpb_code` 来自完整留出集；`timed_bpb`、`timed_bytes`、`timed_tokens` 和三次用时只对应计时文档。`open_ms` 与 `verified_ms` 只在 32 线程行记录，共用一个文件的查询重复列出同一加载读数。空白表示该项未记录或不适用。
-
-从项目根目录运行下面的 Python 代码，复算第 4.2 节的第一行：
-
-```python
-import csv
-from statistics import median
-
-with open('docs/assets/engine_comparison.csv', encoding='utf-8', newline='') as f:
-    for r in csv.DictReader(f):
-        if (r['scale'], r['vocab_size'], r['threads']) != ('900m', '100000', '32'):
-            continue
-        if r['order'] not in ('6', 'inf') or r['layout'] == 'full':
-            continue
-        seconds = median(float(r[f'time{i}_s']) for i in (1, 2, 3))
-        rate = int(r['timed_bytes']) / seconds / 1e6
-        print(r['engine'], r['layout'], r['order'], f'{rate:.1f} MB/s')
-```
-
-输出依次为 `428.6`、`221.9`、`352.6`、`368.2` MB/s。以 any-gram 六阶为例，`timed_bytes` 为 24,003,290，时间中位数为 0.068068 秒。该行的完整留出集 BPB 为 1.7166，计时子集上的 BPB 为 1.6614。
-
-### 5.2 统一输入的打分示例
-
-两种引擎均以字节为 token。KenLM 将字节 ID 的十进制表示视为一个词。BPB 的分母为测试原文长度，共 27 字节。以下步骤在同一空目录中依次执行。
-
-**第一步：准备输入，并用 any-gram 计算三阶 BPB。** 每行是一篇文档。文本中的空格也编码为一个 ID（32）。
+以下示例以 ASCII 字节值为 ID，在同一空目录中依次执行。`bits(..., token_wise=True)` 返回各篇的逐词比特数。代码同时为 KenLM 准备输入：一行一篇，空格只分隔十进制 ID。
 
 ```python
 from pathlib import Path
+from math import isclose
 from any_gram import AnyGram
 
-train = [b'read a book', b'read a paper', b'write a book',
-         b'read the book', b'write the paper', b'read a book']
-test = [b'write a paper', b'read the paper']
+train = [b'ABX'] * 3 + [b'CBY', b'DBY']
+rows = [' '.join(map(str, d)) for d in train]
+Path('train.txt').write_text('\n'.join(rows) + '\n', encoding='ascii')
 
-for name, docs in [('train', train), ('test', test)]:
-    rows = [' '.join(map(str, doc)) for doc in docs]
-    Path(name + '.txt').write_text('\n'.join(rows) + '\n', encoding='ascii')
-
+doc = list(b'ABYABY')
 with AnyGram().fit([list(d) for d in train], vocab_size=256) as lm:
-    bpb = lm.bpb([list(d) for d in test], sum(map(len, test)), order=3)
-    print(f'any-gram: {bpb:.6f} BPB')
+    for cache in (False, True):
+        opts = dict(order=3, cache=cache, token_wise=True)
+        costs, = lm.bits([doc], **opts)
+        first, second = lm.bits([doc[:3], doc[3:]], **opts)
+        assert isclose(costs[2], first[2]) and isclose(first[2], second[2])
+        if not cache:
+            assert isclose(costs[2], costs[5])
+        print('cache:', cache, 'Y bits:', costs[2], costs[5], 'BPB:', costs.sum() / len(doc))
+    print(lm.bpb([doc], len(doc), order=[2, 3, 'inf']))
 ```
 
-**第二步：将下面的评分器保存为 `score.cpp`。** 它从标准输入逐篇读取 ID，重置句首状态，把对数概率换成比特。这里每个 ID 代表一个字节，所以每读一个 ID 就将 `bytes` 加一。
+两个 `Y` 的代价分别在下标 `2` 和 `5`。any-gram 0.2.0 的三阶基座两次都用 `4.010118` 比特；开启缓存后分别用 `4.014768` 和 `1.082375` 比特。整篇每字节比特数（BPB）把六个位置的比特数相加再除以 6，从 `2.468889` 降到 `1.954191`。最后一行依次输出二阶、三阶、无穷阶的基座 BPB。
 
-```cpp
-#include <cmath>
-#include <iomanip>
-#include <iostream>
-#include <memory>
-#include <sstream>
-#include <string>
-#include "lm/model.hh"
-#include "lm/virtual_interface.hh"
+### 3.2 KenLM：从 ARPA 文件还原回退概率
 
-int main(int argc, char** argv) {
-    if (argc != 2) return 1;
-    std::unique_ptr<lm::base::Model> m(lm::ngram::LoadVirtual(argv[1]));
-    double bits = 0.0;
-    size_t bytes = 0;
-    std::string line, word;
-    while (std::getline(std::cin, line)) {
-        std::istringstream row(line);
-        lm::ngram::State state, next;
-        m->BeginSentenceWrite(&state);
-        while (row >> word) {
-            auto id = m->BaseVocabulary().Index(word);
-            bits -= m->BaseFullScore(&state, id, &next).prob / std::log10(2.0);
-            state = next;
-            ++bytes;
-        }
-    }
-    if (!bytes) return 1;
-    std::cout << std::fixed << std::setprecision(6) << bits / bytes << " BPB\n";
-}
-```
-
-**第三步：构建两个 KenLM 文件并打分。** 下列命令用于 Linux。将 `KENLM` 设为 [KenLM 0.3.0](https://pypi.org/project/kenlm/0.3.0/) 源码目录的绝对路径，事先在 `build` 中按 `KENLM_MAX_ORDER=6` 编译好共享库、`lmplz` 和 `build_binary`。
+用 [KenLM 0.3.0](https://pypi.org/project/kenlm/0.3.0/) 的 `lmplz` 训练未剪枝的三阶模型。小语料中有些计数档样本不足，`--discount_fallback` 允许使用回退折扣。
 
 ```bash
-set -eu
-export LD_LIBRARY_PATH="$KENLM/build/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
-"$KENLM/build/bin/lmplz" -o 3 -S 128M -T ./ --discount_fallback \
-    --text train.txt --arpa model.arpa
-"$KENLM/build/bin/build_binary" probing model.arpa probing.klm
-"$KENLM/build/bin/build_binary" -q 8 -b 8 -a 64 trie model.arpa trie.klm
-g++ -O3 -std=c++17 -DKENLM_MAX_ORDER=6 -I"$KENLM" score.cpp \
-    -L"$KENLM/build/lib" -lkenlm -pthread -o score
-./score probing.klm < test.txt
-./score trie.klm < test.txt
+lmplz -o 3 -S 128M -T ./ --discount_fallback --text train.txt --arpa model.arpa
 ```
 
-这组输入上，第一步给出 `0.720473 BPB`，第三步的两个布局均给出 `0.929400 BPB`。小语料上部分计数档样本不足，`lmplz` 会报告使用了回退折扣。换成 BytePiece 等分词器后，仍要用**分词前的原文字节数**作分母。测量打分速度时，应像第 4.1 节一样，把 ID 映射和文本解析移到计时区间之外。
+`A`、`B`、`Y` 的 ID 为 `65`、`66`、`89`。ARPA 中查不到三元组 `65 66 89`，所以将 `65 66` 的回退权重乘以 `66 89` 的条件概率。文件按以 10 为底的对数存储，两项相加即可：
 
-## 6. 参考资料
+```python
+from math import log10
+from pathlib import Path
 
-- [KenLM](https://aclanthology.org/W11-2123/)：固定阶查询的数据结构。SRILM、IRSTLM、MITLM 和 OpenGrm NGram 也支持固定阶语言建模。
-- [infini-gram](https://arxiv.org/abs/2401.17377)：从大语料中的匹配估计下一个词的概率，以及如何与神经语言模型插值。
-- [NLTK 语言模型教程](https://www.nltk.org/api/nltk.lm.html)：用 Python 观察计数、回退与平滑。若关注小字母表上的无损压缩，还可研究 PPM 和上下文树加权（CTW）。
+rows = [line.split('\t') for line in Path('model.arpa').read_text().splitlines()]
+entries = {r[1]: r for r in rows if len(r) >= 2}
+assert '65 66 89' not in entries
+logp = float(entries['65 66'][2]) + float(entries['66 89'][0])
+print(f'P(Y | AB) = {10**logp:.6f}, bits = {-logp / log10(2):.6f}')
+```
+
+本例两项分别为 `-0.30103` 和 `-0.40939963`，得到 `P(Y | AB) = 0.194792`，每个 `Y` 的代价为 `2.359996` 比特。可与上节三阶基座的 `Y bits` 对照。
+
+## 4. 同语料实测
+
+**同为六阶时，两种引擎的混合 BPB 很接近。** 六组留出集上，any-gram 六阶基座比 KenLM-6 `probing` 低 0.09% 至 0.39%。同一 any-gram 基座从六阶切到无穷阶，BPB 再降 0.19% 至 1.38%。保持无穷阶、开启文档前缀缓存后，降幅为 21.64% 至 27.74%。
+
+### 4.1 留出集 BPB
+
+每行共用训练集、留出集、词表和文档边界。`k` 表示千个词项，`∞` 表示 `order='inf'`。前两列分数来自 KenLM-6，后三列来自 any-gram 0.2.0。BPB 越低越好。末列以同一行的无穷阶基座为分母，按未舍入的 BPB 计算相对降幅。
+
+| 训练集 · 词表 | probing | trie-q8 | 六阶基座 | ∞ 基座 | ∞ + 缓存 | 缓存降幅 |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 900 MB · 100k | 1.7237 | 1.7244 | 1.7170 | 1.7087 | 1.3319 | 22.05% |
+| 900 MB · 16k | 1.6600 | 1.6601 | 1.6564 | 1.6335 | 1.2800 | 21.64% |
+| 300 MB · 50k | 1.9031 | 1.9037 | 1.9003 | 1.8937 | 1.3685 | 27.73% |
+| 300 MB · 16k | 1.8525 | 1.8534 | 1.8507 | 1.8379 | 1.3280 | 27.74% |
+| 96 MB · 50k | 1.9287 | 1.9285 | 1.9261 | 1.9223 | 1.4517 | 24.48% |
+| 96 MB · 16k | 1.8503 | 1.8503 | 1.8486 | 1.8411 | 1.3930 | 24.34% |
+
+各档使用各自的留出集，适合在同一行比较引擎、在同一档比较词表。分域结果的排序也会变化。例如 `300 MB · 50k` 的中文六阶 BPB 为 KenLM `probing` 2.3010、any-gram 基座 2.3036，与混合结果的排序相反。
+
+### 4.2 分域代价与文件大小
+
+![900 MB · 100k：KenLM 两种六阶布局与 any-gram 六阶、无穷阶及开启缓存时的中文、英文、代码 BPB 和单文件大小](assets/engine_comparison.svg)
+
+- **缓存的收益因领域而异。** `900 MB · 100k` 这组开启缓存后，无穷阶代码 BPB 从 1.2945 降至 0.7515，降幅 41.94%。同组中文和英文分别下降约 17% 和 13%。
+- **词表影响体积。** `900 MB · 100k` 的 any-gram 基座文件为 1.684 GB，小于 KenLM `trie-q8` 的 2.362 GB。改用 16k 词表，训练词流从 1.67 亿增长到 2.39 亿个 token，基座文件为 2.397 GB，超过 `trie-q8` 的 2.148 GB。这里 1 GB 为十亿字节。
+- **存盘与查询。** 六阶和无穷阶基座共用 `save(path, cache=False)` 写出的文件。六组中，`save(path, cache=True)` 多占 2,624 或 2,688 字节，含 324 个 `float64` 缓存参数和文件布局开销。运行时的篇内统计随文档重置。
+
+### 4.3 数据与复算
+
+训练和留出原文均来自[中英文维基百科](https://huggingface.co/datasets/wikimedia/wikipedia)和 [CodeParrot Clean](https://huggingface.co/datasets/codeparrot/codeparrot-clean)，每域约占三分之一字节。每档从各域预留的 8 MB 之后取完整训练文档，再顺序取约等量的留出文档，过滤重复。六组均核对了训练与留出的完整 token 序列，整篇重合数为 0。分词采用 BytePiece 0.9.3 从左到右编码。本页和[性能基准](benchmarks.md)的分词与留出划分不同。
+
+- **KenLM 0.3.0**：将十进制 ID 按篇写成一行，用 `lmplz -o 6 --discount_fallback` 训练，同一 ARPA 分别导出 `probing` 和量化 `trie`（`-q 8 -b 8 -a 64`）。每篇从 `<s>` 开始，按 `BaseFullScore` 的以 10 为底的对数概率换算为比特。
+- **any-gram 0.2.0**：每行拟合一次，用 `bits(..., loo=False)` 从空前缀开始打分。仅末个分数列设置 `cache=True`。
+- **计分范围**：两边都只累计原文 token 的代价，篇末不额外预测 `</s>`。各组有 12 至 54 个留出位置使用了训练中未见的 ID（`unseen_positions`）。KenLM 将这些 ID 映射到 `<unk>`，any-gram 按声明词表中的 ID 分别平滑。
+
+[实测数据 CSV](assets/engine_comparison.csv) 含 30 行，每行对应一种语料规模、词表、引擎、布局和阶数。`file_bytes` 是单个模型的文件大小。各域的 `*_bits` 为总预测比特数，`*_bytes` 为分词前 UTF-8 字节数。在项目根目录运行以下代码，可按原文字节数加权复算全表：
+
+```python
+import csv
+from math import isclose
+
+with open('docs/assets/engine_comparison.csv', encoding='utf-8', newline='') as f:
+    for r in csv.DictReader(f):
+        domains = ('zh', 'en', 'code')
+        bits = sum(float(r[d + '_bits']) for d in domains)
+        size = sum(int(r[d + '_bytes']) for d in domains)
+        assert size == int(r['eval_bytes'])
+        assert isclose(bits / size, float(r['bpb']), rel_tol=1e-12)
+        print(r['scale_mb'], r['vocab_size'], r['layout'], r['order'], f'{bits / size:.4f}')
+```
+
+[any-gram 性能基准](benchmarks.md) · [KenLM 查询结构](https://aclanthology.org/W11-2123/) · [infini-gram 的匹配与插值](https://arxiv.org/abs/2401.17377)

@@ -8,7 +8,7 @@
 
 | API | Operation | Return value |
 | :--- | :--- | :--- |
-| `AnyGram(n_threads=1).fit(docs, vocab_size=None)` | Build the index and fit the base model | Model instance |
+| `AnyGram(n_threads=1).fit(docs, vocab_size=None)` | Build the suffix index and calibrate the base model and document-prefix cache | Model instance |
 | `bits()`, `train_bits()` | Score input documents or the training corpus | Total negative log likelihood in bits; `bits()` also supports per-token output |
 | `bpb()`, `train_bpb()`, `ppl()` | Normalize by original bytes or token count | Bits per byte or perplexity |
 | `delta_bits()`, `delta_bpb()` | Evaluate each replacement independently | Array of changes in bits or BPB |
@@ -20,8 +20,13 @@
 
 System requirements: Linux or macOS, Python 3.8+, NumPy 1.20+, and a C++17 compiler (`g++` or `clang++`).
 
-- **Source:** run `python -m pip install .` in the directory containing `pyproject.toml`.
-- **Package index:** if your index carries 0.2.0, run `python -m pip install 'any-gram==0.2.0'`.
+Install or upgrade from PyPI:
+
+```bash
+pip install -U any-gram
+```
+
+To install from source, run `pip install .` in the project root containing `pyproject.toml`.
 
 The distribution name is `any-gram` and the import name is `any_gram`. Run the following command outside the source tree to check the installed version and native build environment:
 
@@ -35,7 +40,9 @@ The first call to `AnyGram()` or `AnyGram.load()` compiles `_core.cpp` if no sui
 
 ### 2.1 Model fitting and evaluation metrics
 
-`fit()` builds the index and estimates the base discounts. `vocab_size` must cover every ID used in training and queries. The example vocabulary maps `春 → 0`, `风 → 1`, `雨 → 2`, `雪 → 3` (spring, wind, rain, snow). It requires `vocab_size=4` even though 雪 is absent from training. The test documents 春风 and 春雨风 contain five tokens and 15 UTF-8 bytes in total.
+`fit()` builds a compact suffix index and calibrates **408** gates in one leave-one-document-out pass over the corpus: 84 base discount gates and 324 document-prefix cache gates. The unbounded-order objective jointly calibrates 397 gates (84 base and 313 higher-order cache gates). A separate unigram objective calibrates the remaining 11 cache gates. Calibration collects attributions at the built-in prior and takes one projected fixed-point step. This step guarantees neither monotonic improvement nor a stationary point.
+
+`vocab_size` must cover every ID used in training and queries. The example vocabulary maps `春 → 0`, `风 → 1`, `雨 → 2`, `雪 → 3` (spring, wind, rain, snow). It requires `vocab_size=4` even though 雪 is absent from training. The test documents 春风 and 春雨风 contain five tokens and 15 UTF-8 bytes in total.
 
 ```python
 import numpy as np
@@ -57,8 +64,8 @@ with AnyGram().fit(train, vocab_size=4) as lm:
 ```
 
 ```text
-8.5561 bits, 0.5704 BPB, 3.2744 PPL
-[0.5418 0.6198 0.5704 0.5704]
+8.2981 bits, 0.5532 BPB, 3.1593 PPL
+[0.5418 0.5538 0.5532 0.5532]
 ```
 
 `costs[d][t]` is the prediction cost of token `t` in document `d`, counting from zero. Write $`L`$ for the total cost in bits, $`B`$ for the original byte count, and $`N`$ for the number of tokens. For nonempty text:
@@ -69,11 +76,11 @@ $$
 
 - **BPB** supports comparisons across tokenizations of the same text with identical document boundaries and byte count $`B`$. The total `15` and the per-document lengths `[6, 9]` are equivalent inputs for `byte_lens`.
 - **PPL** supports comparisons under a fixed tokenization. Both metrics use the total corpus loss. An unweighted mean of document-level scores generally differs from the corpus score.
-- **Query order** is set by `order`. A finite order `n` uses at most `n-1` preceding tokens. `'inf'` uses all matching suffixes. Order selection is based on held-out scores.
+- **Query order** is set by `order`. At finite order `n`, the base model uses at most `n-1` preceding tokens. `'inf'` uses all matching suffixes, including implicit spans longer than 64 layers. Order selection is based on held-out scores.
 
 ### 2.2 Document-level leave-one-out scoring
 
-Document-level leave-one-out (LOO) scoring subtracts one copy of the current document from the training counts while holding parameters and class assignments fixed. `bits()` and `bpb()` use full counts by default. `train_bits()` and `train_bpb()` default to LOO.
+Document-level leave-one-out (LOO) scoring subtracts one copy of the current document from the training counts while holding the calibrated gates fixed. `bits()` and `bpb()` use full counts by default. `train_bits()` and `train_bpb()` default to LOO.
 
 | Evaluation | Call | Training statistics |
 | :--- | :--- | :--- |
@@ -82,7 +89,7 @@ Document-level leave-one-out (LOO) scoring subtracts one copy of the current doc
 | In-sample loss | `lm.train_bits(loo=False)` | Full training corpus |
 | LOO loss on supplied documents | `lm.bits(docs, loo=True)` | Exclude one exact whole-document match if present |
 
-If the training corpus contains two copies of `[0, 1, 2]`, one remains available when scoring the other. Querying the excerpt `[0, 1]` triggers exclusion only if `[0, 1]` is itself a complete training document. Training uses the LOO loss to fit the parameters, so reserve a separate held-out set for reporting generalization.
+If the training corpus contains two copies of `[0, 1, 2]`, one remains available when scoring the other. Querying the excerpt `[0, 1]` triggers exclusion only if `[0, 1]` is itself a complete training document. Calibration uses the training LOO statistics, so reserve a separate held-out set for reporting generalization.
 
 ```python
 import numpy as np
@@ -92,17 +99,14 @@ train = [[0, 1, 2], [2, 0], [1, 2], [0, 1, 0, 2]]
 with AnyGram().fit(train, vocab_size=4) as lm:
     assert np.isclose(lm.train_bits(), lm.bits(train, loo=True))
     assert np.isclose(lm.train_bits(loo=False), lm.bits(train))
-    print(f'{lm.train_bits():.4f}  {lm.bits(train):.4f}')  # 17.0308  14.4648
+    print(f'{lm.train_bits():.4f}  {lm.bits(train):.4f}')  # 17.8633  16.1182
 ```
 
-### 2.3 Document-prefix cache and word-class modeling
+### 2.3 Document-prefix cache
 
-`cache` and `cls` control two independently fitted extensions. Both use the fitted base and the stored corpus. They can be enabled separately or together. Report initial fitting time separately from subsequent query latency.
+Queries use the base model by default (`cache=False`). Set `cache=True` on the same fitted model to use token frequencies and suffix matches from the current document prefix. Scoring predicts each token before adding it to the cache and resets the cache at each document boundary. This causal information remains available during LOO scoring.
 
-- **Document-prefix cache** (`cache=True`): use token frequencies and local patterns from the current document prefix. Predict each token before adding it to the cache. Reset at the next document. This causal information remains available during LOO scoring. Even at `order=1`, the cache can use document frequencies accumulated so far.
-- **Word-class modeling** (`cls=True`): group left neighbors by their successor distributions. The model first forms up to 64 coarse classes, then subdivides them into up to 256 fine classes across the vocabulary. Prediction backs off from fine to coarse classes. Order-one prediction uses no left neighbor, so `order=1` skips class fitting.
-
-If every document in a batch has zero or one token, scoring covers only document starts. Such a batch, `ntp([])`, and `gen([], max_tokens=1)` all skip fitting both extensions. The default `save(path)` includes only extensions already fitted. Use `save(path, cache=True, cls=True)` to fit and store both explicitly.
+Cache suffix matches are limited to depth 64, or `min(n-1, 64)` at finite order `n`. Token frequencies cover the entire prefix. Dedicated gates let `order=1` queries use these frequencies too. At the start of a document the prefix is empty, so both settings give the same predictive distribution for batches with at most one token per document, `ntp([])`, and `gen([], max_tokens=1)`.
 
 ```python
 from any_gram import AnyGram
@@ -111,12 +115,16 @@ train = [[0, 1, 2], [2, 0], [1, 2], [0, 1, 0, 2]]
 test = [[0, 1], [0, 2, 1]]
 with AnyGram(n_threads=2).fit(train, vocab_size=4) as lm:
     for cache in (False, True):
-        for cls in (False, True):
-            value = lm.bpb(test, 15, cache=cache, cls=cls)
-            print(f'{cache=}, {cls=}: {value:.6f}')
+        value = lm.bpb(test, 15, cache=cache)
+        print(f'{cache=}: {value:.6f}')
 ```
 
-The example yields 0.570403 BPB for the base model and 0.570470 with the prefix cache. Enabling word classes gives the same scores in both cases. See [Benchmarks](benchmarks_en.md) for comparisons across corpora and tokenizations.
+```text
+cache=False: 0.553205
+cache=True: 0.555534
+```
+
+On these two short test documents, enabling the prefix cache slightly increases BPB. See [Benchmarks](benchmarks_en.md) for comparisons across corpora and tokenizations.
 
 ## 3. Corpus input
 
@@ -140,7 +148,7 @@ lengths    = [2, 3]
 byte_lens  = [6, 9]
 ```
 
-Compute `lengths = np.diff(offsets)`. Python can pass C-contiguous `uint32` or nonnegative `int32` arrays for `flat` and `lengths` directly to C++. The index, internal corpus, and temporary arrays require additional memory. A document iterator is first packed in memory.
+Compute `lengths = np.diff(offsets)`. Python can pass C-contiguous `uint32` or nonnegative `int32` arrays for `flat` and `lengths` directly to C++. The index, internal corpus, and temporary arrays require additional memory. A document iterator is first packed in memory. Each document’s tokens are copied into the packed buffer before requesting the next document, so a generator can refill and `yield` the same array repeatedly.
 
 ### BytePiece and memory-mapped input
 
@@ -158,14 +166,12 @@ tok = Tokenizer()
 train = ['春风雨', '雨春', '风雨', '春风春雨']
 test = ['春风', '春雨风']
 
-
 def pack(texts):
     ids, offsets = tok.encode_batch_flat(texts, num_threads=2)
     lengths = np.diff(offsets)
     if np.any(lengths < 0) or np.any(lengths > np.iinfo(np.uint32).max):
         raise ValueError('invalid document length')
     return ids, lengths.astype(np.uint32)
-
 
 with TemporaryDirectory() as folder:
     root = Path(folder)
@@ -179,7 +185,7 @@ with TemporaryDirectory() as folder:
     del flat, lens
 ```
 
-BytePiece assigns the IDs here, so they differ from the four-token vocabulary in Section 2. If the encoded arrays are already in memory, call `lm.fit(pack(train), vocab_size=tok.vocab_size)` directly to skip the file round trip.
+BytePiece assigns the IDs here, so they differ from the four-token vocabulary in Section 2. If the encoded arrays are already in memory, call `lm.fit(pack(train), vocab_size=tok.vocab_size)` directly without writing them to disk.
 
 ## 4. Replacement and pruning
 
@@ -216,19 +222,24 @@ with AnyGram().fit(train) as lm:
 ```
 
 ```text
-[-0.1899  0.5868] [-0.5814 -0.6175]
-1 2 1.6438 -> 1.0263
+[-0.1681 -0.2923] [-0.4911 -0.4483]
+0 2 1.7234 -> 1.2323
 ```
 
-The second rule matches twice. Its estimated change is `+0.5868` BPB, compared with `−0.6175` BPB after refitting. Applying it increases the training set from 11 to 13 tokens for the same 15 bytes.
+The fast estimate ranks the second rule first. After recalibration, the first rule saves more (0.4911 BPB). It splits both occurrences of `ab` into `a` and `b`, increasing the training set from 11 to 13 tokens for the same 15 bytes.
 
-### 4.2 Fast estimates and refits
+### 4.2 Fast estimates and recalibration
 
-- `exact=False` uses a fast path when possible. A typical case is a batch of token splits at `order='inf', loo=True`. The fast path holds learned parameters fixed, including class assignments and the selection of class statistics when enabled. Reclustering can change the result substantially.
-- `exact=True` normally edits a copy per rule, rebuilds the index, initializes the required modules with the current parameters, refits, and compares scores. The result measures that warm-start refit. With finite optimization steps, a fresh `fit()` can give different numbers. At order one with the prefix cache off, both modes use the [unigram count formula](perturbation_en.md#41-unigram-count-formula).
-- **Pruning.** Rank the estimates and refit a shortlist. Limiting the shortlist to negative estimates would exclude the second rule in this example. Measure joint edits on the edited corpus and evaluate BPB on an independently retokenized held-out set.
+- `exact=False` holds calibrated gates fixed and selects a fast path according to the query order and options:
+  - `order=1, cache=False`: exact [unigram count formula](perturbation_en.md#41-unigram-count-formula).
+  - `order=1, cache=True`: when the entire batch consists of in-vocabulary single-token splits with 2–256 output tokens, the unigram prefix-cache path uses a moment approximation for the delta, including with `loo=True`.
+  - `order=2`: bigram fast path sharing base statistics for in-vocabulary rules within the stream-length limit.
+  - Finite `order>=3`: lightweight index update for in-vocabulary rules.
+  - `order='inf'`: batched perturbation supports either cache setting for LOO scoring. With full training counts it requires `cache=True`.
+- `exact=True` edits a corpus copy per rule, rebuilds the index, and runs full recalibration, matching a fresh `fit()` or rescoring after `replace()`. At order one with the prefix cache off, both modes use the unigram count formula.
+- **Pruning.** Rank the estimates and verify several candidates with `exact=True` because recalibration can change their ranking. Measure joint edits on the edited corpus and evaluate BPB on an independently retokenized held-out set.
 
-**Batch eligibility.** The unbounded fast path requires a 32-bit index. Every effective rule must split one token into 2–256 in-vocabulary tokens. With the cache disabled, `loo=True` is required and the replacement must exclude the source ID. A single merge can trigger per-rule refits for the whole batch. Submit splits, merges, and rules introducing new IDs in separate batches. See [Replacement perturbation](perturbation_en.md).
+**Batch eligibility.** The unbounded fast path accepts mixed batches of splits, merges, equal-length edits and new IDs, with 1–256 tokens on each side. Without the prefix cache, it requires `loo=True` and excludes in-vocabulary splits containing the source token on the right. See [Replacement perturbation](perturbation_en.md) for limits and fallback paths.
 
 ### 4.3 `replace()` and index rebuilding
 
@@ -246,7 +257,7 @@ with AnyGram().fit(train) as lm:
     print(lm.train_bits())
 ```
 
-The two edits produce `[[1, 0], [0]]` and then `[[2], [0]]`. An effective edit immediately updates the token count and vocabulary size and invalidates fitted extensions. Consecutive edits take effect in order. The next operation requiring an index, such as scoring or saving, rebuilds it once. The vocabulary can grow; unused IDs remain allocated. To remove entries or renumber IDs, update the tokenizer and refit on the corresponding corpus.
+The two edits produce `[[1, 0], [0]]` and then `[[2], [0]]`. An effective edit immediately updates the token count and vocabulary size. Consecutive edits take effect in order. The next operation requiring an index—such as scoring or saving—rebuilds the index once and recalibrates the model. The vocabulary can grow; unused IDs remain allocated. To remove entries or renumber IDs, update the tokenizer and refit on the corresponding corpus.
 
 ## 5. Prediction and generation
 
@@ -259,16 +270,15 @@ from any_gram import AnyGram
 train = [[0, 1, 2], [2, 0], [1, 2], [0, 1, 0, 2]]
 prefix = [0]
 with AnyGram().fit(train, vocab_size=4) as lm:
-    options = dict(cache=True, cls=True)
-    p = lm.ntp(prefix, **options)
+    p = lm.ntp(prefix, cache=True)
     assert np.isclose(p.sum(), 1.0)
-    greedy = lm.gen(prefix, max_tokens=5, temperature=0, **options)
+    greedy = lm.gen(prefix, max_tokens=5, temperature=0, cache=True)
     assert greedy[0] == int(p.argmax())
     print(greedy)
-    print(lm.gen(prefix, max_tokens=5, temperature=0.8, seed=42, **options))
+    print(lm.gen(prefix, max_tokens=5, temperature=0.8, seed=42, cache=True))
 ```
 
-- `prefix=()` starts from the smoothed global unigram frequency distribution. With `temperature=0`, each step picks the most probable token, breaking ties by smallest ID. At a positive temperature $`T`$, sample from normalized weights $`p_i^{1/T}`$. `T=1` uses the original distribution. An integer `seed` lets you repeat a sampling experiment in the same environment.
+- `prefix=()` starts from the smoothed global unigram frequency distribution. With `temperature=0`, each step picks the most probable token, breaking ties by smallest ID. At a positive temperature $`T`$, sample from normalized weights $`p_i^{1/T}`$. `T=1` uses the original distribution. When tiny probabilities risk underflow, `gen()` applies temperature in log space, so these tokens can still be sampled at high temperatures. `ntp()` floors such probabilities at the smallest positive `float64`, so applying temperature to its output can give different weights. An integer `seed` lets you repeat a sampling experiment in the same environment.
 - To learn when to stop, append a dedicated end token to each training document and pass `eos_token=eos_id` at generation time. Generation stops after emitting that ID and includes it in the result. `max_tokens` caps the number of new tokens.
 
 <details>
@@ -279,7 +289,6 @@ At each step, keep the `k` most probable tokens, renormalize, and take the short
 ```python
 import numpy as np
 from any_gram import AnyGram
-
 
 def sample(lm, prefix, limit=8, k=3, p=0.9, seed=42):
     if k < 1 or not 0 < p <= 1:
@@ -297,7 +306,6 @@ def sample(lm, prefix, limit=8, k=3, p=0.9, seed=42):
         ctx.append(int(rng.choice(ids[:stop], p=weights / weights.sum())))
     return ctx[start:]
 
-
 with AnyGram().fit([[0, 1, 2], [1, 0, 2]]) as lm:
     print(sample(lm, [0]))
 ```
@@ -306,15 +314,15 @@ with AnyGram().fit([[0, 1, 2], [1, 0, 2]]) as lm:
 
 ## 6. Saving and loading
 
-`save(path, cache=None, cls=None)` always stores the base model and its internal training corpus. The two optional arguments independently control the cache and class sections:
+`save(path, cache=None)` writes a single `ANYGRAM2` binary file (`.agm`) containing the base index, base gates, and training corpus. The `cache` argument controls whether to include the document-prefix cache gates:
 
-| Value | When to include the corresponding extension |
+| `cache` | Save behavior |
 | :--- | :--- |
-| `None` (default) | Only if already fitted |
-| `True` | Always; fit it first if needed |
-| `False` | Omit this section while keeping any fitted extension available in memory |
+| `None` (default) | Include the cache parameters if present in memory. A freshly fitted model saves the full file by default. |
+| `True` | Always include the cache parameters, recalibrating them first if needed. |
+| `False` | Save only the base model. Cache parameters already in memory remain available. |
 
-For deployment, `save(path, cache=True, cls=True)` fits and stores both extensions in advance. A base-only file contains the corpus needed to fit extensions after loading. Store the tokenizer and original byte counts separately.
+After loading a base-only file, the first query that needs cache parameters, access to `cache_params`, or a call to `save(path, cache=True)` triggers reconstruction. The model recalibrates the cache gates from the stored corpus. Parallel summation order can affect the last few digits. Each query computes document-local statistics from its own prefix. Store the tokenizer and original byte counts separately.
 
 ```python
 from pathlib import Path
@@ -329,30 +337,31 @@ with TemporaryDirectory() as folder:
     full = Path(folder) / 'full.agm'
     base = Path(folder) / 'base.agm'
     with AnyGram().fit(train, vocab_size=4) as lm:
-        lm.save(full, cache=True, cls=True)
-        lm.save(base, cache=False, cls=False)
-        expected = lm.bits(test, cache=True, cls=True)
+        lm.save(full)
+        lm.save(base, cache=False)
+        expected = lm.bits(test, cache=True)
     with AnyGram.load(full, n_threads=2, verify=True) as restored:
-        assert np.isclose(restored.bits(test, cache=True, cls=True), expected)
+        assert np.isclose(restored.bits(test, cache=True), expected)
     with AnyGram.load(base) as restored:
-        assert np.isclose(restored.bits(test, cache=True, cls=True), expected)
+        assert np.isclose(restored.bits(test, cache=True), expected)
+        restored.save(Path(folder) / 'rebuilt.agm', cache=True)
 ```
 
-- `save()` writes a temporary file under the destination directory, then atomically replaces the target. `load()` uses a read-only `mmap` and checks the header and index structure by default. `verify=True` additionally scans the file, verifies an xxHash64-based checksum, and performs extra checks for storage or transfer damage. Establish file provenance separately.
-- `replace()` on a loaded instance edits its own corpus. Use `save()` to persist the changes. Immediately after an effective edit, `save(path)` rebuilds the base; specify `True` for any extensions you want fitted and saved as well.
-- Leaving a `with` block calls `free()` to release the model handle and mappings. Fit or load a model before scoring again. A lock serializes native calls on a single Python instance. In a multiprocess service each worker can `load()` the model separately so the OS can share read-only file pages. Allocate `n_threads` per process based on the total available cores.
+- `save()` writes a temporary file under the destination directory, then atomically replaces the target. `load()` uses a read-only `mmap` on `ANYGRAM2` files and checks the header and index structure by default. `verify=True` additionally scans the file, verifies an xxHash64-based checksum, and performs extra checks for storage or transfer damage. Establish file provenance separately.
+- **Migrating 0.1.3 models**: In 0.2.0, `load()` reads only `ANYGRAM2` files. The [converter](../tools/README_en.md) recovers the training documents and vocabulary size from an `ANYGRAM1` file, retrains with `fit()`, and saves the result as `ANYGRAM2`. Run the following command from the project root with a new output path. Legacy unigram-only files store only token frequencies and require retraining from the original tokenized corpus.
+
+  ```bash
+  python tools/convert_v1.py old.agm new.agm
+  ```
+
+- `replace()` on a loaded instance edits its own corpus. Use `save()` to persist the changes. Immediately after an effective edit, `save(path)` rebuilds the index and recalibrates the base and cache gates. Pass `cache=False` to save only the base model.
+- Leaving a `with` block calls `free()` to release the model handle and mappings. Fit or load a model before scoring again. Each instance owns its native handle exclusively. Both `copy.copy()` and `copy.deepcopy()` raise `TypeError`. Use `save()` and `AnyGram.load()` for an independent instance. A lock serializes native calls on a single Python instance. In a multiprocess service each worker can `load()` the model separately so the OS can share read-only file pages. Allocate `n_threads` per process based on the total available cores.
 
 ### Memory and storage requirements
 
-Measurements use 16 threads. Peak memory is the process high-water mark after the base fit, including input. The full file includes both extensions.
+The full file adds 324 `float64` cache parameters (2,592 bytes) to the base file. Including 64-byte alignment and the section table, the difference is either 2,624 or 2,688 bytes regardless of corpus size. If you plan to use the prefix cache, save the full model to avoid scanning the training corpus on first use after loading.
 
-| Training set | Tokens | Peak at base fit | Base file | Full file |
-| :--- | ---: | ---: | ---: | ---: |
-| `300M` word | 54.17M | 1.17 GiB | 520.4 MiB | 585.6 MiB |
-| `byte100M` byte | 100.00M | 1.87 GiB | 812.6 MiB | 812.8 MiB |
-| `900M` word | 162.62M | 2.88 GiB | 1.53 GiB | 1.66 GiB |
-
-The vocabulary, repeated patterns, document lengths, and parallelism also affect memory use. Fitting extensions, rebuilding the index, and scoring batches of rules each have their own memory requirements. See [Benchmarks](benchmarks_en.md).
+Peak memory during `fit()` includes the input arrays, internal corpus, suffix index, and calibration workspace. Vocabulary size, repeated patterns, document lengths, and parallelism all affect memory use. See [Benchmarks](benchmarks_en.md) for peak memory and file sizes across corpora and [Implementation](implementation_en.md) for the section layout and memory allocation.
 
 ## 7. API reference
 
@@ -361,20 +370,20 @@ AnyGram(n_threads=1)
 fit(docs, vocab_size=None) -> AnyGram
 replace(old, new) -> int
 
-bits(docs, order='inf', loo=False, cache=False, cls=False, token_wise=False)
-train_bits(order='inf', loo=True, cache=False, cls=False)
-bpb(docs, byte_lens, order='inf', loo=False, cache=False, cls=False)
-train_bpb(byte_lens, order='inf', loo=True, cache=False, cls=False)
-ppl(docs, order='inf', loo=False, cache=False, cls=False) -> float
+bits(docs, order='inf', loo=False, cache=False, token_wise=False)
+train_bits(order='inf', loo=True, cache=False)
+bpb(docs, byte_lens, order='inf', loo=False, cache=False)
+train_bpb(byte_lens, order='inf', loo=True, cache=False)
+ppl(docs, order='inf', loo=False, cache=False) -> float
 
-delta_bits(rules, order='inf', loo=True, cache=False, cls=False, exact=False)
-delta_bpb(rules, byte_lens, order='inf', loo=True, cache=False, cls=False, exact=False)
+delta_bits(rules, order='inf', loo=True, cache=False, exact=False)
+delta_bpb(rules, byte_lens, order='inf', loo=True, cache=False, exact=False)
 
-ntp(prefix=(), order='inf', cache=False, cls=False)
+ntp(prefix=(), order='inf', cache=False)
 gen(prefix=(), max_tokens=64, order='inf', temperature=1.0,
-    eos_token=None, seed=None, cache=False, cls=False) -> list[int]
+    eos_token=None, seed=None, cache=False) -> list[int]
 
-save(path, cache=None, cls=None) -> None
+save(path, cache=None) -> None
 AnyGram.load(path, n_threads=1, *, verify=False) -> AnyGram
 free() -> None
 ```
@@ -382,11 +391,12 @@ free() -> None
 ### Arguments and return values
 
 - `n_threads` is a positive integer. The native engine uses up to 256 workers. `fit()` returns the instance itself.
-- `vocab_size` defaults to one plus the largest training ID. Supply it explicitly if the corpus has no tokens. Valid IDs are in `[0, vocab_size)`. The maximum vocabulary size is `any_gram.MAX_VOCAB = 2**23 - 1`. Document length and total IDs on both sides of all rules in one batch are each limited to `2**32 - 1`.
-- `order` accepts integers from `1` through `2**31 - 1`, `'inf'`, `'infinity'`, positive floating-point infinity, or `None`. The last four choices denote unbounded order. `bits`, `bpb`, `train_bits`, and `train_bpb` return a `float` for a single order or a 1D `float64` array in the requested order for a nonempty sequence.
+- `vocab_size` defaults to one plus the largest training ID. Supply it explicitly if the corpus has no tokens. Valid IDs are in `[0, vocab_size)`. The maximum vocabulary size is `any_gram.MAX_VOCAB = 2**23 - 1`. Document length (including the rewritten length during `replace()` or delta evaluation) and total IDs on both sides of all rules in one batch are each limited to `2**32 - 1`.
+- For finite `order`, pass an integer from `1` through `2**31 - 1`. For unbounded order, pass `'inf'`, `'infinity'`, positive floating-point infinity, or `None`. `bits`, `bpb`, `train_bits`, and `train_bpb` return a `float` for a single order or a 1D `float64` array in the requested order for a nonempty sequence.
 - `bits(..., token_wise=True)` accepts one order and returns a list of 1D `float64` arrays, one per document. `ppl`, `delta_*`, `ntp`, and `gen` also require a single order. `delta_*` returns a `float64` array with one value per rule. `ntp` returns a `float64` array of length `vocab_size`.
 - `byte_lens` must contain finite nonnegative values with a positive sum whenever tokens are present. An empty test set has zero total bits and PPL 1 by convention.
-- Use `bool` or `np.bool_` for `loo`, `cache`, `cls`, `token_wise`, `exact`, and `verify`. The two switches on `save()` also accept `None`.
+- Use `bool` or `np.bool_` for `loo`, `cache`, `token_wise`, `exact`, and `verify`. The `cache` argument of `save()` also accepts `None`.
+- For direct C ABI calls, the final flag argument of `ag_score_ex` and `ag_score_delete_words_ex` accepts only `0` (base model) or `1` (enable the document-prefix cache).
 
 ### Read-only properties
 
@@ -394,9 +404,7 @@ free() -> None
 | :--- | :--- | :--- |
 | `vocab_size` | `int` or `None` | Current vocabulary size, `None` before fitting |
 | `total_tokens` | `int` | Token count of the current training corpus, 0 before fitting |
-| `base_params` | `float64[7, 4, 3]` | Base discounts |
-| `cache_params` | `float64[16]` | Prefix-cache parameters |
-| `cls_params` | `float64[24]` | Word-class parameters |
-| `cls_labels` | `uint8[vocab_size]` | Class label for each token ID |
+| `base_params` | `float64[7, 4, 3]` | 84 base discount gates |
+| `cache_params` | `float64[324]` | 324 prefix-cache gates (313 higher-order gates and 11 `order=1` gates) |
 
-Array properties return copies. Reading `cache_params` fits the prefix cache on demand. Reading `cls_params` or `cls_labels` fits the word-class model on demand. See [Algorithm](algorithm_en.md) for the meaning of each dimension.
+Array properties return copies. After loading a base-only file, reading `cache_params` reconstructs the cache parameters on demand. See [Algorithm](algorithm_en.md) for the meaning of each dimension.

@@ -1,6 +1,6 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="960" height="506" viewBox="0 0 960 506" role="img" aria-labelledby="title desc">
+<svg xmlns="http://www.w3.org/2000/svg" width="960" height="550" viewBox="0 0 960 550" role="img" aria-labelledby="title desc">
   <title id="title">从核心数组到模型文件</title>
-  <desc id="desc">900M 词级基座的核心数组共 1,566.45 MiB，其中边表占 50.4%。扣除两张派生概率表，加上文件头、目录与填充，文件为 1,564.96 MiB。校验和位于文件头。</desc>
+  <desc id="desc">900M 模型的核心数组共 2,758.61 MiB，其中出边表占 44.1%。扣除两张派生概率表，加上文件头、目录与填充，基座文件为 2,758.15 MiB。加入缓存参数后文件增加 2,624 字节。</desc>
   <style>
     text { font-family: "DejaVu Sans", "PingFang SC", "Noto Sans CJK SC", "Microsoft YaHei", sans-serif; fill: #16233b; font-variant-numeric: tabular-nums; }
     .mono { font-family: "DejaVu Sans Mono", "SFMono-Regular", Consolas, monospace; }
@@ -47,67 +47,67 @@
       .tip { fill: #90a6c0; }
     }
   </style>
-  <rect x="1" y="1" width="958" height="504" rx="14" class="frame"/>
+  <rect x="1" y="1" width="958" height="548" rx="14" class="frame"/>
   <text x="24" y="37" font-size="20" font-weight="700" text-anchor="start" class="ink">从核心数组到模型文件</text>
-  <text x="936" y="36" font-size="14" font-weight="600" text-anchor="end" class="sub mono">900M · 词级基座</text>
+  <text x="936" y="36" font-size="14" font-weight="600" text-anchor="end" class="sub mono">900M · Pack16_32 · 每边 6 B</text>
   <path d="M24 56H936" class="line"/>
   <text x="24" y="86" font-size="16" font-weight="700" text-anchor="start" class="ink">核心数组 · 按字节数绘制</text>
-  <text x="936" y="86" font-size="16" font-weight="700" text-anchor="end" class="ink mono">1,566.45 MiB</text>
-  <rect x="24.000" y="102" width="459.755" height="32" fill="#3e69b2"/>
-  <text x="253.877" y="123" font-size="14" font-weight="700" text-anchor="middle" style="fill:#fff">50.4%</text>
+  <text x="936" y="86" font-size="16" font-weight="700" text-anchor="end" class="ink mono">2,758.61 MiB</text>
+  <rect x="24.000" y="102" width="402.293" height="32" fill="#3e69b2"/>
+  <text x="225.146" y="123" font-size="14" font-weight="700" text-anchor="middle" style="fill:#fff">44.1%</text>
   <rect x="24" y="154" width="12" height="12" rx="2" fill="#3e69b2"/>
   <text x="44" y="165" font-size="14" font-weight="600" text-anchor="start" class="ink">出边表</text>
-  <text x="44" y="188" font-size="14" font-weight="400" text-anchor="start" class="sub mono">789.67 MiB</text>
-  <rect x="483.755" y="102" width="192.385" height="32" fill="#7450bb"/>
-  <text x="579.947" y="123" font-size="14" font-weight="700" text-anchor="middle" style="fill:#fff">21.1%</text>
+  <text x="44" y="188" font-size="14" font-weight="400" text-anchor="start" class="sub mono">1,216.85 MiB</text>
+  <rect x="426.293" y="102" width="182.962" height="32" fill="#7450bb"/>
+  <text x="517.774" y="123" font-size="14" font-weight="700" text-anchor="middle" style="fill:#fff">20.1%</text>
   <rect x="211" y="154" width="12" height="12" rx="2" fill="#7450bb"/>
   <text x="231" y="165" font-size="14" font-weight="600" text-anchor="start" class="ink">语料</text>
-  <text x="231" y="188" font-size="14" font-weight="400" text-anchor="start" class="sub mono">330.44 MiB</text>
-  <rect x="676.140" y="102" width="191.074" height="32" fill="#107b70"/>
-  <text x="771.677" y="123" font-size="14" font-weight="700" text-anchor="middle" style="fill:#fff">21.0%</text>
+  <text x="231" y="188" font-size="14" font-weight="400" text-anchor="start" class="sub mono">553.42 MiB</text>
+  <rect x="609.255" y="102" width="268.636" height="32" fill="#107b70"/>
+  <text x="743.573" y="123" font-size="14" font-weight="700" text-anchor="middle" style="fill:#fff">29.5%</text>
   <rect x="398" y="154" width="12" height="12" rx="2" fill="#107b70"/>
   <text x="418" y="165" font-size="14" font-weight="600" text-anchor="start" class="ink">节点</text>
-  <text x="418" y="188" font-size="14" font-weight="400" text-anchor="start" class="sub mono">328.19 MiB</text>
-  <rect x="867.214" y="102" width="66.293" height="32" fill="#b55e17"/>
-  <text x="900.360" y="123" font-size="14" font-weight="700" text-anchor="middle" style="fill:#fff">7.3%</text>
+  <text x="418" y="188" font-size="14" font-weight="400" text-anchor="start" class="sub mono">812.57 MiB</text>
+  <rect x="877.891" y="102" width="57.291" height="32" fill="#b55e17"/>
+  <text x="906.537" y="123" font-size="14" font-weight="700" text-anchor="middle" style="fill:#fff">6.3%</text>
   <rect x="585" y="154" width="12" height="12" rx="2" fill="#b55e17"/>
   <text x="605" y="165" font-size="14" font-weight="600" text-anchor="start" class="ink">Pair2</text>
-  <text x="605" y="188" font-size="14" font-weight="400" text-anchor="start" class="sub mono">113.86 MiB</text>
-  <rect x="933.507" y="102" width="2.493" height="32" fill="#8796aa"/>
+  <text x="605" y="188" font-size="14" font-weight="400" text-anchor="start" class="sub mono">173.29 MiB</text>
+  <rect x="935.182" y="102" width="0.818" height="32" fill="#8796aa"/>
   <rect x="772" y="154" width="12" height="12" rx="2" fill="#8796aa"/>
-  <text x="792" y="165" font-size="14" font-weight="600" text-anchor="start" class="ink">根表等</text>
-  <text x="792" y="188" font-size="14" font-weight="400" text-anchor="start" class="sub mono">4.28 MiB</text>
+  <text x="792" y="165" font-size="14" font-weight="600" text-anchor="start" class="ink">根表与篇界</text>
+  <text x="792" y="188" font-size="14" font-weight="400" text-anchor="start" class="sub mono">2.47 MiB</text>
   <path d="M24 207H936" class="line"/>
   <text x="24" y="236" font-size="16" font-weight="700" text-anchor="start" class="ink">基座文件 · 以字节验算</text>
-  <text x="936" y="236" font-size="16" font-weight="700" text-anchor="end" class="ink mono">1,564.96 MiB</text>
+  <text x="936" y="236" font-size="16" font-weight="700" text-anchor="end" class="ink mono">2,758.15 MiB</text>
   <rect x="24" y="250" width="206" height="69" rx="9" class="bb"/>
   <text x="127.0" y="276" font-size="14" font-weight="600" text-anchor="middle" class="bl">数组合计</text>
-  <text x="127.0" y="303" font-size="17" font-weight="700" text-anchor="middle" class="ink mono">1,642,541,260</text>
+  <text x="127.0" y="303" font-size="17" font-weight="700" text-anchor="middle" class="ink mono">2,892,607,810</text>
   <rect x="275" y="250" width="193" height="69" rx="9" class="ab"/>
   <text x="371.5" y="276" font-size="14" font-weight="600" text-anchor="middle" class="am">两张概率表</text>
-  <text x="371.5" y="303" font-size="17" font-weight="700" text-anchor="middle" class="ink mono">1,560,656</text>
+  <text x="371.5" y="303" font-size="17" font-weight="700" text-anchor="middle" class="ink mono">477,024</text>
   <rect x="513" y="250" width="173" height="69" rx="9" class="vb"/>
   <text x="599.5" y="276" font-size="14" font-weight="600" text-anchor="middle" class="vi">头、目录、填充</text>
-  <text x="599.5" y="303" font-size="17" font-weight="700" text-anchor="middle" class="ink mono">1,412</text>
+  <text x="599.5" y="303" font-size="17" font-weight="700" text-anchor="middle" class="ink mono">1,438</text>
   <rect x="731" y="250" width="205" height="69" rx="9" class="tb"/>
   <text x="833.5" y="276" font-size="14" font-weight="600" text-anchor="middle" class="te">文件大小</text>
-  <text x="833.5" y="303" font-size="17" font-weight="700" text-anchor="middle" class="ink mono">1,640,982,016</text>
+  <text x="833.5" y="303" font-size="17" font-weight="700" text-anchor="middle" class="ink mono">2,892,132,224</text>
   <text x="252" y="292" font-size="23" font-weight="700" text-anchor="middle" class="sub">−</text>
   <text x="490" y="292" font-size="23" font-weight="700" text-anchor="middle" class="sub">+</text>
   <text x="708" y="292" font-size="23" font-weight="700" text-anchor="middle" class="sub">=</text>
-  <text x="24" y="354" font-size="16" font-weight="700" text-anchor="start" class="ink">文件布局 · 示意，起点均为 64 B 的倍数</text>
+  <text x="24" y="354" font-size="16" font-weight="700" text-anchor="start" class="ink">基座文件布局 · 各段起点均为 64 B 的倍数</text>
   <text x="936" y="354" font-size="14" font-weight="500" text-anchor="end" class="sub">头内偏移 768：校验和</text>
   <rect x="24" y="371" width="185" height="65" rx="0" class="bb"/>
   <text x="116.5" y="397" font-size="14.5" font-weight="700" text-anchor="middle" class="bl">固定头</text>
   <text x="116.5" y="421" font-size="13.5" font-weight="400" text-anchor="middle" class="ink mono">832 B</text>
   <rect x="210" y="371" width="222" height="65" rx="0" class="vb"/>
-  <text x="321.0" y="397" font-size="14.5" font-weight="700" text-anchor="middle" class="vi">10 项段目录</text>
-  <text x="321.0" y="421" font-size="13.5" font-weight="400" text-anchor="middle" class="ink mono">10 × 24 B + 16 B</text>
+  <text x="321.0" y="397" font-size="14.5" font-weight="700" text-anchor="middle" class="vi">9 项段目录</text>
+  <text x="321.0" y="421" font-size="13.5" font-weight="400" text-anchor="middle" class="ink mono">9 × 24 B + 40 B</text>
   <rect x="433" y="371" width="249" height="65" rx="0" class="tb"/>
   <text x="557.5" y="397" font-size="14.5" font-weight="700" text-anchor="middle" class="te">第 1 段 · 热节点</text>
-  <text x="557.5" y="421" font-size="13.5" font-weight="400" text-anchor="middle" class="ink mono">84,389,976 B + 40 B</text>
+  <text x="557.5" y="421" font-size="13.5" font-weight="400" text-anchor="middle" class="ink mono">252,181,224 B + 24 B</text>
   <rect x="683" y="371" width="253" height="65" rx="0" class="base"/>
-  <text x="809.5" y="397" font-size="14.5" font-weight="700" text-anchor="middle" class="sub">其余 9 段</text>
+  <text x="809.5" y="397" font-size="14.5" font-weight="700" text-anchor="middle" class="sub">其余 8 段</text>
   <text x="809.5" y="421" font-size="13.5" font-weight="400" text-anchor="middle" class="ink mono">各段分别补齐至 64 B</text>
   <path d="M24 437v9" class="arrow"/>
   <text x="24" y="469" font-size="14" font-weight="500" text-anchor="start" class="sub mono">0</text>
@@ -116,6 +116,8 @@
   <path d="M433 437v9" class="arrow"/>
   <text x="433" y="469" font-size="14" font-weight="500" text-anchor="start" class="sub mono">1,088</text>
   <path d="M683 437v9" class="arrow"/>
-  <text x="683" y="469" font-size="14" font-weight="500" text-anchor="start" class="sub mono">84,391,104</text>
+  <text x="683" y="469" font-size="14" font-weight="500" text-anchor="start" class="sub mono">252,182,336</text>
   <text x="936" y="469" font-size="13" font-weight="500" text-anchor="end" class="sub">偏移（B）</text>
-</svg>
+  <path d="M24 487H936" class="line"/>
+  <text x="24" y="520" font-size="14" font-weight="700" text-anchor="start" class="te">增加文档前缀缓存 · 10 项目录仍占 256 B</text>
+  <text x="936" y="520" font-size="14" font-weight="600" text-anchor="end" class="ink mono">324 × 8 B + 32 B = 2,624 B</text>增加文档前缀缓存 · 10 项目录仍占 256 B</svg>

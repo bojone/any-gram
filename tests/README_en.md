@@ -2,9 +2,9 @@
 
 # Test suite and validation methods
 
-The test suite covers scoring, prediction and generation, replacement perturbations, word-class modeling, persistence, input validation, and concurrency. Each section lists test cases, reference calculations, and acceptance criteria. Sections 1 and 6 cover documentation checks and native C++ checks, respectively.
+This manual describes the tests and acceptance criteria for any-gram 0.2.0. The suite checks scoring, prediction, generation, and replacement perturbations with and without the prefix cache. It also covers persistence, interface validation, concurrency, and migration from 0.1.3.
 
-[1. Run the tests](#1-run-the-tests) · [2. Scoring and generation](#2-scoring-and-generation) · [3. Perturbation](#3-perturbation) · [4. Files and classes](#4-files-and-classes) · [5. Interfaces and concurrency](#5-interfaces-and-concurrency) · [6. Native checks](#6-native-checks)
+[1. Run the tests](#1-run-the-tests) · [2. Scoring and generation](#2-scoring-and-generation) · [3. Perturbation](#3-perturbation) · [4. Model files](#4-model-files) · [5. Interfaces and concurrency](#5-interfaces-and-concurrency) · [6. Native checks](#6-native-checks)
 
 ## 1. Run the tests
 
@@ -15,28 +15,35 @@ python3 -B -m unittest discover -s tests -v
 python3 -B tests/check_docs.py
 ```
 
-The [unit tests](test_any_gram.py) comprise 28 cases in eight classes. All test data are generated locally. A successful run ends with `Ran 28 tests` and `OK`. The script accepts a class name or `ClassName.method_name`, as in this example for the unigram perturbation case in §3.1:
+The [unit tests](test_any_gram.py) comprise 61 cases in eight classes. All test data are generated locally. A successful run ends with `Ran 61 tests` and `OK`. The script accepts a class name or `ClassName.method_name`, as in this example for the unigram perturbation case in §3.1:
 
 ```bash
 python3 -B tests/test_any_gram.py TestPerturbation.test_order1_closed_form_analytical_exactness
 ```
 
-The [documentation checker](check_docs.py) uses just the Python standard library. It checks math markup, relative links, anchors, bilingual file pairs, versions, and internal codenames. It also checks section start lines in the `_core.cpp` header and section numbers cited in the implementation and perturbation chapters. Check example outputs and figure layout separately by running the examples and inspecting the rendered pages.
+The [documentation checker](check_docs.py) uses only the Python standard library and enforces 11 automated rules: math markup, relative links, anchors, bilingual file pairs, `_core.cpp` header section lines and doc citations, version consistency, forbidden internal tags, and test-count / parameter-shape synchronization. Check example outputs and figure layout separately by running the examples and inspecting the rendered pages.
 
 ### Test classes and coverage
 
 | Coverage | Test class | Cases |
 | :--- | :--- | ---: |
-| Totals, per-token costs, BPB, or document order | `TestScoring` | 5 |
+| Totals, per-token costs, BPB, perplexity, and document order | `TestScoring` | 6 |
 | Next-token probabilities or sampling | `TestNtpGen` | 2 |
-| Cost differences after replacement | `TestPerturbation` | 7 |
-| On-demand fitting, saving, loading, or damaged files | `TestPersistence` | 4 |
-| Word-class leave-one-out scores, persistence, or refitting | `TestCls` | 2 |
-| Argument checks, input format, or edits | `TestCoreAPI` | 4 |
-| Sharing a model, threads, or child processes | `TestConcurrency` | 2 |
-| Compilation cache or C interface | `TestBindingAndCABI` | 2 |
+| Cost differences after replacement (including order-1 cache, general rules, and frequent-row parity) | `TestPerturbation` | 20 |
+| Cache section, parameter isolation, migration, and damaged files | `TestPersistence` | 8 |
+| Argument checks, input format, or edits | `TestCoreAPI` | 8 |
+| Sharing a model, threads, or child processes | `TestConcurrency` | 3 |
+| Compilation cache or C interface | `TestBindingAndCABI` | 3 |
+| Boundary and numerical LOO/cache regression checks | `TestMathAuditRegressions` | 11 |
 
-The **four settings** below mean the base alone, prefix cache only, word classes only, and both extensions. `cache` and `cls` are booleans. Each tolerance belongs to the specific test described.
+The **two modes** are the base model (`cache=False`, the default) and the model with the prefix cache enabled (`cache=True`). With `loo=True`, each document is excluded from training statistics when it is scored. Each tolerance applies to the specific test described.
+
+Boundary checks cover the following invariants:
+
+- **Leave-one-out statistics:** compare the whole-corpus fast path with ordinary scoring after appending an empty document. Cases cover pairs, repeated documents, dead suffix chains and spans longer than 64.
+- **Tiny probabilities:** long miss chains still contribute gate credit; high-temperature sampling distinguishes very small probabilities in log space.
+- **Replacement:** empty training folds use a uniform base, adjacent matches share one boundary, and the cost of a pure-prior position outside the replay window changes logarithmically with vocabulary size.
+- **Interface and persistence:** document iterators may reuse a buffer, models reject copying, and concurrent native saves with different index widths leave a verifiable file.
 
 ## 2. Scoring and generation
 
@@ -51,7 +58,7 @@ from any_gram import AnyGram
 docs = [[0, 1, 2], [0, 1, 3], [1, 2, 1, 2]]
 prefix = [0, 1]
 with AnyGram().fit(docs, vocab_size=5) as lm:
-    opts = dict(order='inf', cache=True, cls=True)
+    opts = dict(order='inf', cache=True)
     p = lm.ntp(prefix, **opts)
     batch = [prefix + [w] for w in range(lm.vocab_size)]
     costs = lm.bits(batch, loo=False, token_wise=True, **opts)
@@ -62,9 +69,9 @@ with AnyGram().fit(docs, vocab_size=5) as lm:
     print(len(p), round(float(p.sum()), 12))  # 5 1.0
 ```
 
-**`test_ntp_four_quadrants_exactness`**
+**`test_ntp_exactness`**
 
-The full test uses a 220-entry vocabulary and synthetic documents with related groups of tokens. It checks that there are more distinct fine labels than coarse labels obtained by shifting right two bits. It then combines 15 prefixes, five orders (1, 2, 3, 5, and unbounded), and four settings for 300 distributions. Each vector must be a length-220 `float64` array with finite, nonnegative entries. Its sum must be within $`10^{-13}`$ of 1, and the maximum absolute cost discrepancy must be at most $`10^{-12}`$ bits.
+The full test uses synthetic documents with repeated segments and shared prefixes. A vocabulary of 220 tokens, 15 prefixes, five orders (1, 2, 3, 5, and unbounded), and two modes yield 150 distributions. Each vector must be a length-220 `float64` array with finite, nonnegative entries. Its sum must be within $`10^{-13}`$ of 1, and the maximum absolute cost discrepancy must be at most $`10^{-12}`$ bits.
 
 **`test_probability_distribution_normalization`**
 
@@ -74,10 +81,10 @@ A separate check uses per-token scores alone. For a fixed 12-token prefix, enume
 
 **`test_bits_train_bits_bpb_ppl_and_multi_order`**
 
-Inputs include an empty document, a one-token document, and 120 repetitions of a single token. There are two checks:
+Inputs include an empty document, a one-token document, and 120 repetitions of a single token. The test first checks the shapes and finiteness of `base_params` and `cache_params`, then runs two checks:
 
-1. Combine the four settings, orders 1, 2, 5, and infinity, and both `loo` values. The sum of per-token costs must differ from the `bits()` total by less than $`10^{-9}`$ bits.
-2. Enable both extensions and query `[1, 2, 4, 'inf', 2]`. Check ordering and repeated orders against individual queries. For a batch whose longest document has five tokens, check that `[5, 6, 64, 'inf', 6]` takes only two native scoring calls. Compare `train_bits()` with `bits(docs, loo=True)`. Check both BPB methods by dividing total bits by total bytes, and unbounded `ppl()` by raising 2 to the mean cost per token.
+1. Combine both modes, orders 1, 2, 5, and infinity, and both `loo` values. The sum of per-token costs must differ from the `bits()` total by less than $`10^{-9}`$ bits.
+2. Enable the prefix cache and query `[1, 2, 4, 'inf', 2]`. Check ordering and repeated orders against individual queries. For a batch whose longest document has five tokens, check that `[5, 6, 64, 'inf', 6]` takes only two native scoring calls. Compare `train_bits()` with `bits(docs, loo=True)`. Check both BPB methods by dividing total bits by total bytes, and unbounded `ppl()` by raising 2 to the mean cost per token.
 
 If only BPB differs, check the original byte count in the denominator. For discrepancies confined to training scores, match `loo` explicitly: `bits()` defaults to `False`, `train_bits()` to `True`.
 
@@ -89,15 +96,15 @@ On a corpus with empty documents, duplicate documents, and a long repeated patte
 
 Every document has the form `[0, 1, y]`, so the contexts `[1]` and `[0, 1]` have identical successor counts. Query orders two, three, and two in turn and check the last token's cost against direct counts. Leaving out a document reduces the row totals from 5, 33, and 257 to 4, 32, and 256, covering all three bin boundaries.
 
-**`test_order_invariance_base_cache_and_cls`**
+**`test_document_order_invariance`**
 
-Reorder 60 training documents with seeds 101, 202, and 303, then refit with four threads. Relative to the original ordering, maximum absolute differences must be below $`10^{-13}`$, $`10^{-12}`$, and $`10^{-11}`$ for base, cache, and class parameters respectively. Labels must match element by element. On ten evaluation documents the unbounded total for each setting must differ by less than $`10^{-10}`$ bits. Reordering preserves document boundaries and the tokens within each document.
+Shuffle 60 training documents with seeds 101, 202, and 303 and refit with four threads. Maximum absolute differences from the original fit must be below $`10^{-13}`$ for the base parameters and $`10^{-12}`$ for the prefix-cache parameters. On ten evaluation documents, the unbounded total for each mode must differ by less than $`10^{-10}`$ bits. Shuffling preserves document boundaries and the tokens within each document.
 
 ### 2.3 Generation and sampling checks
 
-**`test_gen_four_quadrants_and_validation`**
+**`test_gen_sampling_and_validation`**
 
-For greedy generation, start from two prefixes and check each new token against `argmax(ntp(prefix))` before appending it. This covers 32 steps per sequence for all four settings and the five orders in Section 2.1.
+For greedy generation, start from two prefixes and check each new token against `argmax(ntp(prefix))` before appending it. This covers 32 steps per sequence for both modes and the five orders in Section 2.1.
 
 For sampling, fix a prefix and draw one token for each of 10,000 seeds per setting. Let $`\hat p_w`$ be the empirical frequency and $`p_w`$ the `ntp()` probability. At unbounded order with `temperature=1`, total variation distance must satisfy $`\frac{1}{2}\sum_w \vert\hat p_w-p_w\vert\lt0.03`$. The test also checks replay with a fixed seed, different sequences for two chosen seeds, inclusion of the first `eos_token`, `max_tokens=0`, and argument validation.
 
@@ -126,25 +133,33 @@ The second document contains no `2`, yet the counts used to predict it have chan
 
 Apply each rule to a separately loaded model and compare the change in `train_bits(order=1)` with the batched result. Test both `loo` and both `exact` settings, covering vocabulary expansion, duplicate rules, matches spanning document boundaries, and overlaps. For example, `[0, 0]` occurs four times in a run of five zeros, but `replace()` can make only two left-to-right replacements. Each delta must agree within $`10^{-12}`$ bits.
 
-### 3.2 Validation of refitting and fast estimation
+**`test_unigram_loo_across_batches`**
 
-**`test_delta_bits_sign_contract_and_four_quadrants`**
+A batch of 1,025 distinct merges, one split and one duplicate crosses the 1,024-rule boundary for multi-token matches. The reference recomputes each leave-one-out probability directly from the rewritten documents. Both `exact` settings must agree within $`10^{-11}`$ bits.
 
-On 80 synthetic documents, compare two ways to score `[20] → [1, 2]`. The first calls `delta_bits(..., exact=True)`. The second fits another model, calls `replace()`, and takes the difference between the new and old `train_bits()` totals. All four settings use unbounded order, `loo=True`, and one thread. The two deltas must differ by less than $`10^{-6}`$ bits for the base or 0.1 bits with extensions. The comparison is on total cost differences.
+### 3.2 Validation of recalibration and fast estimation
+
+**`test_delta_bits_sign_and_refit_agreement`**
+
+Apply `[20] → [1, 2]` to 80 synthetic documents. In each mode, use `replace()` on a separate model and subtract the original `train_bits()` from the new total. The difference must agree with `delta_bits(..., exact=True)` within $`10^{-8}`$ bits. Both paths use unbounded order, `loo=True`, and one thread.
 
 Next use a batch of 20 splits:
 
-- All four settings compare the default with explicit `exact=False`, check the `delta_bpb()` denominator, and compare one- and four-thread fast results with an absolute tolerance of $`10^{-3}`$ bits.
-- **With word classes off**, both the base and prefix cache compare fast estimates against refits. Pearson correlation must exceed 0.85 and at least 85% of the decisions to split on $`\Delta\lt0`$ must match.
-- At order one, toggle `cls` for the first four rules. The deltas must match exactly without caching and differ by less than $`10^{-11}`$ bits with caching.
+- Both modes compare the default with explicit `exact=False`, check the `delta_bpb()` denominator, and compare one- and four-thread fast results with an absolute tolerance of $`10^{-3}`$ bits.
+- Against fixed-gate scoring at order 364, Pearson correlation must exceed 0.95 and at least 85% of split decisions based on $`\Delta\lt0`$ must agree. Against recalibration with `exact=True`, correlation must exceed 0.85, with decision agreement of at least 85% for the base and 75% with caching.
+- At order one, check the first four rules for both values of `loo` and `exact`. The default must match `cache=False` exactly. With caching, batch and individual results must differ by less than $`10^{-11}`$ bits.
 
-**`test_four_quadrant_perturb_invariants_single_batch_and_shuffle`**
+**`test_perturb_single_batch_and_shuffle`**
 
-Compare a batch against separate calls for each rule on one thread. The maximum absolute difference must be zero. With caching off, use six rules and `loo=True`. With caching on, add two splits containing the source on the right and test both `loo` values. Both groups toggle `cls` and test orders one and infinity. Refitting on three document permutations must change deltas by less than $`10^{-12}`$ bits.
+Compare a batch against separate calls for each rule on one thread. The maximum absolute difference must be zero. With caching off, use six rules and `loo=True`. With caching on, add two splits containing the source on the right and test both `loo` values. Both groups test orders one and infinity. Refitting on three document permutations must change deltas by less than $`10^{-12}`$ bits. A separate case uses two documents totaling 23 bytes to exercise two-occurrence states. Reversing the documents or inserting empty ones must preserve the fast estimates within the same tolerance in both modes.
 
 **`test_frequent_row_thread_stability`**
 
 Repeat a token every third position in 160 documents of 768 tokens each so a few rows receive many updates. Load the same model with one and four threads and compare the unbounded fast deltas for 512 splits. The absolute tolerance is $`10^{-3}`$ bits and the relative tolerance is $`3\times 10^{-5}`$.
+
+**`test_sparse_dense_frequent_row_parity`**
+
+Insert periodic high-frequency tokens in 500 documents of 1,024 tokens each (`V=4,096`). Start with 12 splits for a sparse batch ($`12\times 24\lt V`$) and append 168 rules for a dense batch ($`180\times 24\ge V`$). Use one and four threads for three `(loo, cache)` settings: `(True, False)`, `(True, True)`, and `(False, True)`. For the first 12 rules, compare sparse against dense and one thread against four, with relative tolerance $`10^{-6}`$ and absolute tolerance $`10^{-4}`$ bits.
 
 **`test_rule_buffers_and_validation`**
 
@@ -152,57 +167,80 @@ A generator reuses the same pair of arrays for successive rules. Compare its res
 
 **`test_delta_bits_self_containing_dup_and_long_rules`**
 
-Test the unbounded base. A source token on the right or a batch containing a 260-token right side makes the default call fall back to refitting. The maximum absolute difference from `exact=True` must be below $`10^{-10}`$ bits. For splits into two identical tokens, correlation between fast estimates and refits must exceed 0.90. The batch with a 64-token right side is checked for finite values only. See the [dispatch table](../docs/perturbation_en.md#14-evaluation-paths-for-rule-batches).
+Test the unbounded base. A source token on the right or a batch containing a 260-token right side makes the default call fall back to recalibration. The maximum absolute difference from `exact=True` must be below $`10^{-10}`$ bits. For splits into two identical tokens, correlation between fast estimates and recalibration must exceed 0.90. The batch with a 64-token right side is checked for finite values only. See the [dispatch table](../docs/perturbation_en.md#14-evaluation-paths-for-rule-batches).
 
-### 3.3 Corpus-level perturbation checks
+**`test_order1_independent_cache_and_fast_perturb`**
 
-Corpus-level validation of the perturbation algorithm comprises two independent experiments:
+On 80 bursty topic documents of length 90 (`V=96`), verify the independent unigram prefix cache and its fast perturbation path (`dispatch_unigram_cache_gains`):
 
-1. **One rule, two references.** Rescore with continuous parameters, class labels, and selected higher-order class rows fixed to assess approximation error. Then refit with `exact=True` to see how changes such as reclustering affect decisions. In the [48-rule experiment](../docs/perturbation_en.md#9-fast-estimates-versus-refits) with both extensions on, fast decisions matched these references in 48 and 23 cases respectively. The [per-rule data](../docs/assets/perturbation_48.csv) allow recalculation.
-2. **One text, several tokenizers.** Prune under different settings and record time and vocabulary size. Encode the same evaluation text with each tokenizer and compare original bytes per token and BPB. See the [pruning comparison](../docs/benchmarks_en.md#5-bytepiece-vocabulary-pruning).
+- Check that `cache_params` has 324 finite gates in $`(0, 1)`$ and that its trailing 11 independent `order=1` gates differ from the higher-order unigram-level gates.
+- Verify `ntp()` versus `bits(..., token_wise=True)` parity within $`10^{-12}`$ bits at `order=1, cache=True` as well as isolation at `order=2` and `'inf'`, and confirm `cache=True` lowers `order=1` LOO training bits on bursty documents.
+- For 20 splits at `order=1, cache=True` under both `loo` values, the default and explicit `exact=False` deltas must differ by less than $`10^{-11}`$ bits. Pearson correlation between fast and `exact=True` deltas must exceed 0.99, and at least 95% of signs must agree.
 
-## 4. Files and classes
+**`test_general_replacement_perturbation`**
+
+On 120 synthetic documents of length 150 (`V=80`), verify the unbounded unified general replacement perturbation path covering $`2\to 1`$ new-ID and in-vocab merges, $`3\to 1`$, $`2\to 2`$ equal-length edits, $`2\to 3`$ expansions, $`1\to 1`$ bijective renames and merges, $`1\to 2`$ new-ID splits, and self-overlapping rules `aa -> V`. Across both modes, assert finite outputs, batch-versus-single invariance within $`10^{-11}`$ bits, 1-thread versus 4-thread agreement within $`10^{-3}`$ bits, and Pearson correlation above 0.90 against `exact=True`.
+
+**`test_mixed_split_and_general_batch_invariance`**
+
+Mix 10 in-vocab split rules and 7 merge/general $`p\to q`$ rules in a single `delta_bits()` call across both modes. Verify that the mixed batch matches running the split and general batches separately within $`10^{-11}`$ bits on one thread and agrees with 4 threads within $`10^{-3}`$ bits.
+
+### 3.3 Boundary cases and corpus evaluation
+
+An empty training fold uses a uniform distribution. If the corpus contains just `[0, 1, 2]` and the vocabulary has four entries, each token costs 2 bits under leave-one-out base scoring. Merging `[0, 1]` into `[3]` saves 2 bits; replacing it with `[3, 2]` leaves the total unchanged. `test_general_empty_training_fold` uses an absolute tolerance of $`10^{-12}`$ bits.
+
+Other general replacement cases cover shared boundaries between consecutive matches, the complete right context, distinct new successors, and priors after vocabulary growth. To evaluate pruning, compare BPB on the same source text with the same byte count and report original bytes per token separately. See [Perturbation](../docs/perturbation_en.md) and [Benchmarks](../docs/benchmarks_en.md).
+
+## 4. Model files
 
 ### 4.1 Consistency across save and load
 
-**`test_query_fits_only_reachable_extensions`**
+**`test_joint_training_and_optional_cache`**
 
-Inspect the header after a default `save()` to check when extensions are fitted. Order one skips classes, and predicting only document starts skips both extensions. Next, use the cache on nonempty histories and generate two tokens from an empty prefix to check that the required extensions are fitted. Reloading and editing also exercise query preparation with the current document lengths.
+An `ANYGRAM2` file has an 832-byte header, format version `1`, and parameter schema `F408`. The test reads the 24-byte directory entries starting at offset 832 and checks that bit 4 (`0x10`) of the flags byte at offset 15 agrees with the presence of the only optional section, `0x80000200`.
+
+- `fit()` calibrates 408 parameters: 84 base and 324 cache parameters. The default save includes the cache section. At document starts (empty or single-token documents, `ntp([])`, and `gen([], max_tokens=1)`), both modes give identical results.
+- `save(path, cache=False)` omits the cache. After reloading, base queries followed by a default save still produce a base-only file. Queries at orders 6 and 7 with `cache=True` rebuild the cache, which then appears in the saved file. The difference between `train_bits()` and `bits(docs, loo=True)` must round to zero at ten decimal places.
+- Fit empty and single-token documents, then lengthen a document with `replace()`. Saving with the defaults must still include the cache section.
 
 **`test_save_load_roundtrip_and_no_compact_kwarg`**
 
-Read both sets of extension parameters, call `save(path)`, then load with `verify=False` and `verify=True`. Vocabulary size, training token count, and extension parameters must match. For all four settings, evaluation totals must differ by less than $`10^{-11}`$ bits and leave-one-out training totals by less than $`10^{-10}`$ bits.
+Call default `save(path)`, then load with `verify=False` and `verify=True`. Vocabulary size, training token count, and cache parameters must match. For both modes, evaluation totals must differ by less than $`10^{-11}`$ bits and leave-one-out training totals by less than $`10^{-10}`$ bits.
 
-Saving with `cache=False, cls=False` must clear bits 4 and 7 at byte offset 15. Load that file and save with `cache=True, cls=True`. Both flags must be set, and the extension parameters are compared again on reload. `TestNtpGen` also checks one prefix after a round trip, requiring a maximum absolute probability difference of at most $`10^{-15}`$ and matching 16-token generations with seed 77.
+`save(path, cache=None)` preserves the current cache state. Saving with `cache=False` omits the cache on disk while preserving it in memory. Reloading the base-only file and saving with `cache=True` forces reconstruction. After a second reload, cache parameters must match the full model within $`2\times 10^{-14}`$. `TestNtpGen` also checks that one prefix yields probabilities within $`10^{-15}`$ after a round trip and identical 16-token generations with seed 77.
 
-**`test_class_bottom_escape_boundary`**
+**`test_cache_section_and_recalibration`**
 
-Give a single successor 254, 255, or 256 distinct left neighbors in the same class. Check the stored bytes and overflow values in both coarse and fine bottom tables, then reload with `verify=True` and compare scores.
+Read the 84 normalized gates from the header, multiply by 1, 2, or 3 according to the count bin, and compare element by element with `base_params`. The cache section contains 324 doubles. Its first 313 parameters together with the base make 397 for higher orders; the last 11 serve the independent unigram cache. Set each cache block to 0.25 in turn and verify that only the corresponding orders change their scores.
 
-**`test_cls_loo_replace_saveload_and_class_section_tamper`**
-
-Enable word classes on a corpus with a 220-entry vocabulary and toggle the prefix cache. Compare `train_bits()`, `bits(docs, loo=True)`, and summed token costs. Reloading must preserve labels and class parameters element by element and give the same scores for the first eight documents. After merging an observed pair, rescore and check that the fitted class parameters change on this input.
+On a corpus with 220 vocabulary entries, compare `train_bits()`, `bits(docs, loo=True)`, and summed token costs in both modes. After reloading, check the parameters and scores for the first eight documents. Merge an observed bigram, then check that the cache parameters change on this corpus and that both modes give finite, positive totals.
 
 ### 4.2 File corruption and load-time validation
 
 **`test_corrupted_agm_files_raise_value_error`**
 
-Default loading must raise `ValueError` in eight cases: empty and very short files, wrong magic, invalid version, two truncations, a zero vocabulary size, and a zero state count.
+Default loading must raise `ValueError` in nine cases: empty and very short files, wrong magic (other than `ANYGRAM2`), invalid format version (other than `1`), two truncations, a zero vocabulary size, a zero state count, and a zeroed schema tag.
 
 **`test_verify_blocks_downgrade_and_section_table_tampering`**
 
-Start with a valid file and vary the input to separate structural checks from checksum verification:
+Start with a valid model file and vary one field at a time to separate structural checks from checksum verification:
 
 | Change | Expected behavior in the test |
 | :--- | :--- |
 | Clear the checksum flag | Default loading succeeds; `verify=True` rejects it |
-| Change the format version to 2 or 3 and clear the checksum flag | Both modes reject it |
+| Change the format version to 0, 2, 3, or 5 and clear the checksum flag | Both modes reject it |
 | Flip a bit in the middle of the file | `verify=True` rejects it |
 | Set the unigram smoothing marker in the header to 0.5 | Both modes report that a refit is required |
-| Introduce a suffix-link self-loop, swapped offsets, overlapping sections, duplicate tags, misalignment, or an invalid section count | Default loading rejects it |
+| Introduce a suffix-link self-loop, tampered edge/layout flags, swapped offsets, overlapping sections, duplicate tags, misalignment, or an invalid section count | Default loading rejects it |
 | Append an unknown section and adjust the directory | Default loading skips an optional section and rejects a required one |
 
-`TestCls` also checks class flags, mode, nonfinite parameters, and the fine-class map with default loading. When the relevant arrays are nonempty, it exercises coarse state IDs, row positions, support exceeding the total, and incorrect escape counts. See the [file format](../docs/implementation_en.md#5-the-agmle1-v4-file-format) for offsets and tags.
+**`test_convert_v1`**
+
+The 0.2.0 loader rejects 0.1.3 `ANYGRAM1` files. The [converter](../tools/convert_v1.py) is tested with 2- and 4-byte token streams, 64-bit layouts, empty documents, overwrite protection, and damaged inputs. Compare the converted model against a direct `fit()` for both parameter arrays, evaluation and leave-one-out training totals, and next-token probabilities in both modes. The converter must reject unigram-only files that store just token frequencies.
+
+**`test_schema_and_cache_flags`**
+
+For both base-only and cache-bearing files, toggle reserved bit `0x80` or cache bit `0x10`, or corrupt the schema name or layout field. Each change must raise `ValueError` with both `verify=False` and `verify=True`. Default loading must also reject cache parameters set to `NaN`, infinity, 0, or 1. See the [file format](../docs/implementation_en.md).
 
 ## 5. Interfaces and concurrency
 
@@ -212,18 +250,19 @@ Start with a valid file and vary the input to separate structural checks from ch
 
 | Test | What it checks |
 | :--- | :--- |
-| `test_version_api_surface_and_diagnostics` | Version, public names, read-only `vocab_size` and `total_tokens`, and finite `base_params` of shape `(7, 4, 3)`. |
+| `test_version_api_surface_and_diagnostics` | Version (`0.2.0`), public names, read-only `vocab_size` and `total_tokens`, and finite `base_params` of shape `(7, 4, 3)`. |
+| `test_cache_signatures_and_defaults` | Argument order on ten public methods. Scoring, prediction, generation, and perturbation default to `cache=False`; saving uses `save(path, cache=None)`. |
 | `test_constructor_validation_unfitted_and_freed_errors` | Constructor arguments and the range of `n_threads`; parameter access, scoring, prediction, edits, perturbation, and saving raise `RuntimeError` before fitting and after `free()`. |
 | `test_single_vocab_empty_corpus_and_repeated_expanding_replace` | An empty corpus with explicit vocabulary yields a uniform distribution. A one-entry vocabulary costs zero bits. Successive edits grow the vocabulary from 4 to 5 to 8, with match and token counts checked. |
 | `test_pack_edge_cases_int32_zero_copy_loo_and_bpb` | A tuple of lists denotes two documents; a pair of 1D NumPy arrays denotes `(flat, lengths)`. `np.shares_memory` checks buffer reuse for contiguous `uint32` and nonnegative `int32` arrays. Other cases cover negative IDs, `loo` types, and `byte_lens`. |
 
 ### 5.2 Threads and processes
 
-**`test_concurrent_fit_cache_cls_save_and_bits_thread_safety`**
+**`test_concurrent_parameters_save_and_bits`**
 
 Run two successive groups of threads against the same model, with three iterations per thread:
 
-1. Eight Python threads divide the work of reading extension parameters, saving, scoring, and evaluating perturbations. A Python `RLock` guards native calls on the same instance.
+1. Eight Python threads divide the work of reading gate parameters, saving, scoring, and evaluating perturbations. A Python `RLock` guards native calls on the same instance.
 2. After the first group finishes, six threads call `ag_cache_params`, `ag_save`, or `ag_bits` directly through the C interface. Each `join()` has a timeout of 60 seconds. Files produced by both groups are reopened with `verify=True` and scored.
 
 **`test_fork_after_pool_warmup_does_not_deadlock`**
@@ -238,9 +277,17 @@ Make a temporary package directory read-only, check fallback to `$XDG_CACHE_HOME
 
 If directory selection fails, check whether your user can write to the read-only directory. If `TemporaryDirectory` cleanup fails with `Directory not empty`, check the filesystem under `TMPDIR`. Some FUSE mounts retain loaded shared libraries as hidden files. In that case, point `TMPDIR` to a writable local temporary directory that allows shared library loading, then run this test again.
 
+**`test_bytepiece_trainer_callbacks`**
+
+Exercise the BytePiece 1.0.1 trainer interface using `ag_fit_trainer` to create a handle and `ag_free(void*)` to release it. At orders 1, 3, and infinity, combine both `loo` values with both modes:
+
+- Compare the total and per-token costs from `ag_score_ex` with `train_bits()` and `bits(..., token_wise=True)`. The left and right gains from `ag_score_delete_words_ex` must sum to `-delta_bits()` and counts must equal training frequencies. Candidates include a duplicate and an unseen token.
+- `options=0` selects the base and `options=1` enables the prefix cache. The direct callbacks `ag_score_loo` and `ag_score_delete_words` omit the final `options` argument. Their return values, token costs, left and right gains, and counts must match the corresponding extended calls with `0` exactly.
+- The extended callbacks reject every other option, tested with `-1`, `2`, `3`, `4`, and `256`. Both interfaces must reject negative orders, nonbinary `loo` values, and invalid split offsets.
+
 **`test_c_abi_null_pointers_and_exports`**
 
-The three parameter-count functions must return 84, 16, and 24. The test checks a list of symbols that should be absent and makes one null-pointer call to each of the 12 functions that return error messages, expecting `ValueError` from the Python binding. It also submits an out-of-range replacement ID and compares the training total before and after that failure.
+Verify the names and arities of the 18 native symbols bound by Python: 13 for `AnyGram` and five trainer callbacks for BytePiece. The parameter-count queries must return 84 and 324. Pass null pointers to each of the ten functions that return error messages and check for `ValueError`. The test also checks that retired symbols are absent and that a failed replacement with an out-of-range ID preserves the training total.
 
 ## 6. Native checks
 
@@ -257,7 +304,7 @@ int main() {
 
     auto score = [&] {
         double bits = 0;
-        assert(!ag_bits(model, ids, lengths, 2, 0, false, true, true, nullptr, &bits));
+        assert(!ag_bits(model, ids, lengths, 2, 0, false, true, nullptr, &bits));
         assert(std::isfinite(bits));
     };
     std::thread worker(score);
@@ -266,7 +313,7 @@ int main() {
 
     const uint32_t rule[] = {2, 0, 1}, offsets[] = {0, 1, 3};
     double delta = 0;
-    assert(!ag_delta_bits(model, rule, offsets, 1, 1, true, false, false, true, &delta));
+    assert(!ag_delta_bits(model, rule, offsets, 1, 1, true, false, true, &delta));
     assert(std::abs(delta + std::log2(20001.0 * 20003 / 9)) <= 1e-12);
     ag_free(model);
 }

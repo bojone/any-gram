@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="960" height="464" viewBox="0 0 960 464" role="img" aria-labelledby="title desc">
   <title id="title">语料编辑与索引重建</title>
-  <desc id="desc">fit 和 load 都得到可查询的模型。有效替换暂存新语料，连续编辑复用待建状态，下次需要索引时从原折扣开始重拟合。前缀缓存和词类建模可独立按需拟合。</desc>
+  <desc id="desc">fit(docs) 构建后缀索引，用一次留一扫描校准 84 个基座门控和 324 个文档前缀缓存门控。load(path) 只读映射模型，按需补齐缓存门控。连续的 replace(src, dst) 在 PendingWords 中暂存编辑结果，下次需要索引时只重建一次。</desc>
   <style>
     text { font-family: "DejaVu Sans", "PingFang SC", "Noto Sans CJK SC", "Microsoft YaHei", sans-serif; fill: #16233b; font-variant-numeric: tabular-nums; }
     .mono { font-family: "DejaVu Sans Mono", "SFMono-Regular", Consolas, monospace; }
@@ -9,19 +9,14 @@
     .sub { fill: #53647b; }
     .ink { fill: #16233b; }
     .base { fill: #f4f7fb; stroke: #d6dee9; }
-    .card { fill: #ffffff; stroke: #d6dee9; }
     .vi { fill: #6136bd; }
     .vb { fill: #f3efff; stroke: #d1c0ff; }
-    .vl { fill: none; stroke: #8155d7; }
     .bl { fill: #2556a8; }
     .bb { fill: #edf4ff; stroke: #b7d0f3; }
-    .bll { fill: none; stroke: #3b6ec5; }
     .te { fill: #066f65; }
     .tb { fill: #e6f8f3; stroke: #a3dfd1; }
-    .tl { fill: none; stroke: #118c7d; }
     .am { fill: #a44c08; }
     .ab { fill: #fff5df; stroke: #f3d298; }
-    .al { fill: none; stroke: #c4731d; }
     .arrow { fill: none; stroke: #7187a1; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; }
     .tip { fill: #7187a1; }
     @media (prefers-color-scheme: dark) {
@@ -30,67 +25,79 @@
       .line { stroke: #37475f; }
       .sub { fill: #b5c3d9; }
       .base { fill: #212b3d; stroke: #40516b; }
-      .card { fill: #151c29; stroke: #37475f; }
       .vi { fill: #d2baff; }
       .vb { fill: #31274c; stroke: #60478d; }
-      .vl { stroke: #b291ff; }
       .bl { fill: #92c0ff; }
       .bb { fill: #1c3554; stroke: #416186; }
-      .bll { stroke: #73a9ff; }
       .te { fill: #80e7d6; }
       .tb { fill: #143639; stroke: #28635b; }
-      .tl { stroke: #51cbbb; }
       .am { fill: #ffc983; }
       .ab { fill: #392d20; stroke: #755428; }
-      .al { stroke: #ebb368; }
       .arrow { stroke: #90a6c0; }
       .tip { fill: #90a6c0; }
     }
   </style>
   <rect x="1" y="1" width="958" height="462" rx="14" class="frame"/>
   <text x="24" y="37" font-size="20" font-weight="700" text-anchor="start" class="ink">语料编辑与索引重建</text>
-  <text x="936" y="36" font-size="14" font-weight="600" text-anchor="end" class="sub mono">AnyGram  /  Session</text>
+  <text x="936" y="36" font-size="13.5" font-weight="600" text-anchor="end" class="sub mono">AnyGram  /  408 个门控</text>
   <path d="M24 56H936" class="line"/>
-  <rect x="24" y="80" width="151" height="72" rx="9" class="base"/>
-  <text x="99.5" y="108" font-size="15" font-weight="700" text-anchor="middle" class="ink mono">fit(docs)</text>
-  <text x="99.5" y="133" font-size="13.5" font-weight="400" text-anchor="middle" class="sub">由语料构建</text>
-  <path d="M176 116H204" class="arrow"/>
-  <path d="M211 116l-9 -5v10Z" class="tip"/>
-  <rect x="24" y="174" width="151" height="72" rx="9" class="base"/>
-  <text x="99.5" y="202" font-size="15" font-weight="700" text-anchor="middle" class="ink mono">load(path)</text>
-  <text x="99.5" y="227" font-size="13.5" font-weight="400" text-anchor="middle" class="sub">映射已有文件</text>
-  <path d="M176 210H204" class="arrow"/>
-  <path d="M211 210l-9 -5v10Z" class="tip"/>
-  <rect x="212" y="80" width="258" height="166" rx="9" class="bb"/>
-  <text x="341" y="111" font-size="18" font-weight="700" text-anchor="middle" class="bl mono">FittedState</text>
-  <text x="341" y="142" font-size="15" font-weight="400" text-anchor="middle" class="ink">索引、语料、84 个基座折扣</text>
-  <text x="341" y="169" font-size="14.4" font-weight="400" text-anchor="middle" class="sub">已有的扩展与训练分数</text>
-  <path d="M231 188H451" class="line"/>
-  <text x="341" y="220" font-size="15" font-weight="700" text-anchor="middle" class="bl">可直接查询或保存</text>
-  <rect x="678" y="80" width="258" height="166" rx="9" class="ab"/>
-  <text x="807" y="111" font-size="18" font-weight="700" text-anchor="middle" class="am mono">PendingWords</text>
-  <text x="807" y="142" font-size="15" font-weight="400" text-anchor="middle" class="ink">新词流与文档长度</text>
-  <text x="807" y="169" font-size="14.4" font-weight="400" text-anchor="middle" class="sub">保留原折扣作初值</text>
-  <path d="M697 188H917" class="line"/>
-  <text x="807" y="220" font-size="15" font-weight="700" text-anchor="middle" class="am">可接着调用 replace()</text>
-  <text x="574" y="106" font-size="14.5" font-weight="600" text-anchor="middle" class="am">replace() 改变语料</text>
-  <path d="M480 120H661" class="arrow"/>
-  <path d="M668 120l-9 -5v10Z" class="tip"/>
-  <text x="574" y="177" font-size="14.5" font-weight="600" text-anchor="middle" class="bl">首次需要索引</text>
-  <path d="M668 191H487" class="arrow"/>
-  <path d="M480 191l9 -5v10Z" class="tip"/>
-  <text x="574" y="216" font-size="13.5" font-weight="400" text-anchor="middle" class="sub">重建并热启动拟合</text>
-  <path d="M24 270H936" class="line"/>
-  <text x="24" y="299" font-size="16" font-weight="700" text-anchor="start" class="ink">在已拟合状态下，可独立选择两种扩展</text>
-  <rect x="24" y="315" width="446" height="77" rx="9" class="tb"/>
-  <text x="42" y="345" font-size="15.5" font-weight="700" text-anchor="start" class="te mono">cache=True</text>
-  <text x="173" y="345" font-size="15" font-weight="600" text-anchor="start" class="te">文档前缀缓存 · 16 个参数</text>
-  <text x="42" y="373" font-size="14" font-weight="400" text-anchor="start" class="ink">每篇从空前缀开始累积统计量</text>
-  <rect x="490" y="315" width="446" height="77" rx="9" class="vb"/>
-  <text x="508" y="345" font-size="15.5" font-weight="700" text-anchor="start" class="vi mono">cls=True</text>
-  <text x="639" y="345" font-size="15" font-weight="600" text-anchor="start" class="vi">词类建模 · 24 个参数</text>
-  <text x="508" y="373" font-size="14" font-weight="400" text-anchor="start" class="ink">按需建立词类标签和高阶类行</text>
+
+  <rect x="24" y="80" width="172" height="72" rx="9" class="base"/>
+  <text x="110" y="104" font-size="15" font-weight="700" text-anchor="middle" class="ink mono">fit(docs)</text>
+  <text x="110" y="125" font-size="12.5" font-weight="600" text-anchor="middle" class="sub">构建后缀索引</text>
+  <text x="110" y="142" font-size="11.5" font-weight="400" text-anchor="middle" class="sub">单遍留一校准</text>
+  <path d="M197 116H219" class="arrow"/>
+  <path d="M226 116l-9 -5v10Z" class="tip"/>
+
+  <rect x="24" y="174" width="172" height="72" rx="9" class="base"/>
+  <text x="110" y="198" font-size="15" font-weight="700" text-anchor="middle" class="ink mono">load(path)</text>
+  <text x="110" y="219" font-size="12.5" font-weight="600" text-anchor="middle" class="sub">只读 mmap 加载（.agm）</text>
+  <text x="110" y="236" font-size="11.5" font-weight="400" text-anchor="middle" class="sub">缓存门控按需补齐</text>
+  <path d="M197 210H219" class="arrow"/>
+  <path d="M226 210l-9 -5v10Z" class="tip"/>
+
+  <rect x="226" y="80" width="272" height="166" rx="9" class="bb"/>
+  <text x="362" y="107" font-size="18" font-weight="700" text-anchor="middle" class="bl mono">FittedState</text>
+  <text x="362" y="134" font-size="13.8" font-weight="400" text-anchor="middle" class="ink">紧凑后缀索引</text>
+  <text x="362" y="157" font-size="13.5" font-weight="600" text-anchor="middle" class="ink">基座 · 84 个折扣门控</text>
+  <text x="362" y="178" font-size="12" font-weight="400" text-anchor="middle" class="sub">文档前缀缓存 · 324 个门控</text>
+  <path d="M244 192H480" class="line"/>
+  <text x="362" y="220" font-size="14.2" font-weight="700" text-anchor="middle" class="bl">可直接查询或 save() 落盘</text>
+
+  <rect x="672" y="80" width="264" height="166" rx="9" class="ab"/>
+  <text x="804" y="107" font-size="18" font-weight="700" text-anchor="middle" class="am mono">PendingWords</text>
+  <text x="804" y="138" font-size="14.2" font-weight="400" text-anchor="middle" class="ink">暂存新词流与文档长度</text>
+  <text x="804" y="166" font-size="13" font-weight="400" text-anchor="middle" class="sub">释放旧索引，清空训练分数</text>
+  <path d="M690 192H918" class="line"/>
+  <text x="804" y="220" font-size="14.2" font-weight="700" text-anchor="middle" class="am">连续替换共用一次重建</text>
+
+  <text x="585" y="105" font-size="13.5" font-weight="700" text-anchor="middle" class="am mono">replace(src, dst)</text>
+  <path d="M506 118H657" class="arrow"/>
+  <path d="M664 118l-9 -5v10Z" class="tip"/>
+  <text x="585" y="137" font-size="12" font-weight="400" text-anchor="middle" class="sub">语料变更即暂存</text>
+
+  <text x="585" y="177" font-size="13.8" font-weight="700" text-anchor="middle" class="bl">下次需要索引</text>
+  <path d="M664 191H513" class="arrow"/>
+  <path d="M506 191l9 -5v10Z" class="tip"/>
+  <text x="585" y="212" font-size="12.2" font-weight="400" text-anchor="middle" class="sub">重建索引</text>
+  <text x="585" y="229" font-size="11.5" font-weight="400" text-anchor="middle" class="sub">单遍校准 408 个门控</text>
+
+  <path d="M24 268H936" class="line"/>
+  <text x="24" y="295" font-size="15.5" font-weight="700" text-anchor="start" class="ink">查询时选择是否使用前缀缓存，保存时选择是否写入缓存门控</text>
+
+  <rect x="24" y="310" width="446" height="84" rx="9" class="tb"/>
+  <text x="40" y="337" font-size="14.5" font-weight="700" text-anchor="start" class="te mono">cache=True</text>
+  <text x="148" y="337" font-size="13.2" font-weight="600" text-anchor="start" class="te">查询 · 使用当前文档的前缀</text>
+  <text x="40" y="361" font-size="13" font-weight="400" text-anchor="start" class="ink">每篇从空前缀开始，先预测再更新篇内统计。</text>
+  <text x="40" y="382" font-size="12" font-weight="400" text-anchor="start" class="sub">cache=False 时只用基座打分。</text>
+
+  <rect x="490" y="310" width="446" height="84" rx="9" class="vb"/>
+  <text x="506" y="337" font-size="14.5" font-weight="700" text-anchor="start" class="vi mono">save(path, cache=None)</text>
+  <text x="720" y="337" font-size="13.2" font-weight="600" text-anchor="start" class="vi">保存 · 写出已有门控</text>
+  <text x="506" y="361" font-size="13" font-weight="400" text-anchor="start" class="ink">False：本次只写基座，保留内存中的缓存门控。</text>
+  <text x="506" y="382" font-size="12" font-weight="400" text-anchor="start" class="sub">True：必要时先重建缓存门控，再写入文件。</text>
+
   <text x="24" y="432" font-size="14" font-weight="700" text-anchor="start" class="sub">示例</text>
-  <text x="110" y="432" font-size="15.5" font-weight="600" text-anchor="start" class="ink mono">[0, 1] → [3]   ;   [3] → [4, 5]</text>
-  <text x="936" y="432" font-size="14.5" font-weight="500" text-anchor="end" class="sub">两次替换后调用 save()，此时才重建一次。</text>
+  <text x="86" y="432" font-size="15" font-weight="600" text-anchor="start" class="ink mono">[0, 1] → [3]   ;   [3] → [4, 5]</text>
+  <text x="936" y="432" font-size="13.8" font-weight="500" text-anchor="end" class="sub">两次替换后调用 save()，仅触发一次重建与校准。</text>
 </svg>
