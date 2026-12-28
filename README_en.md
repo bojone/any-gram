@@ -68,7 +68,7 @@ order    base  +cache
 ## Core features
 
 - **Any-order queries.** With `order=n`, the base model uses at most `n-1` preceding tokens. The default `order='inf'` uses all matching suffixes. `bits()` and `bpb()` accept multiple orders in one call.
-- **Document-level leave-one-out scoring.** `loo=True` subtracts one exact copy of the document from the training counts if present. `train_bits()` and `train_bpb()` enable this by default.
+- **Leave-one-out and overlap filtering.** A negative `loo` uses the full corpus. A threshold in `[0, 1]` excludes one matching training document per query. Use `loo=1` for whole documents and fully covered excerpts, or a lower threshold for partial overlap. See the [guide](docs/guide_en.md#22-document-level-leave-one-out-scoring).
 - **Document-prefix cache.** `cache=True` uses token frequencies in the observed document prefix at every order. Higher-order queries also use within-document suffix matches of up to 64 tokens. The cache updates after each prediction, resets at document boundaries, and works with leave-one-out scoring.
 - **Prediction and generation.** `ntp()` returns the full next-token distribution. `gen()` supports greedy decoding and temperature sampling. `bits(..., token_wise=True)` returns per-token negative log probabilities in bits.
 - **Replacement perturbation.** `delta_bits()` and `delta_bpb()` report changes in total bits and BPB for each candidate rule. Negative values indicate savings. The API supports fast all-order batch estimates, per-rule refits with `exact=True`, corpus edits with `replace()`, and native BytePiece C callbacks. See [Replacement perturbation](docs/perturbation_en.md).
@@ -87,7 +87,7 @@ The index exploits the duality between suffix trees and suffix automata, represe
 
 ## Performance
 
-All three training sets use the same BytePiece vocabulary (29,814 tokens) and the same 24 MB held-out set. `fit()` builds the index and calibrates all 408 gates with 16 threads. The two BPB columns in each row come from the same model queried with `order='inf', loo=False`. Full files include cache parameters. File sizes are in decimal MB.
+All three training sets use the same BytePiece vocabulary (29,814 tokens) and the same 24 MB held-out set. `fit()` builds the index and calibrates all 408 gates with 16 threads. The two BPB columns in each row come from the same model queried with `order='inf', loo=-1`. Full files include cache parameters. File sizes are in decimal MB.
 
 | Training size | Training tokens | `fit()` | Full file | Base BPB | BPB with prefix cache |
 | :--- | ---: | ---: | ---: | ---: | ---: |

@@ -80,16 +80,22 @@ $$
 
 ### 2.2 文档级留一评测
 
-文档级留一法（leave-one-out，LOO）在预测一篇文档时，从训练计数中扣除该文档的一份副本。打分时固定已校准的门控参数。`bits()` 和 `bpb()` 默认使用完整训练统计，`train_bits()` 和 `train_bpb()` 默认启用留一评测。
+数值参数 `loo` 控制文档级留一评测（leave-one-out，LOO）。负数表示使用完整训练集；取 `[0, 1]` 内的阈值时，每篇查询至多从训练统计中扣除一篇文档，词表和已校准的门控保持固定。
 
 | 评测任务 | 调用方式 | 训练统计 |
 | :--- | :--- | :--- |
 | 独立留出集 | `lm.bits(test)` | 完整训练集 |
 | 训练集留一损失 | `lm.train_bits()` | 逐篇扣除一份当前文档 |
-| 训练集拟合损失 | `lm.train_bits(loo=False)` | 完整训练集 |
-| 指定文档留一损失 | `lm.bits(docs, loo=True)` | 整篇 token 序列匹配时扣除一份，否则使用完整训练集 |
+| 训练集拟合损失 | `lm.train_bits(loo=-1)` | 完整训练集 |
+| 整篇或摘录 | `lm.bits(docs, loo=1)` | 扣除一份完整副本，或覆盖全部查询位置的来源文档 |
+| 部分重叠 | `lm.bits(docs, loo=0.5)` | 最佳匹配覆盖至少一半查询位置时扣除 |
+| 任意正重叠 | `lm.bits(docs, loo=0)` | 整篇匹配或存在唯一匹配片段时扣除 |
 
-例如训练集含两份 `[0, 1, 2]`，对其中一份留一打分时，另一份仍能提供证据。只查询摘录 `[0, 1]` 时，只有它本身也是一篇完整训练文档才会扣减。校准已经用到训练集的留一统计；要报告泛化性能，另准备独立的留出集。
+**匹配规则。** 先检查整篇匹配；即使训练集中有多份副本，也只扣除一份。否则，找出查询中在整个训练集里恰好出现一次的连续 token 片段，按来源文档分别计算这些片段覆盖的查询位置数。同一来源覆盖的同一位置只算一次。取覆盖位置最多的来源，并列时取训练顺序靠前的文档。覆盖率以查询篇长为分母，必须大于零且不低于 `loo`；没有符合条件的来源时使用完整训练集。
+
+例如训练集为 `[[0, 1, 2, 3], [4, 5]]`。查询 `[1, 2, 6, 6]` 有两个位置被第一篇覆盖，覆盖率为 50%。设 `loo=0.5` 时，扣除整篇 `[0, 1, 2, 3]`，给查询的四个 token 打分；设 `loo=1` 时保留两篇。若只查摘录 `[1, 2]`，覆盖率为 100%，`loo=1` 也会扣除第一篇。匹配使用整篇查询，与 `order` 无关。前缀缓存仍只使用查询中当前位置之前的 token。
+
+`bits()`、`bpb()`、`ppl()` 默认 `loo=-1`。`train_bits()`、`train_bpb()`、`delta_bits()`、`delta_bpb()` 默认 `loo=1`；这些方法直接评测训练文档，`[0, 1]` 内的阈值均扣除当前篇。校准已经用到训练集的留一统计，报告泛化性能时应另设独立留出集。
 
 ```python
 import numpy as np
@@ -97,9 +103,19 @@ from any_gram import AnyGram
 
 train = [[0, 1, 2], [2, 0], [1, 2], [0, 1, 0, 2]]
 with AnyGram().fit(train, vocab_size=4) as lm:
-    assert np.isclose(lm.train_bits(), lm.bits(train, loo=True))
-    assert np.isclose(lm.train_bits(loo=False), lm.bits(train))
+    assert np.isclose(lm.train_bits(), lm.bits(train, loo=1))
+    assert np.isclose(lm.train_bits(loo=-1), lm.bits(train))
     print(f'{lm.train_bits():.4f}  {lm.bits(train):.4f}')  # 17.8633  16.1182
+```
+
+```python
+from any_gram import AnyGram
+
+with AnyGram().fit([[0, 1, 2, 3], [4, 5]], vocab_size=7) as lm:
+    query = [[1, 2, 6, 6]]
+    assert lm.bits(query, loo=0.5) == lm.bits(query, loo=0)
+    assert lm.bits(query, loo=1) == lm.bits(query, loo=-1)
+    assert lm.bits([[1, 2]], loo=1) > lm.bits([[1, 2]])
 ```
 
 ### 2.3 文档前缀缓存
@@ -232,14 +248,14 @@ with AnyGram().fit(train) as lm:
 
 - `exact=False` 固定已校准的门控参数，按查询阶数与开关选用专用快速路径：
   - `order=1, cache=False`：直接使用精确的[一阶计数公式](perturbation.md#41-一阶计数公式)。
-  - `order=1, cache=True`：整批均为词表内单 token 拆分（右侧长度 2～256）时，用矩近似估计一阶前缀缓存增量。即使 `loo=True`，结果也是近似值。
+  - `order=1, cache=True`：整批均为词表内单 token 拆分（右侧长度 2～256）时，用矩近似估计一阶前缀缓存增量。即使 `loo=1`，结果也是近似值。
   - `order=2`：语料流长度在限制内时，对词表内规则使用共享基座统计的二阶专用路径。
   - 有限阶 `order>=3`：对词表内规则执行轻量索引更新。
   - `order='inf'`：留一评测时，基座与启用缓存的模型均支持批量微扰；使用完整训练统计时，批量微扰要求 `cache=True`。
 - `exact=True` 对每条规则在语料副本上执行改写、重建索引并重新校准，结果与对改写后语料重新 `fit()` 或 `replace()` 后重打分一致。一阶且关闭前缀缓存时，`exact=False` 与 `exact=True` 均使用一阶计数公式。
 - **剪枝策略**：先按估计值排序，再用 `exact=True` 复核多条候选规则，以免因排序变化错过收益更高的规则。多条规则联合应用后，需重新测量实际增量，并在重新分词的独立留出集上评测 BPB。
 
-**批量计算条件。** 无穷阶快速路径支持拆分、合并、等长替换和引入新 ID，允许混合批次，规则两侧长度各为 1～256。关闭前缀缓存时要求 `loo=True`，且词表内拆分的右侧不能含源词。容量限制与回退路径见[替换微扰](perturbation.md)。
+**批量计算条件。** 无穷阶快速路径支持拆分、合并、等长替换和引入新 ID，允许混合批次，规则两侧长度各为 1～256。关闭前缀缓存时要求 `loo >= 0`，且词表内拆分的右侧不能含源词。容量限制与回退路径见[替换微扰](perturbation.md)。
 
 ### 4.3 `replace()` 与索引重建
 
@@ -370,14 +386,14 @@ AnyGram(n_threads=1)
 fit(docs, vocab_size=None) -> AnyGram
 replace(old, new) -> int
 
-bits(docs, order='inf', loo=False, cache=False, token_wise=False)
-train_bits(order='inf', loo=True, cache=False)
-bpb(docs, byte_lens, order='inf', loo=False, cache=False)
-train_bpb(byte_lens, order='inf', loo=True, cache=False)
-ppl(docs, order='inf', loo=False, cache=False) -> float
+bits(docs, order='inf', loo=-1, cache=False, token_wise=False)
+train_bits(order='inf', loo=1, cache=False)
+bpb(docs, byte_lens, order='inf', loo=-1, cache=False)
+train_bpb(byte_lens, order='inf', loo=1, cache=False)
+ppl(docs, order='inf', loo=-1, cache=False) -> float
 
-delta_bits(rules, order='inf', loo=True, cache=False, exact=False)
-delta_bpb(rules, byte_lens, order='inf', loo=True, cache=False, exact=False)
+delta_bits(rules, order='inf', loo=1, cache=False, exact=False)
+delta_bpb(rules, byte_lens, order='inf', loo=1, cache=False, exact=False)
 
 ntp(prefix=(), order='inf', cache=False)
 gen(prefix=(), max_tokens=64, order='inf', temperature=1.0,
@@ -395,7 +411,7 @@ free() -> None
 - `order` 接受 `1` 至 `2**31 - 1` 的整数表示有限阶，或用 `'inf'`、`'infinity'`、正无穷浮点数、`None` 表示无穷阶。`bits`、`bpb`、`train_bits`、`train_bpb` 在单阶时返回 `float`，非空阶数序列返回按给定顺序排列的 `float64` 一维数组。
 - `bits(..., token_wise=True)` 只接受单阶，返回数组列表，每篇一个 `float64` 一维数组。`ppl`、`delta_*`、`ntp`、`gen` 也只接受单阶。`delta_*` 返回每条规则一个值的 `float64` 数组，`ntp` 返回长度为 `vocab_size` 的 `float64` 数组。
 - `byte_lens` 取有限非负值，有 token 时总字节数必须为正。空测试集总比特数为 0，PPL 按约定为 1。
-- `loo`、`cache`、`token_wise`、`exact`、`verify` 使用 `bool` 或 `np.bool_`。`save()` 的 `cache` 还接受 `None`。
+- `loo` 接受不大于 `1` 的有限整数或浮点数，包括 NumPy 数值标量，拒绝布尔值。`cache`、`token_wise`、`exact`、`verify` 使用 `bool` 或 `np.bool_`。`save()` 的 `cache` 还接受 `None`。
 - 若直接调用 C ABI，`ag_score_ex` 和 `ag_score_delete_words_ex` 的末尾标志参数只接受 `0`（仅基座）或 `1`（启用文档前缀缓存）。
 
 ### 只读属性

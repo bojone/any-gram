@@ -80,16 +80,22 @@ $$
 
 ### 2.2 Document-level leave-one-out scoring
 
-Document-level leave-one-out (LOO) scoring subtracts one copy of the current document from the training counts while holding the calibrated gates fixed. `bits()` and `bpb()` use full counts by default. `train_bits()` and `train_bpb()` default to LOO.
+The numeric `loo` argument controls document-level leave-one-out (LOO) scoring. A negative value uses the full training corpus. For a threshold in `[0, 1]`, the scorer can exclude one training document per query, keeping the vocabulary and calibrated gates fixed.
 
 | Evaluation | Call | Training statistics |
 | :--- | :--- | :--- |
 | Held-out loss | `lm.bits(test)` | Full training corpus |
 | Training LOO loss | `lm.train_bits()` | Exclude one copy of each document in turn |
-| In-sample loss | `lm.train_bits(loo=False)` | Full training corpus |
-| LOO loss on supplied documents | `lm.bits(docs, loo=True)` | Exclude one exact whole-document match if present |
+| In-sample loss | `lm.train_bits(loo=-1)` | Full training corpus |
+| Whole documents or excerpts | `lm.bits(docs, loo=1)` | Exclude one exact copy or a source covering the full query |
+| Partial overlap | `lm.bits(docs, loo=0.5)` | Exclude the best match if it covers at least half the query |
+| Any positive overlap | `lm.bits(docs, loo=0)` | Require at least one unique match unless the document matches exactly |
 
-If the training corpus contains two copies of `[0, 1, 2]`, one remains available when scoring the other. Querying the excerpt `[0, 1]` triggers exclusion only if `[0, 1]` is itself a complete training document. Calibration uses the training LOO statistics, so reserve a separate held-out set for reporting generalization.
+**Matching rule.** An exact whole-document match takes priority, including when the training corpus contains multiple copies. Otherwise, consider contiguous token sequences that occur exactly once in the entire training corpus. Group the matching spans by source document. Each query position counts at most once per source. Select the source covering the most positions, preferring the earlier training document on a tie. Coverage must be positive and at least `loo` times the query length. If no source qualifies, scoring uses the full corpus.
+
+For example, train on `[[0, 1, 2, 3], [4, 5]]`. The query `[1, 2, 6, 6]` has two covered positions out of four. At `loo=0.5` the scorer excludes all of `[0, 1, 2, 3]` and scores the four query tokens. At `loo=1` it keeps both documents. For the excerpt `[1, 2]`, coverage is 100%, so `loo=1` excludes the first document. Matching uses the entire query regardless of `order`. The prefix cache uses only the preceding query tokens.
+
+`bits()`, `bpb()`, and `ppl()` default to `loo=-1`. `train_bits()`, `train_bpb()`, `delta_bits()`, and `delta_bpb()` default to `loo=1`. These latter methods score the stored training documents, so all thresholds in `[0, 1]` exclude the current training document. Calibration uses training LOO statistics; use a separate held-out set for generalization measurements.
 
 ```python
 import numpy as np
@@ -97,9 +103,19 @@ from any_gram import AnyGram
 
 train = [[0, 1, 2], [2, 0], [1, 2], [0, 1, 0, 2]]
 with AnyGram().fit(train, vocab_size=4) as lm:
-    assert np.isclose(lm.train_bits(), lm.bits(train, loo=True))
-    assert np.isclose(lm.train_bits(loo=False), lm.bits(train))
+    assert np.isclose(lm.train_bits(), lm.bits(train, loo=1))
+    assert np.isclose(lm.train_bits(loo=-1), lm.bits(train))
     print(f'{lm.train_bits():.4f}  {lm.bits(train):.4f}')  # 17.8633  16.1182
+```
+
+```python
+from any_gram import AnyGram
+
+with AnyGram().fit([[0, 1, 2, 3], [4, 5]], vocab_size=7) as lm:
+    query = [[1, 2, 6, 6]]
+    assert lm.bits(query, loo=0.5) == lm.bits(query, loo=0)
+    assert lm.bits(query, loo=1) == lm.bits(query, loo=-1)
+    assert lm.bits([[1, 2]], loo=1) > lm.bits([[1, 2]])
 ```
 
 ### 2.3 Document-prefix cache
@@ -232,14 +248,14 @@ The fast estimate ranks the second rule first. After recalibration, the first ru
 
 - `exact=False` holds calibrated gates fixed and selects a fast path according to the query order and options:
   - `order=1, cache=False`: exact [unigram count formula](perturbation_en.md#41-unigram-count-formula).
-  - `order=1, cache=True`: when the entire batch consists of in-vocabulary single-token splits with 2–256 output tokens, the unigram prefix-cache path uses a moment approximation for the delta, including with `loo=True`.
+  - `order=1, cache=True`: when the entire batch consists of in-vocabulary single-token splits with 2–256 output tokens, the unigram prefix-cache path uses a moment approximation for the delta, including with `loo=1`.
   - `order=2`: bigram fast path sharing base statistics for in-vocabulary rules within the stream-length limit.
   - Finite `order>=3`: lightweight index update for in-vocabulary rules.
   - `order='inf'`: batched perturbation supports either cache setting for LOO scoring. With full training counts it requires `cache=True`.
 - `exact=True` edits a corpus copy per rule, rebuilds the index, and runs full recalibration, matching a fresh `fit()` or rescoring after `replace()`. At order one with the prefix cache off, both modes use the unigram count formula.
 - **Pruning.** Rank the estimates and verify several candidates with `exact=True` because recalibration can change their ranking. Measure joint edits on the edited corpus and evaluate BPB on an independently retokenized held-out set.
 
-**Batch eligibility.** The unbounded fast path accepts mixed batches of splits, merges, equal-length edits and new IDs, with 1–256 tokens on each side. Without the prefix cache, it requires `loo=True` and excludes in-vocabulary splits containing the source token on the right. See [Replacement perturbation](perturbation_en.md) for limits and fallback paths.
+**Batch eligibility.** The unbounded fast path accepts mixed batches of splits, merges, equal-length edits and new IDs, with 1–256 tokens on each side. Without the prefix cache, it requires `loo >= 0` and excludes in-vocabulary splits containing the source token on the right. See [Replacement perturbation](perturbation_en.md) for limits and fallback paths.
 
 ### 4.3 `replace()` and index rebuilding
 
@@ -370,14 +386,14 @@ AnyGram(n_threads=1)
 fit(docs, vocab_size=None) -> AnyGram
 replace(old, new) -> int
 
-bits(docs, order='inf', loo=False, cache=False, token_wise=False)
-train_bits(order='inf', loo=True, cache=False)
-bpb(docs, byte_lens, order='inf', loo=False, cache=False)
-train_bpb(byte_lens, order='inf', loo=True, cache=False)
-ppl(docs, order='inf', loo=False, cache=False) -> float
+bits(docs, order='inf', loo=-1, cache=False, token_wise=False)
+train_bits(order='inf', loo=1, cache=False)
+bpb(docs, byte_lens, order='inf', loo=-1, cache=False)
+train_bpb(byte_lens, order='inf', loo=1, cache=False)
+ppl(docs, order='inf', loo=-1, cache=False) -> float
 
-delta_bits(rules, order='inf', loo=True, cache=False, exact=False)
-delta_bpb(rules, byte_lens, order='inf', loo=True, cache=False, exact=False)
+delta_bits(rules, order='inf', loo=1, cache=False, exact=False)
+delta_bpb(rules, byte_lens, order='inf', loo=1, cache=False, exact=False)
 
 ntp(prefix=(), order='inf', cache=False)
 gen(prefix=(), max_tokens=64, order='inf', temperature=1.0,
@@ -395,7 +411,7 @@ free() -> None
 - For finite `order`, pass an integer from `1` through `2**31 - 1`. For unbounded order, pass `'inf'`, `'infinity'`, positive floating-point infinity, or `None`. `bits`, `bpb`, `train_bits`, and `train_bpb` return a `float` for a single order or a 1D `float64` array in the requested order for a nonempty sequence.
 - `bits(..., token_wise=True)` accepts one order and returns a list of 1D `float64` arrays, one per document. `ppl`, `delta_*`, `ntp`, and `gen` also require a single order. `delta_*` returns a `float64` array with one value per rule. `ntp` returns a `float64` array of length `vocab_size`.
 - `byte_lens` must contain finite nonnegative values with a positive sum whenever tokens are present. An empty test set has zero total bits and PPL 1 by convention.
-- Use `bool` or `np.bool_` for `loo`, `cache`, `token_wise`, `exact`, and `verify`. The `cache` argument of `save()` also accepts `None`.
+- `loo` accepts finite integers and floating-point numbers up to `1`, including NumPy scalars. Booleans are rejected. `cache`, `token_wise`, `exact`, and `verify` accept `bool` or `np.bool_`. The `cache` argument of `save()` also accepts `None`.
 - For direct C ABI calls, the final flag argument of `ag_score_ex` and `ag_score_delete_words_ex` accepts only `0` (base model) or `1` (enable the document-prefix cache).
 
 ### Read-only properties

@@ -7,9 +7,9 @@
 //   [3]  L2998-3066   84-Param 4-Bin Discounts & Base Layer Helpers
 //   [4]  L3067-3397   Online Document-Prefix Cache (PatriciaTrie, Split/Bridge for Turbo)
 //   [4b] L3398-4318   408-Param Hierarchical Gated Model & One-Pass Stationary Calibration
-//   [5]  L4319-8701   ModelBase, CompactModel, Unified EdgeAccel, Gated Scoring/ntp/gen & build_model
-//   [6]  L8702-18380  Perturbation Foundations & PerturbTurboEngine (Wavefront, General p->q, 4 Emit -> 3 Settle)
-//   [7]  L18381-18892 Session (std::variant State Machine) & C ABI (extern "C" ag_*)
+//   [5]  L4319-8767   ModelBase, CompactModel, Unified EdgeAccel, Gated Scoring/ntp/gen & build_model
+//   [6]  L8768-18446  Perturbation Foundations & PerturbTurboEngine (Wavefront, General p->q, 4 Emit -> 3 Settle)
+//   [7]  L18447-18962 Session (std::variant State Machine) & C ABI (extern "C" ag_*)
 //
 // Training uses the full leave-one-document-out objective. Floating-point reductions may vary.
 //
@@ -4363,7 +4363,7 @@ struct ModelBase {
   virtual void em_tree_loo_estep(const double* params,
                                  double* out_A, double* out_B) = 0;
   virtual double em_tree_eval_bits(const uint32_t* tokens, const uint32_t* lens, size_t n_docs,
-                                   uint32_t order, bool loo, bool use_cache, double* out_bits) = 0;
+                                   uint32_t order, double loo, bool use_cache, double* out_bits) = 0;
   virtual double em_tree_train_bits(uint32_t order, bool loo, bool use_cache,
                                     const gated::Cfg* custom_cfg = nullptr) = 0;
   virtual void em_tree_next_probs(const uint32_t* prefix, size_t prefix_len, uint32_t order,
@@ -5610,6 +5610,61 @@ template <typename IdxT> struct CompactModel : ModelBase {
     return true;
   }
 
+  struct Overlap {
+    struct Span { size_t pos; uint32_t end, length; };
+    struct Coverage { uint32_t count = 0, end = 0; };
+    std::vector<Span> spans;
+    FlatMap<IdxT, 128> slots;
+    std::vector<Coverage> coverage;
+    uint32_t upper = 0;
+
+    void reset() {
+      spans.clear();
+      upper = 0;
+    }
+
+    void observe(const Cursor& st, uint32_t end) {
+      if (!st.in_leaf) return;
+      const uint32_t prev = spans.empty() ? 0 : spans.back().end;
+      upper += std::min(st.l, end - prev);
+      // An extension of the same unique occurrence subsumes its previous interval.
+      if (prev && end == prev + 1 && st.l == spans.back().length + 1) spans.pop_back();
+      spans.push_back({st.leaf_pos, end, st.l});
+    }
+
+    bool match(const CompactModel& m, uint32_t length, double threshold, size_t& beg, size_t& end) {
+      if (!upper || double(upper) / length < threshold) return false;
+      slots.clear();
+      coverage.clear();
+      const IdxT* starts = m.doc_starts.data();
+      size_t lo = 0, hi = 0;
+      uint32_t best = 0;
+      for (const auto& span : spans) {
+        if (span.pos < lo || span.pos >= hi) {
+          const auto* it = std::upper_bound(starts, starts + m.doc_starts.size(), span.pos);
+          if (it == starts || it == starts + m.doc_starts.size() || span.pos == it[-1])
+            throw std::runtime_error("invalid leaf position in training corpus");
+          lo = size_t(it[-1]) + 1;
+          hi = *it;
+        }
+        uint32_t& slot = slots.upsert(IdxT(lo));
+        if (!slot) {
+          coverage.emplace_back();
+          slot = uint32_t(coverage.size());
+        }
+        auto& hit = coverage[slot - 1];
+        hit.count += std::min(span.length, span.end - hit.end);
+        hit.end = span.end;
+        if (hit.count > best || (hit.count == best && lo < beg)) {
+          best = hit.count;
+          beg = lo;
+          end = hi;
+        }
+      }
+      return double(best) / length >= threshold;
+    }
+  };
+
   bool is_own_corpus_exact(const Documents& docs, int n_threads) const {
     if (docs.total() == 0 || docs.size() != n_docs || docs.total() + docs.size() + 1 != corpus_len || corpus_at(0) != V) return false;
     std::atomic<bool> ok{true};
@@ -6839,25 +6894,8 @@ template <typename IdxT> struct CompactModel : ModelBase {
   [[gnu::noinline]] double em_tree_score_doc_impl(
       const Statistics<true>* stats_p, const uint32_t* doc, uint32_t length, uint32_t order,
       const gated::Cfg& cfg, double* out, doc_cache::State* cs,
-      gated::LayerBuf<64>& lays, gated::CacheStep* csteps) const {
+      gated::LayerBuf<64>& lays, gated::CacheStep* csteps, Overlap* overlap = nullptr) const {
     if (!length) return 0.0;
-    if constexpr (LOO && !OrderInf) {
-      if (order == 1u && !cs && !out) {
-        const uint64_t fold_tokens = total_tokens > length ? total_tokens - length : 0;
-        const double denom = double(fold_tokens) + kUnigramEps * double(V);
-        const IdxT* __restrict__ ro = root_occ.data();
-        const auto& uc = stats_p->ex->uni_cnt;
-        double sum = 0.0;
-        for (uint32_t slot : uc.used) {
-          const auto& e = uc.tab[slot];
-          const uint32_t lost = e.val;
-          const uint64_t c = uint64_t(ro[e.key]);
-          const double p = (double(c > lost ? (c - lost) : 0ULL) + kUnigramEps) / denom;
-          sum += double(lost) * token_bits(p);
-        }
-        return sum;
-      }
-    }
     const uint32_t w0 = doc[0];
     if (__builtin_expect(w0 >= V, 0)) return -1.0;
     const uint32_t max_d = doc_cache::max_depth_for(order);
@@ -6866,13 +6904,14 @@ template <typename IdxT> struct CompactModel : ModelBase {
     const double b0 = token_bits(p0);
     double sum = b0;
     if (out) out[0] = b0;
-    if (length == 1u) return sum;
-    if (cs) { cs->reset(); cs->observe_first(w0); }
     Cursor st;
     if (OrderInf || order != 1u) {
       if constexpr (!LOO) st = init_cursor(w0);
       else st.apply_hits(*stats_p, w0, {});
     }
+    if constexpr (OrderInf && !LOO) if (overlap) overlap->observe(st, 1u);
+    if (length == 1u) return sum;
+    if (cs) { cs->reset(); cs->observe_first(w0); }
     for (uint32_t i = 1u; i < length; ++i) {
       const uint32_t w = doc[i];
       if (__builtin_expect(w >= V, 0)) return -1.0;
@@ -6897,6 +6936,7 @@ template <typename IdxT> struct CompactModel : ModelBase {
           }
         }
         em_tree_collect_layers<LOO, OrderInf, ES>(st, w, order, stats_p, lays);
+        if constexpr (OrderInf && !LOO) if (overlap) overlap->observe(st, i + 1u);
         const double q_0 = LOO ? stats_p->continuation(w, totals) : p1[w];
         uint32_t U0_cache = 0, c0_cache = 0, n_csteps = 0;
         if (cs) em_run_cache_step(*cs, doc, i, w, max_d, U0_cache, c0_cache, csteps, n_csteps);
@@ -6926,11 +6966,11 @@ template <typename IdxT> struct CompactModel : ModelBase {
   }
 
   template <bool OrderInf, EdgeSpec ES>
-  double em_tree_eval_docs_impl(Documents& docs, uint32_t order, bool loo, const gated::Cfg& cfg,
+  double em_tree_eval_docs_impl(Documents& docs, uint32_t order, double loo, const gated::Cfg& cfg,
                                 bool use_cache_eff, double* out_bits) const {
     std::vector<double> doc_bits(docs.size(), 0.0);
     const size_t batch = use_cache_eff ? 2 : 4;
-    const bool do_loo = loo && corpus_len;
+    const bool do_loo = loo >= 0 && total_tokens;
     bool is_own = false;
     if (do_loo) {
       if (order == 1u) is_own = is_own_corpus_exact(docs, threads);
@@ -6939,26 +6979,52 @@ template <typename IdxT> struct CompactModel : ModelBase {
     run_score_workers((docs.nonempty.size() + batch - 1) / batch, use_cache_eff,
       [&](doc_cache::State* cs, ExclTable& excluded, const Statistics<true>& fold,
           gated::LayerBuf<64>& lays, gated::CacheStep* csteps) {
+        Overlap overlap;
+        std::vector<uint32_t> buffer;
         docs.consume(batch, [&](size_t d) {
           const uint32_t* doc = docs[d];
           const uint32_t length = docs.lens[d];
           double* out = out_bits ? out_bits + docs.offsets[d] : nullptr;
-          if (do_loo) {
-            if (!is_own && std::any_of(doc, doc + length, [&](uint32_t w) { return w >= V; })) {
-              doc_bits[d] = -1.0;
-              return;
-            }
-            size_t beg = docs.corpus_begin(d), end = beg + length;
-            uint32_t leaf_from = (is_own && order != 1u) ? docs.leaf_from[d] : UINT32_MAX;
-            if (is_own || find_exact_doc_t<ES>(doc, length, beg, end, &leaf_from)) {
-              prepare_doc_excl<ES>(doc, length, beg, end, leaf_from, order, excluded);
-              doc_bits[d] = em_tree_score_doc_impl<true, OrderInf, ES>(
-                  &fold, doc, length, order, cfg, out, cs, lays, csteps);
-              return;
-            }
+          auto score_full = [&](Overlap* capture = nullptr) {
+            return em_tree_score_doc_impl<false, OrderInf, ES>(
+                nullptr, doc, length, order, cfg, out, cs, lays, csteps, capture);
+          };
+          if (!do_loo) {
+            doc_bits[d] = score_full();
+            return;
           }
-          doc_bits[d] = em_tree_score_doc_impl<false, OrderInf, ES>(
-              nullptr, doc, length, order, cfg, out, cs, lays, csteps);
+          if (!is_own && std::any_of(doc, doc + length, [&](uint32_t w) { return w >= V; })) {
+            doc_bits[d] = -1.0;
+            return;
+          }
+          size_t beg = docs.corpus_begin(d), end = beg + length;
+          uint32_t leaf_from = (is_own && order != 1u) ? docs.leaf_from[d] : UINT32_MAX;
+          const uint32_t* source = doc;
+          uint32_t source_len = length;
+          if (!is_own && !find_exact_doc_t<ES>(doc, length, beg, end, &leaf_from)) {
+            overlap.reset();
+            const bool fused = OrderInf && loo > 0;
+            if (fused) {
+              doc_bits[d] = score_full(&overlap);
+            } else {
+              const Statistics<false> full{*this, nullptr};
+              Cursor st;
+              for (uint32_t i = 0; i < length; ++i) {
+                st.template advance_t<ES>(full, doc[i]);
+                overlap.observe(st, i + 1u);
+              }
+            }
+            if (!overlap.match(*this, length, loo, beg, end)) {
+              if (!fused) doc_bits[d] = score_full();
+              return;
+            }
+            source = doc_view(beg, end, buffer);
+            source_len = uint32_t(end - beg);
+            if (order != 1u) leaf_from = doc_leaf_from_t<ES>(source, source_len);
+          }
+          prepare_doc_excl<ES>(source, source_len, beg, end, leaf_from, order, excluded);
+          doc_bits[d] = em_tree_score_doc_impl<true, OrderInf, ES>(
+              &fold, doc, length, order, cfg, out, cs, lays, csteps);
         });
       });
     return sum_doc_bits(doc_bits, true, true);
@@ -7086,15 +7152,15 @@ template <typename IdxT> struct CompactModel : ModelBase {
   }
 
   double em_tree_eval_bits(const uint32_t* tokens, const uint32_t* lens, size_t n_docs_q,
-                           uint32_t order, bool loo, bool use_cache, double* out_bits) override {
+                           uint32_t order, double loo, bool use_cache, double* out_bits) override {
     Documents docs(tokens, lens, n_docs_q);
     if (docs.total() == 0) return 0.0;
-    if (order == 0u && loo && is_own_corpus_exact(docs, threads)) {
+    if (order == 0u && loo >= 0 && is_own_corpus_exact(docs, threads)) {
       const bool use_cache_eff = prepare_em_tree_query(0u, max_doc_len, use_cache);
       return em_tree_train_bits_inf_loo_fast(use_cache_eff, cfg_, out_bits);
     }
     if (order == 1u && !out_bits && (!use_cache || max_doc_len <= 1u) && is_own_corpus_exact(docs, threads)) {
-      return loo ? em_tree_train_bits_ord1_loo_nocache(&docs) : em_tree_train_bits(1u, false, false);
+      return loo >= 0 ? em_tree_train_bits_ord1_loo_nocache(&docs) : em_tree_train_bits(1u, false, false);
     }
     docs.schedule();
     const bool use_cache_eff = prepare_em_tree_query(order, lens[docs.nonempty.front()], use_cache);
@@ -18694,6 +18760,8 @@ struct Session {
   }
 };
 
+inline bool valid_loo(double threshold) { return std::isfinite(threshold) && threshold <= 1.0; }
+
 template <class F> const char* checked(F f) noexcept {
   static thread_local std::string error;
   try { f(); return nullptr; } catch (const std::exception& e) { error = e.what(); return error.c_str(); }
@@ -18718,13 +18786,14 @@ AG_API const char* ag_new(const uint32_t* x, const uint32_t* lengths, size_t n, 
 AG_API void ag_free(void* handle) { delete static_cast<ag::Session*>(handle); }
 
 AG_API const char* ag_bits(ag::Session* s, const uint32_t* x, const uint32_t* lengths, size_t n,
-                           uint32_t order, bool loo, bool use_cache,
+                           uint32_t order, double loo, bool use_cache,
                            double* output, double* total) {
   return ag::checked([&] {
     if (!s || !total) throw std::invalid_argument("null pointer argument");
+    if (!ag::valid_loo(loo)) throw std::invalid_argument("invalid loo threshold");
     if (lengths && n > 0 && !x && std::any_of(lengths, lengths + n, [](uint32_t l) { return l > 0; }))
       throw std::invalid_argument("null token buffer");
-    if (!lengths) *total = s->training(order, loo, use_cache);
+    if (!lengths) *total = s->training(order, loo >= 0, use_cache);
     else {
       auto& m = s->fitted();
       if (use_cache) m.cache_gates();
@@ -18786,10 +18855,11 @@ AG_API const char* ag_replace(ag::Session* s, const uint32_t* a, size_t n,
 }
 
 AG_API const char* ag_delta_bits(ag::Session* s, const uint32_t* ids, const uint32_t* offsets,
-                                 size_t nr, uint32_t order, bool loo, bool use_cache,
+                                 size_t nr, uint32_t order, double loo, bool use_cache,
                                  bool exact, double* out) {
   return ag::checked([&] {
     if (!s || (nr > 0 && (!ids || !offsets || !out))) throw std::invalid_argument("null pointer argument");
+    if (!ag::valid_loo(loo)) throw std::invalid_argument("invalid loo threshold");
     if (nr > UINT32_MAX / 2) throw std::invalid_argument("too many replacement rules");
     std::vector<ag::Rule> rules;
     rules.reserve(nr);
@@ -18801,7 +18871,7 @@ AG_API const char* ag_delta_bits(ag::Session* s, const uint32_t* ids, const uint
       }
       rules.emplace_back(ids + p[0], p[1] - p[0], ids + p[1], p[2] - p[1]);
     }
-    s->delta_bits(rules, order, loo, exact, out, use_cache);
+    s->delta_bits(rules, order, loo >= 0, exact, out, use_cache);
   });
 }
 
@@ -18841,9 +18911,9 @@ AG_API void* ag_fit_trainer(const uint32_t* x, const uint32_t* lengths, size_t n
 
 AG_API double ag_score_ex(void* handle, const uint32_t* x, const uint32_t* lengths, size_t n,
                           int32_t order, double loo, int, double* output, int options) {
-  if (order < 0 || (options & ~1) || (loo != 0 && loo != 1) || (n && !lengths)) return -1.0;
+  if (order < 0 || (options & ~1) || (n && !lengths)) return -1.0;
   double total = 0;
-  const char* err = ag_bits(static_cast<ag::Session*>(handle), x, lengths, n, order, loo != 0,
+  const char* err = ag_bits(static_cast<ag::Session*>(handle), x, lengths, n, order, loo,
                             options != 0, output, &total);
   return err ? -1.0 : total;
 }
@@ -18852,7 +18922,7 @@ AG_API int ag_score_delete_words_ex(void* handle, const uint32_t*, const uint32_
                                     const uint32_t* words, const uint32_t* pieces, const uint32_t* offsets,
                                     size_t n, int32_t order, double loo, int, double* left, double* right,
                                     uint64_t* counts, int options) {
-  if (!handle || order < 0 || (options & ~1) || (loo != 0 && loo != 1)) return -1;
+  if (!handle || order < 0 || (options & ~1) || !ag::valid_loo(loo)) return -1;
   if (!n) return 0;
   if (!words || !pieces || !offsets || !left || !right || !counts || offsets[0] || n > UINT32_MAX) return -1;
   const char* err = ag::checked([&] {
@@ -18867,7 +18937,7 @@ AG_API int ag_score_delete_words_ex(void* handle, const uint32_t*, const uint32_
       for (uint32_t w : rules.back().to) if (w >= model.V) throw std::invalid_argument("invalid split token");
       counts[i] = model.match_count(words + i, 1);
     }
-    s.delta_bits(rules, order, loo != 0, false, left, options != 0);
+    s.delta_bits(rules, order, loo >= 0, false, left, options != 0);
     // The pruner consumes left + right as a gain (before minus after).
     for (size_t i = 0; i < n; ++i) left[i] = -left[i];
     std::fill_n(right, n, 0.0);

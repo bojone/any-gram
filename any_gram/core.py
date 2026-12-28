@@ -82,11 +82,11 @@ def _single_order(order, caller):
 
 
 def _loo(value):
-    if isinstance(value, (bool, np.bool_)):
-        return bool(value)
-    raise ValueError(
-        f'loo must be True (exact document exclusion) or False (full corpus), got {value!r}'
-    )
+    if (not isinstance(value, (bool, np.bool_))
+            and isinstance(value, (int, float, np.integer, np.floating))
+            and -math.inf < value <= 1):
+        return -1.0 if value < 0 else float(value)
+    raise ValueError(f'loo must be a finite number <= 1, got {value!r}')
 
 
 def _ids(values, limit=MAX_VOCAB, max_len=None):
@@ -405,7 +405,7 @@ class AnyGram:
         return self._read_array(self._lib.ag_cache_params, _CACHE_PARAMS)
 
     def _eval_bits(self, packed, order, loo, cache, output=None):
-        drop = _loo(loo)
+        threshold = _loo(loo)
         use_cache = _bool_flag(cache, 'cache')
         multi = _is_order_seq(order)
         if output is not None and multi:
@@ -432,7 +432,7 @@ class AnyGram:
                 total = Real()
                 out_ptr = None if output is None else output.ctypes.data
                 self._lib.ag_bits(
-                    self._handle, words, lengths, n, k, drop,
+                    self._handle, words, lengths, n, k, threshold,
                     use_cache, out_ptr, c.byref(total),
                 )
                 return float(total.value)
@@ -442,10 +442,13 @@ class AnyGram:
                 return np.asarray([by_order[k] for k in orders], dtype=np.float64)
             return run_k(single_k)
 
-    def bits(self, docs, order='inf', loo=False, cache=False, token_wise=False):
+    def bits(self, docs, order='inf', loo=-1, cache=False, token_wise=False):
         """Total bits (float or 1D array for order sequences), or per-token bits if ``token_wise``.
 
         ``docs`` may be an iterable of 1D sequences or a packed ``(flat, lens)`` 2-tuple.
+        Negative ``loo`` uses all counts. A threshold in [0, 1] excludes one exact training
+        copy or, failing that, the best document with positive unique-span coverage
+        at least ``loo``. Ties go to the earliest training document.
         """
         tw = _bool_flag(token_wise, 'token_wise')
         x, lens = _pack(docs)
@@ -455,8 +458,8 @@ class AnyGram:
             return np.split(values, lens.cumsum()[:-1].astype(np.intp)) if len(lens) else []
         return self._eval_bits((x, lens), order, loo, cache)
 
-    def train_bits(self, order='inf', loo=True, cache=False):
-        """Total bits on the stored training corpus (excluding each document by default)."""
+    def train_bits(self, order='inf', loo=1, cache=False):
+        """Total bits on the stored corpus. All nonnegative thresholds exclude each document in turn."""
         return self._eval_bits(None, order, loo, cache)
 
     @staticmethod
@@ -465,27 +468,27 @@ class AnyGram:
             return bits_val
         return (bits_val / size) if isinstance(bits_val, np.ndarray) else float(bits_val / size)
 
-    def bpb(self, docs, byte_lens, order='inf', loo=False, cache=False):
+    def bpb(self, docs, byte_lens, order='inf', loo=-1, cache=False):
         """Bits per byte on ``docs`` (float or 1D array matching order sequences)."""
         x, lens = _pack(docs)
         size = _total_bytes(byte_lens, len(x))
         return self._scale_bpb(self._eval_bits((x, lens), order, loo, cache), size)
 
-    def train_bpb(self, byte_lens, order='inf', loo=True, cache=False):
+    def train_bpb(self, byte_lens, order='inf', loo=1, cache=False):
         """Training bits per byte (float or 1D array matching order sequences)."""
         with self._lock:
             self._require_model()
             size = _total_bytes(byte_lens, self._tokens)
             return self._scale_bpb(self._eval_bits(None, order, loo, cache), size)
 
-    def ppl(self, docs, order='inf', loo=False, cache=False):
+    def ppl(self, docs, order='inf', loo=-1, cache=False):
         """Perplexity per token: ``2 ** (total_bits / max(n_tokens, 1))``."""
         _single_order(order, 'ppl')
         x, lens = _pack(docs)
         b = self._eval_bits((x, lens), order, loo, cache)
         return float(2.0 ** (b / max(len(x), 1)))
 
-    def delta_bits(self, rules, order='inf', loo=True, cache=False, exact=False):
+    def delta_bits(self, rules, order='inf', loo=1, cache=False, exact=False):
         """Independent bit delta (``after - before``) per rule; negative means fewer bits.
 
         ``exact=False`` uses frozen-gate analytical perturbation for eligible batches
@@ -493,11 +496,13 @@ class AnyGram:
         back to frozen-gate/refit scoring for unsupported batches. ``exact=True``
         runs full per-rule joint recalibration from the universal seed.
         At order one without caching, both modes use the exact count formula.
+        Each side scores its own training corpus, so every ``loo`` in [0, 1]
+        excludes one copy of each document. Negative values disable exclusion.
         """
         ex_flag = _bool_flag(exact, 'exact')
         use_cache = _bool_flag(cache, 'cache')
         n = _single_order(order, 'delta_bits')
-        drop = _loo(loo)
+        threshold = _loo(loo)
         with self._lock:
             self._require_model()
             ids, offsets = _pack_rules(rules, self._vocab_size)
@@ -505,11 +510,11 @@ class AnyGram:
             if len(deltas):
                 self._lib.ag_delta_bits(
                     self._handle, ids.ctypes.data, offsets.ctypes.data,
-                    len(deltas), n, drop, use_cache, ex_flag, deltas.ctypes.data,
+                    len(deltas), n, threshold, use_cache, ex_flag, deltas.ctypes.data,
                 )
             return deltas
 
-    def delta_bpb(self, rules, byte_lens, order='inf', loo=True, cache=False, exact=False):
+    def delta_bpb(self, rules, byte_lens, order='inf', loo=1, cache=False, exact=False):
         """Independent bits-per-byte delta (``after - before``) per rule; negative is better."""
         _single_order(order, 'delta_bpb')
         with self._lock:

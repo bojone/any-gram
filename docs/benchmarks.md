@@ -33,7 +33,7 @@
 ### 1.2 预测设置与计时方法
 
 - **Base** 是默认查询 `cache=False`。**Base + Cache**（表中简写为 **+ Cache**）指定 `cache=True`，只使用当前文档中已经读过的前缀更新篇内统计。每篇从空前文开始。`∞` 表示 `order='inf'`。
-- **BPB** 是每字节的预测比特数，越低越好。留出集使用 `loo=False`。记各领域的总预测比特数为 $`L_d`$、原文字节数为 $`B_d`$，合并时按字节数加权。降幅以同一训练集、同一阶数的基座为参照，用舍入前的值计算。
+- **BPB** 是每字节的预测比特数，越低越好。留出集使用 `loo=-1`。记各领域的总预测比特数为 $`L_d`$、原文字节数为 $`B_d`$，合并时按字节数加权。降幅以同一训练集、同一阶数的基座为参照，用舍入前的值计算。
 
 $$
 \mathrm{BPB}=\frac{\sum_d L_d}{\sum_d B_d}=\frac{\sum_d B_d\thinspace\mathrm{BPB}(d)}{\sum_d B_d},
@@ -143,7 +143,7 @@ $$
 
 对训练集中出现过的每个多字节 token，排除该 token 本身，在其余词表中用动态规划寻找 BytePiece 分数之和最高的分解。每种源词取一条保持原文字节不变的规则。`K` 为规则数，300M 另从按源 ID 排列的全量规则中用 `np.random.default_rng(42)` 无放回抽取 60 条。
 
-每个批次、每种设置在新进程中加载默认文件。只计一次 `delta_bits(rules, order='inf', loo=True, exact=False, cache=...)` 的时间；内存列是截至调用结束的进程峰值 `VmHWM`。各条规则分别作用于同一份原语料。
+每个批次、每种设置在新进程中加载默认文件。只计一次 `delta_bits(rules, order='inf', loo=1, exact=False, cache=...)` 的时间；内存列是截至调用结束的进程峰值 `VmHWM`。各条规则分别作用于同一份原语料。
 
 | 训练集 | K | Base (s) | + Cache (s) | Base (MiB) | + Cache (MiB) |
 | :--- | ---: | ---: | ---: | ---: | ---: |
@@ -264,7 +264,7 @@ def bench(train, test, n_bytes, vocab, rules, prefix, threads=2):
                 expected[cache] = curve[-1]
                 print(cache, 'BPB:', curve.round(6))
                 t = perf_counter()
-                deltas = lm.delta_bits(rules, loo=True, cache=cache)
+                deltas = lm.delta_bits(rules, loo=1, cache=cache)
                 print('delta_bits (s), rules:', perf_counter() - t, len(deltas))
 
         for verify in (False, True):

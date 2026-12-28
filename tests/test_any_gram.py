@@ -88,10 +88,10 @@ def _fork_worker(q):
     try:
         docs = _sample_docs(seed=77, n_docs=24, vocab=32, min_len=20, max_len=60)
         with AnyGram(n_threads=4).fit(docs, vocab_size=32) as m:
-            b = m.train_bits(order='inf', loo=True)
-            b2 = m.bits(docs[:5], order='inf', loo=False)
+            b = m.train_bits(order='inf', loo=1)
+            b2 = m.bits(docs[:5], order='inf', loo=-1)
             rules = [([w], [w % 6, (w + 1) % 6]) for w in range(6, 18)]
-            d = m.delta_bits(rules, order='inf', loo=True, exact=False)
+            d = m.delta_bits(rules, order='inf', loo=1, exact=False)
             q.put(('ok', float(b), int(m.total_tokens), float(b2), bool(np.all(np.isfinite(d)))))
     except BaseException as exc:
         q.put(('err', repr(exc)))
@@ -210,7 +210,7 @@ class TestCoreAPI(unittest.TestCase):
             self.assertEqual(m1.vocab_size, 1)
             self.assertEqual(m1.total_tokens, 6)
             self.assertAlmostEqual(m1.bits([[0, 0, 0]], order='inf'), 0.0, places=12)
-            self.assertAlmostEqual(m1.train_bits(order='inf', loo=True), 0.0, places=12)
+            self.assertAlmostEqual(m1.train_bits(order='inf', loo=1), 0.0, places=12)
             np.testing.assert_allclose(m1.ntp([0, 0]), np.array([1.0]), atol=1e-14)
             self.assertEqual(m1.gen([0], max_tokens=5, temperature=0.0), [0, 0, 0, 0, 0])
             with tempfile.TemporaryDirectory() as td:
@@ -235,7 +235,7 @@ class TestCoreAPI(unittest.TestCase):
             self.assertEqual(h3, 2)
             self.assertEqual(mr.vocab_size, 8)
             self.assertEqual(mr.total_tokens, 11)
-            b = mr.train_bits(order='inf', loo=True)
+            b = mr.train_bits(order='inf', loo=1)
             self.assertTrue(math.isfinite(b) and b > 0.0)
 
     def test_pack_snapshots_reused_arrays(self):
@@ -302,7 +302,7 @@ class TestCoreAPI(unittest.TestCase):
             self.assertEqual(m_i32.train_bits(), m_u32.train_bits())
             self.assertEqual(m_i32.bits([]), 0.0)
             self.assertEqual(m_i32.bits([], token_wise=True), [])
-            for bad_loo in (1, 0, -1, 'yes'):
+            for bad_loo in (True, False, np.bool_(True), 1.01, math.nan, math.inf, -math.inf, 'yes'):
                 with self.assertRaises(ValueError):
                     m_i32.bits(docs[:2], loo=bad_loo)
             val_list = m_i32.bpb([[1, 2, 3], [1, 2]], [3, 2])
@@ -314,6 +314,82 @@ class TestCoreAPI(unittest.TestCase):
 
 
 class TestScoring(unittest.TestCase):
+    def test_numeric_loo_contract(self):
+        docs = [[0, 1, 2], [1, 0, 2], [2, 0]]
+        rules = [([0, 1], [3]), ([2], [0, 1])]
+        with AnyGram().fit(docs) as model:
+            methods = [
+                (model.bits, (docs,), -1), (model.bpb, (docs, 8), -1), (model.ppl, (docs,), -1),
+                (model.train_bits, (), 1), (model.train_bpb, (8,), 1),
+                (model.delta_bits, (rules,), 1), (model.delta_bpb, (rules, 8), 1),
+            ]
+            for fn, args, default in methods:
+                with self.subTest(method=fn.__name__):
+                    param = inspect.signature(fn).parameters['loo']
+                    self.assertNotIsInstance(param.default, bool)
+                    self.assertEqual(param.default, default)
+                    np.testing.assert_array_equal(fn(*args), fn(*args, loo=default))
+                    for bad in (True, False, np.bool_(True), '1', None, 1.01, math.inf, -math.inf, math.nan):
+                        with self.assertRaises(ValueError):
+                            fn(*args, loo=bad)
+                    for t in (0, np.float32(0.5), np.int64(1), -0.5):
+                        np.testing.assert_allclose(fn(*args, loo=t), fn(*args, loo=1 if t >= 0 else -1))
+            for cache in (False, True):
+                for exact in (False, True):
+                    opts = dict(cache=cache, exact=exact)
+                    np.testing.assert_allclose(model.delta_bits(rules, loo=0.3, **opts),
+                                               model.delta_bits(rules, **opts))
+
+    def test_overlap_coverage_and_ties(self):
+        docs = [[0, 1, 2, 3, 4], [], [5, 6, 7], [3, 4], [3, 4]]
+        cases = [
+            ([3, 4], 1, 3), ([3], 0, None), ([8], 0, None), ([1], 1, 0),
+            ([1, 2, 3], 1, 0), ([0, 1, 2, 8], 0.75, 0),
+            ([0, 1, 2, 8], np.nextafter(0.75, 1), None),
+            ([5, 6, 0, 1], 0.5, 0), ([5, 6, 0, 1], 0.51, None),
+            ([0, 8, 5, 6], 0.5, 2), ([1, 8, 2, 8], 0.5, 0),
+            ([0, 1, 2, 3, 8], 1, None), ([0, 1, 2, 3, 8], -0.1, None),
+        ]
+        with AnyGram(2).fit(docs, 9) as lm:
+            for q, t, owner in cases:
+                with self.subTest(query=q, threshold=t):
+                    counts = Counter(w for i, row in enumerate(docs) if i != owner for w in row)
+                    z = sum(counts.values()) + 9e-4
+                    expected = [-math.log2((counts[w] + 1e-4) / z) for w in q]
+                    opts = dict(order=1, loo=t)
+                    np.testing.assert_allclose(lm.bits([q], token_wise=True, **opts)[0], expected)
+                    self.assertAlmostEqual(lm.bits([q], **opts), sum(expected))
+                    self.assertAlmostEqual(lm.bpb([q], len(q), **opts), sum(expected) / len(q))
+                    self.assertAlmostEqual(lm.ppl([q], **opts), 2 ** (sum(expected) / len(q)), places=8)
+
+    def test_excerpt_excludes_source_at_all_orders(self):
+        queries = [[1, 2, 1], [1, 2, 1, 9], [9, 1, 2, 1], [1], [9], []]
+        train = [[0, 1, 2, 1, 3], [0, 4, 2, 5], [7, 6, 0]]
+        for wide in ('0', '1'):
+            with mock.patch.dict(os.environ, ANY_GRAM_FORCE_64=wide), tempfile.TemporaryDirectory() as td:
+                full, fold = Path(td) / 'full.agm', Path(td) / 'fold.agm'
+                with AnyGram().fit(train, 10) as lm, AnyGram().fit(train[1:], 10) as other:
+                    lm.save(full)
+                    other.save(fold)
+                src, dst = full.read_bytes(), bytearray(fold.read_bytes())
+                dst[96:768] = src[96:768]
+                a = TestPersistence.assert_cache_section(self, src, True)
+                b = TestPersistence.assert_cache_section(self, dst, True)
+                dst[b:b + 2592] = src[a:a + 2592]
+                fold.write_bytes(dst)
+                with AnyGram.load(full, 2, verify=True) as lm, AnyGram.load(fold) as other:
+                    for order in (1, 2, 3, 'inf'):
+                        for cache in (False, True):
+                            opts = dict(order=order, cache=cache, token_wise=True)
+                            base = lm.bits(queries, **opts)
+                            removed = other.bits(queries, **opts)
+                            for t in (0, 0.75, 1):
+                                rows = lm.bits(queries, loo=t, **opts)
+                                for i, row in enumerate(rows):
+                                    exclude = i == 0 or (i in (1, 2) and t <= 0.75)
+                                    np.testing.assert_allclose(row, (removed if exclude else base)[i],
+                                                               rtol=0, atol=1e-12)
+
     def test_bits_train_bits_bpb_ppl_and_multi_order(self):
         docs = _sample_docs(seed=11, n_docs=30, vocab=48)
         docs.extend([np.empty(0, np.uint32), np.array([3], np.uint32), np.full(120, 5, np.uint32)])
@@ -328,7 +404,7 @@ class TestScoring(unittest.TestCase):
 
             for cache in (False, True):
                 for order in (1, 2, 5, 'inf'):
-                    for loo in (False, True):
+                    for loo in (-1, 1):
                         tot = m.bits(docs, order=order, loo=loo, cache=cache)
                         per = m.bits(
                             docs, order=order, loo=loo,
@@ -340,16 +416,16 @@ class TestScoring(unittest.TestCase):
                         self.assertTrue(np.isfinite(tot) and tot >= 0.0)
 
             orders = [1, 2, 4, 'inf', 2]
-            arr_b = m.bits(docs, order=orders, loo=False, cache=True)
+            arr_b = m.bits(docs, order=orders, loo=-1, cache=True)
             self.assertIsInstance(arr_b, np.ndarray)
             self.assertEqual(arr_b.dtype, np.float64)
             self.assertEqual(arr_b.shape, (len(orders),))
             for idx, k in enumerate(orders):
-                ref = m.bits(docs, order=k, loo=False, cache=True)
+                ref = m.bits(docs, order=k, loo=-1, cache=True)
                 self.assertAlmostEqual(float(arr_b[idx]), ref, places=11)
 
             short = [[], [1], [2, 3], [3, 4, 5, 6, 7]]
-            for loo in (False, True):
+            for loo in (-1, 1):
                 opts = dict(loo=loo, cache=True)
                 boundary = [5, 6, 64, 'inf', 6]
                 expected = [m.bits(short, order=k, **opts) for k in boundary]
@@ -363,18 +439,18 @@ class TestScoring(unittest.TestCase):
                     rtol=1e-13, atol=1e-9,
                 )
 
-            arr_tr = m.train_bits(order=orders, loo=True, cache=True)
+            arr_tr = m.train_bits(order=orders, loo=1, cache=True)
             self.assertEqual(arr_tr.shape, (len(orders),))
             for idx, k in enumerate(orders):
-                ref = m.bits(docs, order=k, loo=True, cache=True)
+                ref = m.bits(docs, order=k, loo=1, cache=True)
                 self.assertAlmostEqual(float(arr_tr[idx]), ref, places=9)
 
-            arr_bpb = m.bpb(docs, byte_lens, order=orders, loo=False, cache=True)
+            arr_bpb = m.bpb(docs, byte_lens, order=orders, loo=-1, cache=True)
             np.testing.assert_allclose(arr_bpb, arr_b / tot_bytes, rtol=0.0, atol=1e-12)
-            arr_tr_bpb = m.train_bpb(byte_lens, order=orders, loo=True, cache=True)
+            arr_tr_bpb = m.train_bpb(byte_lens, order=orders, loo=1, cache=True)
             np.testing.assert_allclose(arr_tr_bpb, arr_tr / tot_bytes, rtol=0.0, atol=1e-12)
 
-            p_val = m.ppl(docs, order='inf', loo=False, cache=True)
+            p_val = m.ppl(docs, order='inf', loo=-1, cache=True)
             self.assertAlmostEqual(p_val, 2.0 ** (float(arr_b[3]) / m.total_tokens), places=11)
             self.assertGreater(p_val, 1.0)
 
@@ -407,7 +483,7 @@ class TestScoring(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             path = Path(td) / 'walk.agm'
             with AnyGram(4).fit(docs, 87) as m:
-                expected = m.bits(docs, cache=True, loo=True)
+                expected = m.bits(docs, cache=True, loo=1)
                 self.assertAlmostEqual(m.train_bits(cache=True), expected, delta=1e-8)
                 m.save(path)
                 batch = m.delta_bits(rules, exact=True)
@@ -427,18 +503,18 @@ class TestScoring(unittest.TestCase):
                 params = m.base_params
                 counts = np.bincount(ends, minlength=V)
                 for order in (2, 3, 2):
-                    for loo in (False, True):
+                    for loo in (-1, 1):
                         costs = m.bits(docs, order=order, loo=loo, token_wise=True)
                         for y, bits in zip(ends, costs):
                             row = counts.copy()
-                            row[y] -= int(loo)
+                            row[y] -= int(loo >= 0)
                             seen = row > 0
                             n = int(seen.sum())
                             p = (1 - 1e-4) * int(seen[y]) / (n + 2) + 1e-4 / V
                             if order == 3:
                                 d = params[0, int(n > 4), 0]
                                 p = (1 - d) * int(seen[y]) / n + d * p
-                            z = total - int(loo)
+                            z = total - int(loo >= 0)
                             rbin = int(z > 4) + int(z > 32) + int(z > 256)
                             discounts = np.r_[0.0, params[order - 2, rbin]]
                             removed = discounts[np.minimum(row, 3)]
@@ -466,7 +542,7 @@ class TestScoring(unittest.TestCase):
                 for order in (1, 2, 4, 'inf'):
                     batch = [np.asarray(probe_prefix + [w], dtype=np.uint32) for w in range(V)]
                     per = m.bits(
-                        batch, order=order, loo=False,
+                        batch, order=order, loo=-1,
                         cache=cache, token_wise=True,
                     )
                     last_probs = np.array(
@@ -482,7 +558,7 @@ class TestScoring(unittest.TestCase):
             d0 = m0.base_params.copy()
             c0 = m0.cache_params.copy()
             ref = {
-                cache: m0.bits(ev, order='inf', loo=False, cache=cache)
+                cache: m0.bits(ev, order='inf', loo=-1, cache=cache)
                 for cache in (False, True)
             }
 
@@ -492,7 +568,7 @@ class TestScoring(unittest.TestCase):
                 self.assertLess(float(np.max(np.abs(m1.base_params - d0))), 1e-13)
                 self.assertLess(float(np.max(np.abs(m1.cache_params - c0))), 1e-12)
                 for cache in (False, True):
-                    b1 = m1.bits(ev, order='inf', loo=False, cache=cache)
+                    b1 = m1.bits(ev, order='inf', loo=-1, cache=cache)
                     self.assertLess(abs(b1 - ref[cache]), 1e-10)
 
 
@@ -504,7 +580,7 @@ class TestPerturbation(unittest.TestCase):
             np.testing.assert_allclose(m.ntp([], order=1), np.array([20001, 10001, 10001]) / 40003,
                                        rtol=1e-15, atol=0)
             for exact in (False, True):
-                d = m.delta_bits([([2], [0, 1])], order=1, loo=True, exact=exact)
+                d = m.delta_bits([([2], [0, 1])], order=1, loo=1, exact=exact)
                 self.assertAlmostEqual(float(d[0]), expected, delta=1e-12)
             before = m.train_bits(order=1)
             self.assertEqual(m.replace([2], [0, 1]), 1)
@@ -522,7 +598,7 @@ class TestPerturbation(unittest.TestCase):
             m.save(path)
             self.assertEqual(m.replace([0, 0], [0, 0]), 2)
             self.assertEqual(m.replace([0, 1], [0, 1]), 3)
-            for loo in (False, True):
+            for loo in (-1, 1):
                 opts = dict(order=1, loo=loo)
                 before = m.train_bits(**opts)
                 ref = []
@@ -540,9 +616,9 @@ class TestPerturbation(unittest.TestCase):
         expansion = np.ones((1 << 32) // n, dtype=np.uint32)
         with AnyGram(2).fit([np.zeros(n, dtype=np.uint32)], 2) as m:
             # Counting overlapping matches would overflow, but disjoint matches fit.
-            valid = m.delta_bits([([0, 0], np.ones(expansion.size + n, dtype=np.uint32))], order=1, loo=False)
+            valid = m.delta_bits([([0, 0], np.ones(expansion.size + n, dtype=np.uint32))], order=1, loo=-1)
             self.assertTrue(np.isfinite(valid[0]))
-            for order, loo, exact in [(1, False, False), (1, True, True), (2, True, False)]:
+            for order, loo, exact in [(1, -1, False), (1, 1, True), (2, 1, False)]:
                 with self.assertRaisesRegex(ValueError, 'rewritten document length'):
                     m.delta_bits([([0], expansion)], order=order, loo=loo, exact=exact)
             with self.assertRaisesRegex(ValueError, 'rewritten document length'):
@@ -571,7 +647,7 @@ class TestPerturbation(unittest.TestCase):
         ref.extend([loo_bits(split, 2) - before, ref[0]])
         with AnyGram(3).fit(docs, 2) as m:
             for exact in (False, True):
-                actual = m.delta_bits(rules, order=1, loo=True, exact=exact)
+                actual = m.delta_bits(rules, order=1, loo=1, exact=exact)
                 np.testing.assert_allclose(actual, ref, rtol=0, atol=1e-11)
 
     def test_delta_bits_sign_and_refit_agreement(self):
@@ -593,7 +669,7 @@ class TestPerturbation(unittest.TestCase):
             with AnyGram(1).fit(docs, V) as m_copy, AnyGram(4).fit(docs, V) as m4:
                 m_copy.replace(*r_check[0])
                 for cache in (False, True):
-                    opts = dict(order='inf', loo=True, cache=cache)
+                    opts = dict(order='inf', loo=1, cache=cache)
                     change = m_copy.train_bits(**opts) - m.train_bits(**opts)
                     d_ex = m.delta_bits(r_check, exact=True, **opts)
                     self.assertAlmostEqual(float(d_ex[0]), change, delta=1e-8,
@@ -607,7 +683,7 @@ class TestPerturbation(unittest.TestCase):
                     d_mt = m4.delta_bits(rules, exact=False, **opts)
                     np.testing.assert_allclose(d_mt, d_fast, rtol=0.0, atol=1e-3)
                     self.assertTrue(np.all(np.isfinite(d_fast)))
-                    d_fix = m.delta_bits(rules, order=364, loo=True, cache=cache, exact=False)
+                    d_fix = m.delta_bits(rules, order=364, loo=1, cache=cache, exact=False)
                     self.assertGreater(float(np.corrcoef(d_fix, d_fast)[0, 1]), 0.95)
                     self.assertGreaterEqual(float(np.mean((d_fix < 0) == (d_fast < 0))), 0.85)
                     d_ex = m.delta_bits(rules, exact=True, **opts)
@@ -615,7 +691,7 @@ class TestPerturbation(unittest.TestCase):
                     self.assertGreaterEqual(float(np.mean((d_ex < 0) == (d_fast < 0))),
                                             0.75 if cache else 0.85)
 
-            for loo in (True, False):
+            for loo in (1, -1):
                 for ex in (False, True):
                     opts = dict(order=1, loo=loo, exact=ex)
                     base = m.delta_bits(rules[:4], cache=False, **opts)
@@ -664,7 +740,7 @@ class TestPerturbation(unittest.TestCase):
 
         for cache in (False, True):
             rset = rules_cache if cache else rules_clean
-            loos = (True, False) if cache else (True,)
+            loos = (1, -1) if cache else (1,)
             for order in ('inf', 1):
                 for loo in loos:
                     opts = dict(order=order, loo=loo, cache=cache, exact=False)
@@ -715,8 +791,8 @@ class TestPerturbation(unittest.TestCase):
         for pairs in ([[1, 0, 2, 3, 0, 2]], [[1, 0, 2], [3, 0, 2]]):
             docs = pairs + [[4, 0, 5], [6, 0, 7], [8, 0, 9]]
             with self.subTest(pairs=pairs), AnyGram(1).fit(docs, vocab_size=10) as m:
-                fast = m.delta_bits(rule, order='inf', loo=False, cache=True)[0]
-                fixed = m.delta_bits(rule, order=7, loo=False, cache=True)[0]
+                fast = m.delta_bits(rule, order='inf', loo=-1, cache=True)[0]
+                fixed = m.delta_bits(rule, order=7, loo=-1, cache=True)[0]
                 self.assertLess(abs(fast - fixed), 0.2)
 
     def test_general_sparse_boundary_rows(self):
@@ -729,7 +805,7 @@ class TestPerturbation(unittest.TestCase):
         with AnyGram(1).fit(docs + [filler] * 3, vocab) as m:
             for dst in ([2, 3], [2, 1], [0, 3], [0, 2, 1], [1]):
                 rule = [([0, 1], dst)]
-                for loo, cache in ((True, False), (True, True), (False, True)):
+                for loo, cache in ((1, False), (1, True), (-1, True)):
                     opts = dict(loo=loo, cache=cache)
                     with self.subTest(dst=dst, **opts):
                         sparse = m.delta_bits(rule, **opts)[0]
@@ -756,7 +832,7 @@ class TestPerturbation(unittest.TestCase):
             with AnyGram(n_threads=4).fit((tokens.ravel(), lens), vocab) as model:
                 model.save(path)
             with AnyGram.load(path, n_threads=1) as m1, AnyGram.load(path, n_threads=4) as m4:
-                for loo, cache in ((True, False), (True, True), (False, True)):
+                for loo, cache in ((1, False), (1, True), (-1, True)):
                     sp1 = m1.delta_bits(rules_sparse, order='inf', loo=loo, cache=cache)
                     dn1 = m1.delta_bits(rules_dense, order='inf', loo=loo, cache=cache)[:k]
                     sp4 = m4.delta_bits(rules_sparse, order='inf', loo=loo, cache=cache)
@@ -806,26 +882,26 @@ class TestPerturbation(unittest.TestCase):
         docs = [rng.choice(np.arange(V, dtype=np.uint32), size=90, p=probs) for _ in range(36)]
         with AnyGram(n_threads=4).fit(docs, vocab_size=V) as m:
             self_rules = [([w], [w, (w + 1) % 8]) for w in range(10, 20)]
-            d_self_ex = m.delta_bits(self_rules, order='inf', loo=True, exact=True)
-            d_self_fa = m.delta_bits(self_rules, order='inf', loo=True, exact=False)
+            d_self_ex = m.delta_bits(self_rules, order='inf', loo=1, exact=True)
+            d_self_fa = m.delta_bits(self_rules, order='inf', loo=1, exact=False)
             self.assertLess(float(np.max(np.abs(d_self_ex - d_self_fa))), 1e-10)
 
             dup_rules = [([w], [w % 6, w % 6]) for w in range(12, 24)]
-            d_dup_ex = m.delta_bits(dup_rules, order='inf', loo=True, exact=True)
-            d_dup_fa = m.delta_bits(dup_rules, order='inf', loo=True, exact=False)
+            d_dup_ex = m.delta_bits(dup_rules, order='inf', loo=1, exact=True)
+            d_dup_fa = m.delta_bits(dup_rules, order='inf', loo=1, exact=False)
             self.assertTrue(np.all(np.isfinite(d_dup_fa)))
             self.assertGreater(float(np.corrcoef(d_dup_ex, d_dup_fa)[0, 1]), 0.90)
 
             long_rhs = [i % 6 for i in range(260)]
             long_rules = [([w], [w % 5, (w + 1) % 5]) for w in range(10, 19)] + [([19], long_rhs)]
-            d_long_ex = m.delta_bits(long_rules, order='inf', loo=True, exact=True)
-            d_long_fa = m.delta_bits(long_rules, order='inf', loo=True, exact=False)
+            d_long_ex = m.delta_bits(long_rules, order='inf', loo=1, exact=True)
+            d_long_fa = m.delta_bits(long_rules, order='inf', loo=1, exact=False)
             self.assertTrue(np.all(np.isfinite(d_long_fa)))
             self.assertLess(float(np.max(np.abs(d_long_ex - d_long_fa))), 1e-10)
 
             med_rhs = [i % 5 for i in range(64)]
             med_rules = [([w], [w % 5, (w + 1) % 5]) for w in range(10, 19)] + [([19], med_rhs)]
-            d_med_fa = m.delta_bits(med_rules, order='inf', loo=True, exact=False)
+            d_med_fa = m.delta_bits(med_rules, order='inf', loo=1, exact=False)
             self.assertTrue(np.all(np.isfinite(d_med_fa)))
 
     def test_order1_independent_cache_and_fast_perturb(self):
@@ -854,7 +930,7 @@ class TestPerturbation(unittest.TestCase):
 
             # Exact ntp <-> bits parity at order=1, cache=True
             eval_doc = docs[0][:35]
-            tw = m.bits([eval_doc], order=1, loo=False, cache=True, token_wise=True)[0]
+            tw = m.bits([eval_doc], order=1, loo=-1, cache=True, token_wise=True)[0]
             ntp_bits = np.empty(len(eval_doc), dtype=np.float64)
             for i in range(len(eval_doc)):
                 probs = m.ntp(eval_doc[:i], order=1, cache=True)
@@ -864,13 +940,13 @@ class TestPerturbation(unittest.TestCase):
             self.assertLess(float(np.max(np.abs(tw - ntp_bits))), 1e-12)
 
             # order=1 cache=True improves over cache=False on bursty docs
-            b_o1_nc = m.train_bits(order=1, loo=True, cache=False)
-            b_o1_c = m.train_bits(order=1, loo=True, cache=True)
+            b_o1_nc = m.train_bits(order=1, loo=1, cache=False)
+            b_o1_c = m.train_bits(order=1, loo=1, cache=True)
             self.assertLess(b_o1_c, b_o1_nc)
 
             # order >= 2 isolation: order=2 and order='inf' ntp/bits parity
             for ord_hi in (2, 'inf'):
-                tw_hi = m.bits([eval_doc], order=ord_hi, loo=False, cache=True, token_wise=True)[0]
+                tw_hi = m.bits([eval_doc], order=ord_hi, loo=-1, cache=True, token_wise=True)[0]
                 ntp_hi = np.array([
                     -math.log2(float(m.ntp(eval_doc[:i], order=ord_hi, cache=True)[int(eval_doc[i])]))
                     for i in range(len(eval_doc))
@@ -879,7 +955,7 @@ class TestPerturbation(unittest.TestCase):
 
             # Fast vs exact=True order=1 cache=True perturbation agreement
             rules = [([w], [w % 12, (w + 3) % 12]) for w in range(12, 32)]
-            for loo in (True, False):
+            for loo in (1, -1):
                 opts = dict(order=1, loo=loo, cache=True)
                 d_fast = m.delta_bits(rules, exact=False, **opts)
                 d_exact = m.delta_bits(rules, exact=True, **opts)
@@ -896,7 +972,7 @@ class TestPerturbation(unittest.TestCase):
         for docs, vocab, rule in cases:
             with AnyGram(n_threads=1).fit(docs, vocab_size=vocab) as m:
                 for cache in (False, True):
-                    opts = dict(loo=True, cache=cache)
+                    opts = dict(loo=1, cache=cache)
                     fast = m.delta_bits([rule], **opts)[0]
                     exact = m.delta_bits([rule], exact=True, **opts)[0]
                     self.assertAlmostEqual(fast, exact, delta=5e-8)
@@ -907,7 +983,7 @@ class TestPerturbation(unittest.TestCase):
                 first = math.log2((2 + 120 * eps) / (2 + 3 * eps))
                 first += 117 * eps / ((1 + 3 * eps) * math.log(2))
                 self.assertAlmostEqual(far - first, math.log2(120 / 3), delta=1e-10)
-            opts = dict(loo=False, cache=True)
+            opts = dict(loo=-1, cache=True)
             rule = ([2], [3])
             fast = m.delta_bits([rule], **opts)[0]
             exact = m.delta_bits([rule], exact=True, **opts)[0]
@@ -921,18 +997,18 @@ class TestPerturbation(unittest.TestCase):
         rule = ([vocab - 1], [vocab])
         padded = [rule] + [([j], [j + 1]) for j in range(6)]
         with AnyGram(n_threads=2).fit(docs, vocab_size=vocab) as m:
-            for loo, cache in ((True, False), (True, True), (False, True)):
+            for loo, cache in ((1, False), (1, True), (-1, True)):
                 opts = dict(loo=loo, cache=cache)
                 sparse = m.delta_bits([rule], **opts)[0]
                 dense = m.delta_bits(padded, **opts)[0]
                 self.assertAlmostEqual(sparse, dense, delta=1e-10)
-                if loo:
+                if loo >= 0:
                     self.assertAlmostEqual(sparse, math.log2((vocab + 1) / vocab), delta=2e-5)
 
     def test_general_empty_training_fold(self):
         rules = [([0, 1], [3]), ([0, 1], [3, 2]), ([1, 2], [3])]
         with AnyGram(n_threads=1).fit([[0, 1, 2]], vocab_size=4) as lm:
-            delta = lm.delta_bits(rules, order='inf', cache=False, loo=True, exact=False)
+            delta = lm.delta_bits(rules, order='inf', cache=False, loo=1, exact=False)
             np.testing.assert_allclose(delta, [-2.0, 0.0, -2.0], rtol=0, atol=1e-12)
 
     def test_general_full_target_right_context(self):
@@ -943,7 +1019,7 @@ class TestPerturbation(unittest.TestCase):
             for docs, cache in ((history + [query], False), (history + [query, query], False),
                                 ([history[0] + history[1] + [7] + query], True)):
                 with AnyGram(n_threads=1).fit(docs, vocab_size=8) as lm:
-                    hit, miss = lm.delta_bits(rules, order='inf', cache=cache, loo=True, exact=False)
+                    hit, miss = lm.delta_bits(rules, order='inf', cache=cache, loo=1, exact=False)
                     self.assertLess(hit, miss)
 
     def test_general_replacement_perturbation(self):
@@ -976,7 +1052,7 @@ class TestPerturbation(unittest.TestCase):
         ]
         with AnyGram(n_threads=1).fit(docs, vocab_size=V) as m1, AnyGram(n_threads=4).fit(docs, vocab_size=V) as m4:
             for cache in (False, True):
-                opts = dict(order='inf', loo=True, cache=cache)
+                opts = dict(order='inf', loo=1, cache=cache)
                 df1 = m1.delta_bits(general_rules, exact=False, **opts)
                 df4 = m4.delta_bits(general_rules, exact=False, **opts)
                 de = m1.delta_bits(general_rules, exact=True, **opts)
@@ -987,7 +1063,7 @@ class TestPerturbation(unittest.TestCase):
                 self.assertGreater(float(np.corrcoef(df1, de)[0, 1]), 0.90)
                 self.assertLess(abs(float(df1[10])), 1.0)
                 if cache:
-                    df_nl = m1.delta_bits(general_rules, order='inf', loo=False, cache=True, exact=False)
+                    df_nl = m1.delta_bits(general_rules, order='inf', loo=-1, cache=True, exact=False)
                     self.assertTrue(np.all(np.isfinite(df_nl)))
 
     def test_general_adjacent_matches_have_one_boundary(self):
@@ -998,7 +1074,7 @@ class TestPerturbation(unittest.TestCase):
             rules = [(src, [2]), (src, [3])]
             with AnyGram(n_threads=2).fit(docs, vocab_size=8) as m:
                 for cache in (False, True):
-                    opts = dict(order='inf', loo=True, cache=cache)
+                    opts = dict(order='inf', loo=1, cache=cache)
                     a, b = m.delta_bits(rules, **opts)
                     self.assertAlmostEqual(a, b, places=10)
                     self.assertAlmostEqual(a, m.delta_bits([rules[0]], **opts)[0], places=10)
@@ -1010,7 +1086,7 @@ class TestPerturbation(unittest.TestCase):
         rules = [([0], [2, 9, 2, y]) for y in (8, 7, 9)]
         with AnyGram(n_threads=1).fit(docs, vocab_size=8) as m:
             for cache in (False, True):
-                opts = dict(order='inf', loo=True, cache=cache)
+                opts = dict(order='inf', loo=1, cache=cache)
                 a, b, repeated = m.delta_bits(rules, **opts)
                 self.assertAlmostEqual(a, b, places=10)
                 self.assertNotAlmostEqual(a, repeated, places=6)
@@ -1040,7 +1116,7 @@ class TestPerturbation(unittest.TestCase):
         mixed = splits + generals
         with AnyGram(n_threads=1).fit(docs, vocab_size=V) as m1, AnyGram(n_threads=4).fit(docs, vocab_size=V) as m4:
             for cache in (False, True):
-                opts = dict(order='inf', loo=True, cache=cache, exact=False)
+                opts = dict(order='inf', loo=1, cache=cache, exact=False)
                 d_mix1 = m1.delta_bits(mixed, **opts)
                 d_sp1 = m1.delta_bits(splits, **opts)
                 d_gn1 = m1.delta_bits(generals, **opts)
@@ -1083,7 +1159,7 @@ class TestNtpGen(unittest.TestCase):
                         self.assertLessEqual(abs(float(probs.sum()) - 1.0), 1e-13)
                         sc = m.bits(
                             [list(pref) + [w] for w in range(V)],
-                            order=order, loo=False, cache=cache,
+                            order=order, loo=-1, cache=cache,
                             token_wise=True,
                         )
                         ref_bits = np.array([float(a[-1]) for a in sc], dtype=np.float64)
@@ -1211,7 +1287,7 @@ class TestPersistence(unittest.TestCase):
                 np.testing.assert_array_equal(loaded.base_params, model.base_params)
                 np.testing.assert_array_equal(loaded.cache_params, cache_params)
                 for cache in (False, True):
-                    opts = dict(order='inf', loo=True, cache=cache)
+                    opts = dict(order='inf', loo=1, cache=cache)
                     total = model.train_bits(**opts)
                     per_doc = model.bits(docs, token_wise=True, **opts)
                     self.assertAlmostEqual(total, model.bits(docs, **opts), places=10)
@@ -1270,7 +1346,7 @@ class TestPersistence(unittest.TestCase):
                 packed.save(path)
             with AnyGram.load(path, verify=True) as loaded:
                 np.testing.assert_array_equal(loaded.ntp([1, 2]), model.ntp([1, 2]))
-                opts = dict(loo=True, token_wise=True, cache=True)
+                opts = dict(loo=1, token_wise=True, cache=True)
                 for a, b in zip(loaded.bits(docs, **opts), model.bits(docs, **opts)):
                     np.testing.assert_array_equal(a, b)
 
@@ -1288,7 +1364,7 @@ class TestPersistence(unittest.TestCase):
                 np.testing.assert_array_equal(m.ntp([], order=4, cache=True), m.ntp())
                 self.assertEqual(m.gen([], max_tokens=1, seed=5, cache=True), m.gen([], max_tokens=1, seed=5))
                 first = [[], [1], [3]]
-                for loo in (False, True):
+                for loo in (-1, 1):
                     self.assertAlmostEqual(m.bits(first, loo=loo, cache=True), m.bits(first, loo=loo))
                     self.assertAlmostEqual(m.bits(docs, order=1, loo=loo, cache=False),
                                            m.bits(docs, order=1, loo=loo))
@@ -1312,7 +1388,7 @@ class TestPersistence(unittest.TestCase):
                 check_saved(m, False)
                 for order in (6, 7):
                     self.assertAlmostEqual(m.train_bits(order=order, cache=True),
-                                           m.bits(docs, order=order, loo=True, cache=True), places=10)
+                                           m.bits(docs, order=order, loo=1, cache=True), places=10)
                 check_saved(m)
             with AnyGram().fit(first, 8) as m:
                 self.assertAlmostEqual(m.train_bits(cache=True), m.train_bits())
@@ -1332,7 +1408,7 @@ class TestPersistence(unittest.TestCase):
                 for cache in (False, True)
             }
             ref_tr = {
-                cache: m.train_bits(order='inf', loo=True, cache=cache)
+                cache: m.train_bits(order='inf', loo=1, cache=cache)
                 for cache in (False, True)
             }
 
@@ -1355,7 +1431,7 @@ class TestPersistence(unittest.TestCase):
                         self.assertEqual(float(np.max(np.abs(ml.cache_params - cp))), 0.0)
                         for cache in (False, True):
                             b_ev = ml.bits(ev, cache=cache)
-                            b_tr = ml.train_bits(order='inf', loo=True, cache=cache)
+                            b_tr = ml.train_bits(order='inf', loo=1, cache=cache)
                             self.assertLess(abs(b_ev - ref_ev[cache]), 1e-11)
                             self.assertLess(abs(b_tr - ref_tr[cache]), 1e-10)
 
@@ -1659,8 +1735,8 @@ class TestPersistence(unittest.TestCase):
                 for cache in (False, True):
                     self.assertEqual(got.bits(ev, cache=cache),
                                      ref.bits(ev, cache=cache))
-                    self.assertEqual(got.train_bits(loo=True, cache=cache),
-                                     ref.train_bits(loo=True, cache=cache))
+                    self.assertEqual(got.train_bits(loo=1, cache=cache),
+                                     ref.train_bits(loo=1, cache=cache))
                     np.testing.assert_array_equal(
                         got.ntp([1, 2, 3], cache=cache),
                         ref.ntp([1, 2, 3], cache=cache),
@@ -1727,7 +1803,7 @@ class TestConcurrency(unittest.TestCase):
             self.skipTest('fork not available on Windows')
         docs = _sample_docs(seed=71, n_docs=32, vocab=32, min_len=20, max_len=60)
         with AnyGram(n_threads=4).fit(docs, vocab_size=32) as parent_m:
-            parent_b = parent_m.train_bits(order='inf', loo=True)
+            parent_b = parent_m.train_bits(order='inf', loo=1)
             self.assertTrue(np.isfinite(parent_b))
 
             ctx = mp.get_context('fork')
@@ -1771,14 +1847,14 @@ class TestConcurrency(unittest.TestCase):
                             elif kind == 2:
                                 ord_val = (2, 3, 'inf')[rep % 3]
                                 b = m.bits(
-                                    ev, order=ord_val, loo=False,
+                                    ev, order=ord_val, loo=-1,
                                     cache=(rep % 2 == 1),
                                 )
                                 if not (np.isfinite(b) and b > 0.0):
                                     raise AssertionError(f'invalid bits: {b}')
                             else:
                                 d = m.delta_bits(
-                                    rules, order='inf', loo=True,
+                                    rules, order='inf', loo=1,
                                     cache=(rep % 2 == 1), exact=False,
                                 )
                                 if not np.all(np.isfinite(d)):
@@ -1814,7 +1890,7 @@ class TestConcurrency(unittest.TestCase):
                                 ord_val = (2, 4, 0)[rep % 3]
                                 lib.ag_bits(
                                     h, x_ev.ctypes.data, l_ev.ctypes.data,
-                                    len(l_ev), ord_val, False,
+                                    len(l_ev), ord_val, -1,
                                     rep % 2 == 1, None, c.byref(tot),
                                 )
                                 if not (np.isfinite(tot.value) and tot.value > 0.0):
@@ -1832,7 +1908,7 @@ class TestConcurrency(unittest.TestCase):
                 self.assertGreater(len(saved_paths), 0)
                 for p in saved_paths:
                     with AnyGram.load(p, n_threads=2, verify=True) as ml:
-                        b = ml.bits(ev, order='inf', loo=False)
+                        b = ml.bits(ev, order='inf', loo=-1)
                         self.assertTrue(np.isfinite(b) and b > 0.0)
 
 
@@ -1934,7 +2010,7 @@ class TestBindingAndCABI(unittest.TestCase):
         try:
             with AnyGram(1).fit(docs, vocab_size=17) as model:
                 for order in (1, 3, 0):
-                    for loo in (False, True):
+                    for loo in (-1, 0, 0.5, 1):
                         for options in (0, 1):
                             opts = dict(order=order or 'inf', loo=loo, cache=bool(options))
                             result = probe(order, float(loo), options)
@@ -1962,7 +2038,7 @@ class TestBindingAndCABI(unittest.TestCase):
                     self.assertLess(score, 0)
                     self.assertNotEqual(rc, 0)
             for options in (None, 0, 1):
-                for order, loo in ((-1, 1.), (0, 0.5)):
+                for order, loo in ((-1, 1.), (0, 1.01), (0, math.inf), (0, -math.inf), (0, math.nan)):
                     score, rc, *_ = probe(order, loo, options)
                     self.assertLess(score, 0)
                     self.assertNotEqual(rc, 0)
@@ -2010,7 +2086,7 @@ class TestBindingAndCABI(unittest.TestCase):
         with self.assertRaises(ValueError):
             lib.ag_new(None, None, 1, 8, 1, None)
         with self.assertRaises(ValueError):
-            lib.ag_bits(None, None, None, 0, 0, False, False, None, None)
+            lib.ag_bits(None, None, None, 0, 0, -1, False, None, None)
         with self.assertRaises(ValueError):
             lib.ag_next_probs(None, None, 0, 0, False, None)
         with self.assertRaises(ValueError):
@@ -2022,7 +2098,7 @@ class TestBindingAndCABI(unittest.TestCase):
         with self.assertRaises(ValueError):
             lib.ag_replace(None, None, 1, None, 1, None)
         with self.assertRaises(ValueError):
-            lib.ag_delta_bits(None, None, None, 1, 0, True, False, False, None)
+            lib.ag_delta_bits(None, None, None, 1, 0, 1, False, False, None)
         with self.assertRaises(ValueError):
             lib.ag_save(None, b'/tmp/never.agm', -1)
         with self.assertRaises(ValueError):
@@ -2030,7 +2106,7 @@ class TestBindingAndCABI(unittest.TestCase):
 
         docs = _sample_docs(seed=121, n_docs=8, vocab=16)
         with AnyGram(n_threads=2).fit(docs, vocab_size=16) as m:
-            before = m.train_bits(order='inf', loo=True)
+            before = m.train_bits(order='inf', loo=1)
             a = np.array([int(docs[0][0])], dtype=np.uint32)
             b_bad = np.array([MAX_VOCAB], dtype=np.uint32)
             hits = c.c_size_t()
@@ -2038,7 +2114,7 @@ class TestBindingAndCABI(unittest.TestCase):
                 m._lib.ag_replace(
                     m._handle, a.ctypes.data, 1, b_bad.ctypes.data, 1, c.byref(hits),
                 )
-            after = m.train_bits(order='inf', loo=True)
+            after = m.train_bits(order='inf', loo=1)
             self.assertAlmostEqual(before, after, places=12)
 
 
@@ -2077,10 +2153,10 @@ class TestMathAuditRegressions(unittest.TestCase):
     def test_detect_own_corpus_oob_token_equals_vocab_raises(self):
         with AnyGram(n_threads=2).fit([[], [1, 2]], vocab_size=10) as lm:
             with self.assertRaises(ValueError):
-                lm.bits([[10, 1, 2]], loo=True)
+                lm.bits([[10, 1, 2]], loo=1)
         with AnyGram(n_threads=2).fit([[1], [2]], vocab_size=10) as lm:
             with self.assertRaises(ValueError):
-                lm.bits([[1, 10, 2]], loo=True)
+                lm.bits([[1, 10, 2]], loo=1)
 
     def test_reconstruct_p2_sep_prefix_duplicate_doc_loo_parity(self):
         cases = [
@@ -2093,7 +2169,7 @@ class TestMathAuditRegressions(unittest.TestCase):
         for docs in cases:
             with AnyGram(n_threads=1).fit(docs) as lm:
                 for cache in (False, True):
-                    opts = dict(order='inf', cache=cache, loo=True)
+                    opts = dict(order='inf', cache=cache, loo=1)
                     fast = lm.bits(docs, token_wise=True, **opts)
                     # One extra empty document bypasses the whole-training-corpus shortcut.
                     slow = lm.bits(docs + [[]], token_wise=True, **opts)
@@ -2105,15 +2181,15 @@ class TestMathAuditRegressions(unittest.TestCase):
         docs = [a, b, a, b]
         with AnyGram(n_threads=1).fit(docs, vocab_size=1024) as lm:
             for order in (2, 5, 'inf'):
-                fast = lm.bits(docs, order=order, loo=True, token_wise=True)
-                slow = lm.bits([a, b], order=order, loo=True, token_wise=True)
+                fast = lm.bits(docs, order=order, loo=1, token_wise=True)
+                slow = lm.bits([a, b], order=order, loo=1, token_wise=True)
                 np.testing.assert_allclose(np.concatenate(fast), np.concatenate(slow * 2), rtol=0, atol=1e-10)
 
     def test_loo_dead_suffix_chain_and_node_index_reuse(self):
         for docs in ([[0] * 4096, [1]], [[0] * 1800, [1] * 4096, [0] * 2, [1]]):
             with AnyGram(n_threads=1).fit(docs, vocab_size=2) as lm:
-                fast = lm.bits(docs, loo=True, token_wise=True)
-                slow = lm.bits(docs + [[]], loo=True, token_wise=True)
+                fast = lm.bits(docs, loo=1, token_wise=True)
+                slow = lm.bits(docs + [[]], loo=1, token_wise=True)
                 np.testing.assert_allclose(np.concatenate(fast), np.concatenate(slow), rtol=0, atol=1e-10)
                 self.assertAlmostEqual(lm.train_bits(), np.concatenate(slow).sum(), delta=1e-7)
 
@@ -2121,7 +2197,7 @@ class TestMathAuditRegressions(unittest.TestCase):
         docs = [[1, 2], [1, 2], [3, 1], [1, 4, 5], [1, 4, 6], [7, 1, 4, 8]]
         with AnyGram(1).fit(docs, vocab_size=10) as lm:
             for cache in (False, True):
-                delta = lm.delta_bits([([1], [9]), ([2], [9])], order=3, cache=cache, loo=True)
+                delta = lm.delta_bits([([1], [9]), ([2], [9])], order=3, cache=cache, loo=1)
                 np.testing.assert_allclose(delta, 0.0, atol=1e-10)
 
     def test_unigram_cache_loo_numerator_and_zero_owner_accuracy(self):
@@ -2131,15 +2207,15 @@ class TestMathAuditRegressions(unittest.TestCase):
         ]
         for docs, V, rules in cases:
             with AnyGram(n_threads=1).fit(docs, vocab_size=V) as lm:
-                fast = lm.delta_bits(rules, order=1, cache=True, loo=True, exact=False)[0]
-                exact = lm.delta_bits(rules, order=1, cache=True, loo=True, exact=True)[0]
+                fast = lm.delta_bits(rules, order=1, cache=True, loo=1, exact=False)[0]
+                exact = lm.delta_bits(rules, order=1, cache=True, loo=1, exact=True)[0]
                 self.assertTrue(np.isfinite(fast) and np.isfinite(exact))
                 self.assertEqual(fast < 0.0, exact < 0.0)
                 self.assertLess(abs(fast - exact), 15.0)
 
         docs = [[0], list(range(1, 101))]
         rules = [([0], [0, 1]), ([1], [0, 1])]
-        opts = dict(order=1, cache=True, loo=True)
+        opts = dict(order=1, cache=True, loo=1)
         with AnyGram(1).fit(docs, 101) as single, AnyGram(2).fit(docs, 101) as multi:
             fast = single.delta_bits(rules, **opts)
             self.assertGreater(fast[0], 0.0)
@@ -2158,7 +2234,7 @@ class TestMathAuditRegressions(unittest.TestCase):
             other = dst.copy()
             other[j], other[j + 1] = dst[j + 1], dst[j]
             with AnyGram(1).fit([doc], vocab_size=10) as m:
-                a, b = m.delta_bits([(src, dst), (src, other)], cache=True, loo=True, exact=False)
+                a, b = m.delta_bits([(src, dst), (src, other)], cache=True, loo=1, exact=False)
                 gates = m.cache_params
 
             base = 1.0 / 10
@@ -2207,7 +2283,7 @@ class TestMathAuditRegressions(unittest.TestCase):
         ]
         rules = [([1], [2, 1]), ([1], [1, 3]), ([2], [3, 2, 4])]
         with AnyGram(n_threads=2).fit(docs, vocab_size=8) as lm:
-            for loo in (False, True):
+            for loo in (-1, 1):
                 g1 = lm.delta_bits(rules, order='inf', cache=True, loo=loo, exact=False)
                 self.assertTrue(np.all(np.isfinite(g1)))
                 for i, r in enumerate(rules):

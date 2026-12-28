@@ -122,7 +122,7 @@ print(f'P(Y | AB) = {10**logp:.6f}, bits = {-logp / log10(2):.6f}')
 训练和留出原文均来自[中英文维基百科](https://huggingface.co/datasets/wikimedia/wikipedia)和 [CodeParrot Clean](https://huggingface.co/datasets/codeparrot/codeparrot-clean)，每域约占三分之一字节。每档从各域预留的 8 MB 之后取完整训练文档，再顺序取约等量的留出文档，过滤重复。六组均核对了训练与留出的完整 token 序列，整篇重合数为 0。分词采用 BytePiece 0.9.3 从左到右编码。本页和[性能基准](benchmarks.md)的分词与留出划分不同。
 
 - **KenLM 0.3.0**：将十进制 ID 按篇写成一行，用 `lmplz -o 6 --discount_fallback` 训练，同一 ARPA 分别导出 `probing` 和量化 `trie`（`-q 8 -b 8 -a 64`）。每篇从 `<s>` 开始，按 `BaseFullScore` 的以 10 为底的对数概率换算为比特。
-- **any-gram 0.2.0**：每行拟合一次，用 `bits(..., loo=False)` 从空前缀开始打分。仅末个分数列设置 `cache=True`。
+- **any-gram 0.2.0**：每行拟合一次，用 `bits(..., loo=-1)` 从空前缀开始打分。仅末个分数列设置 `cache=True`。
 - **计分范围**：两边都只累计原文 token 的代价，篇末不额外预测 `</s>`。各组有 12 至 54 个留出位置使用了训练中未见的 ID（`unseen_positions`）。KenLM 将这些 ID 映射到 `<unk>`，any-gram 按声明词表中的 ID 分别平滑。
 
 [实测数据 CSV](assets/engine_comparison.csv) 含 30 行，每行对应一种语料规模、词表、引擎、布局和阶数。`file_bytes` 是单个模型的文件大小。各域的 `*_bits` 为总预测比特数，`*_bytes` 为分词前 UTF-8 字节数。在项目根目录运行以下代码，可按原文字节数加权复算全表：

@@ -169,13 +169,13 @@ def _check(message, fn, args):
 
 _CHECKED_SIGS = {
     'ag_new': [Handle, Handle, Size, Index, Index, c.POINTER(Handle)],
-    'ag_bits': [Handle, Handle, Handle, Size, Index, c.c_bool, c.c_bool, Handle, c.POINTER(Real)],
+    'ag_bits': [Handle, Handle, Handle, Size, Index, Real, c.c_bool, Handle, c.POINTER(Real)],
     'ag_next_probs': [Handle, Handle, Size, Index, c.c_bool, Handle],
     'ag_generate': [Handle, Handle, Size, Size, Index, Real, c.c_int64, c.c_uint64, c.c_bool, Handle, c.POINTER(Size)],
     'ag_base_params': [Handle, Handle],
     'ag_cache_params': [Handle, Handle],
     'ag_replace': [Handle, Handle, Size, Handle, Size, c.POINTER(Size)],
-    'ag_delta_bits': [Handle, Handle, Handle, Size, Index, c.c_bool, c.c_bool, c.c_bool, Handle],
+    'ag_delta_bits': [Handle, Handle, Handle, Size, Index, Real, c.c_bool, c.c_bool, Handle],
     'ag_save': [Handle, c.c_char_p, c.c_int32],
     'ag_load': [c.c_char_p, Index, c.c_bool, c.POINTER(Handle), c.POINTER(Index), c.POINTER(Size)],
 }

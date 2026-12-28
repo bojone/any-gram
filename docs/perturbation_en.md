@@ -20,8 +20,8 @@ For example, splitting `ab → a b` or merging `a b → ab` alters both predicti
 Both sides of a rule $`r:u\to v`$ are nonempty token sequences. In each training document, select non-overlapping matches of $`u`$ from left to right and replace each by $`v`$. This takes corpus $`D`$ to $`D_r`$. Inserted tokens do not match again during the same application. For $`m_r`$ matches the token count changes by $`m_r(\vert v\vert-\vert u\vert)`$.
 
 ```text
-delta_bits(rules, order='inf', loo=True, cache=False, exact=False)
-delta_bpb(rules, byte_lens, order='inf', loo=True, cache=False, exact=False)
+delta_bits(rules, order='inf', loo=1, cache=False, exact=False)
+delta_bpb(rules, byte_lens, order='inf', loo=1, cache=False, exact=False)
 ```
 
 Both methods return one delta per rule in input order, each relative to the same $`D`$. To apply an edit to the model, use `replace(u, v)`. The right side may introduce new IDs, growing the vocabulary on a match. When comparing tokenizations of the same text, ensure that both sides decode to the same bytes.
@@ -43,7 +43,7 @@ The per-token cost is $`\ell(P)=\max(0,-\log_2\max(P,10^{-300}))`$. Away from cl
 - **Verification (`exact=True`).** Except in the unigram case below, edits a corpus copy for each effective rule, rebuilds the index, and recalibrates the model from scratch (`fit_joint`), measuring $`\Delta_{\mathrm{refit}}`$ directly. Results match both a fresh `fit()` on the edited corpus and rescoring after `replace()`.
 - **Order one without the prefix cache.** Only frequencies, document lengths, and vocabulary size matter. Both modes use the exact unigram count formula.
 
-`train_bits()` and `delta_bits()` default to `loo=True`, whereas `bits(docs)` defaults to `loo=False`. Use matching evaluation settings and the appropriate vocabulary size for each corpus. LOO scoring excludes one copy of the document being evaluated.
+`train_bits()` and `delta_bits()` default to `loo=1`, whereas `bits(docs)` defaults to `loo=-1`. Each side of the delta scores its own training corpus. Every threshold in `[0, 1]` excludes one copy of the current document. Negative values use full counts. Use the same evaluation settings and the appropriate vocabulary size for each corpus.
 
 ### 1.3 Example of count changes across documents
 
@@ -83,7 +83,7 @@ First deduplicate the rules. Identity rules and rules with no matches contribute
 | `order=1, cache=True` | Splits on a nonempty corpus use the 11-gate unigram cache (`dispatch_unigram_cache_gains`). The right side may include the source. |
 | `order=2` | For in-vocabulary rules and a stream of length $`\le 2^{25}`$ including separators, `BigramDeltaEngine` shares the original bigram statistics to compute exact fixed-gate deltas without building a suffix array. Longer streams use the index rebuild in the next row. |
 | Finite `order >= 3` | For each in-vocabulary rule, rewrite the corpus, rebuild the index with `build_index`, and rescore in full with the original gates. |
-| `order='inf'` | `PerturbTurboEngine<IdxT>` handles splits, general replacements, and mixed batches in one pass. An active cache supports either `loo` setting. Otherwise `loo=True` is required and in-vocabulary splits must exclude the source from the right side. |
+| `order='inf'` | `PerturbTurboEngine<IdxT>` handles splits, general replacements, and mixed batches in one pass. An active cache supports either `loo` setting. Otherwise `loo >= 0` is required and in-vocabulary splits must exclude the source from the right side. |
 | Other cases | Rewrite and recalibrate per rule (`fit_joint`). This includes new IDs at finite `order >= 2` and batches ineligible for the unigram-cache or unbounded-order fast path. |
 
 All finite orders support both `loo` settings. With `exact=True`, every case except uncached unigrams uses per-rule recalibration.
@@ -205,7 +205,7 @@ from any_gram import AnyGram
 def last_cost(training_doc):
     query = [2, 3]
     with AnyGram().fit([query, training_doc], vocab_size=4) as lm:
-        return lm.bits([query], loo=True, token_wise=True)[0][-1]
+        return lm.bits([query], loo=1, token_wise=True)[0][-1]
 
 before = last_cost([1, 0, 1])
 after = last_cost([1, 3, 1, 1])
@@ -265,8 +265,8 @@ $$
 
 The denominator term depends only on lengths. The numerator term involves only tokens with $`a_x\ne0`$. The source of the counts depends on the scoring mode:
 
-- **`loo=False`**: All documents share one distribution. Summing over documents gives the delta directly from `total_tokens`, `root_occ`, and the number of non-overlapping matches. A single-token split needs only frequency lookups. A multi-token source without a nonempty proper prefix that is also a suffix cannot overlap itself, so its indexed occurrence count suffices too. For potentially overlapping sources with multiple occurrences, count matches left to right within each document. For example, `[0, 0]` occurs twice in `[0, 0, 0]`, but only one replacement fits.
-- **`loo=True`**: The training fold varies by document. The engine builds histograms of document lengths and per-document token counts. For a split, it first evaluates the global count shifts on the histograms, then corrects for documents containing both the source and a target token. For a multi-token source, its least frequent token in the corpus triggers a candidate check. After checking the multiplicity of each source token in the document, the engine counts non-overlapping matches from left to right. It processes at most 1,024 multi-token rules per batch to limit temporary storage. A split at fixed vocabulary size has a special case: if the training fold is empty, both distributions are uniform and the cost increases by $`sm\log_2 V`$.
+- **`loo < 0`**: All documents share one distribution. Summing over documents gives the delta directly from `total_tokens`, `root_occ`, and the number of non-overlapping matches. A single-token split needs only frequency lookups. A multi-token source without a nonempty proper prefix that is also a suffix cannot overlap itself, so its indexed occurrence count suffices too. For potentially overlapping sources with multiple occurrences, count matches left to right within each document. For example, `[0, 0]` occurs twice in `[0, 0, 0]`, but only one replacement fits.
+- **`loo >= 0`**: The training fold varies by document. The engine builds histograms of document lengths and per-document token counts. For a split, it first evaluates the global count shifts on the histograms, then corrects for documents containing both the source and a target token. For a multi-token source, its least frequent token in the corpus triggers a candidate check. After checking the multiplicity of each source token in the document, the engine counts non-overlapping matches from left to right. It processes at most 1,024 multi-token rules per batch to limit temporary storage. A split at fixed vocabulary size has a special case: if the training fold is empty, both distributions are uniform and the cost increases by $`sm\log_2 V`$.
 
 **Probability lower bound.** At order one without caching, each token has probability at least $`\varepsilon/(N+\varepsilon V)`$. For supported corpus and vocabulary sizes, the fixed $`\varepsilon=10^{-4}`$ keeps this bound well above the per-token scoring floor of $`10^{-300}`$. Both `exact` settings use the count formula above.
 
@@ -631,7 +631,7 @@ docs = [[2, 1], [2, 3], [0, 1, 3], [0, 1, 0, 1]]
 rules = [([2], [0, 1]), ([3], [1, 0]), ([0, 1], [2])]
 with AnyGram().fit(docs) as lm:
     for cache in (False, True):
-        opts = dict(loo=True, cache=cache)
+        opts = dict(loo=1, cache=cache)
         fast = lm.delta_bits(rules, order='inf', **opts)
         fixed = lm.delta_bits(rules, order=2**31-1, **opts)
         refit = lm.delta_bits(rules, order='inf', exact=True, **opts)

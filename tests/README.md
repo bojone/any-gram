@@ -15,7 +15,7 @@ python3 -B -m unittest discover -s tests -v
 python3 -B tests/check_docs.py
 ```
 
-[单元测试](test_any_gram.py)包含 8 个测试类、61 个用例，数据均在本地生成。全部通过时输出 `Ran 61 tests` 和 `OK`。脚本接受类名或 `类名.方法名`，例如单独运行 §3.1 的一阶微扰用例：
+[单元测试](test_any_gram.py)包含 8 个测试类、64 个用例，数据均在本地生成。全部通过时输出 `Ran 64 tests` 和 `OK`。脚本接受类名或 `类名.方法名`，例如单独运行 §3.1 的一阶微扰用例：
 
 ```bash
 python3 -B tests/test_any_gram.py TestPerturbation.test_order1_closed_form_analytical_exactness
@@ -27,7 +27,7 @@ python3 -B tests/test_any_gram.py TestPerturbation.test_order1_closed_form_analy
 
 | 验证项目 | 测试类 | 用例数 |
 | :--- | :--- | ---: |
-| 总分、逐词分数、BPB、困惑度、文档重排 | `TestScoring` | 6 |
+| 总分、逐词分数、BPB、困惑度、文档重排 | `TestScoring` | 9 |
 | 下一词概率或采样 | `TestNtpGen` | 2 |
 | 替换前后的代价差（含一阶缓存、通用替换与高频行一致性） | `TestPerturbation` | 20 |
 | 缓存区段、参数隔离、格式迁移与文件损坏 | `TestPersistence` | 8 |
@@ -36,7 +36,7 @@ python3 -B tests/test_any_gram.py TestPerturbation.test_order1_closed_form_analy
 | 编译缓存和 C 接口 | `TestBindingAndCABI` | 3 |
 | 数值边界与留一/缓存回归检查 | `TestMathAuditRegressions` | 11 |
 
-下文的**两种模式**指基座（默认 `cache=False`）和启用前缀缓存（`cache=True`）。`loo=True` 表示给每篇文档打分时从训练统计中扣除该篇。容差均以相应用例中的断言为准。
+下文的**两种模式**指基座（`cache=False`）和启用前缀缓存（`cache=True`）。如无特别说明，测试对比 `loo=-1`（完整训练统计）与 `loo=1`（完全覆盖），中间阈值的含义见[使用指南](../docs/guide.md#22-文档级留一评测)。
 
 边界用例分别检验以下不变量：
 
@@ -49,7 +49,7 @@ python3 -B tests/test_any_gram.py TestPerturbation.test_order1_closed_form_analy
 
 ### 2.1 下一词概率与逐词损失的一致性
 
-`ntp(prefix)` 返回下一词的完整概率向量。验证时将各候选词分别追加至同一前缀，比较 `bits(..., token_wise=True)` 返回的末词损失与对应概率的负对数。两条路径使用完整模型计数，打分时设 `loo=False`。
+`ntp(prefix)` 返回下一词的完整概率向量。验证时将各候选词分别追加至同一前缀，比较 `bits(..., token_wise=True)` 返回的末词损失与对应概率的负对数。两条路径使用完整模型计数，打分时设 `loo=-1`。
 
 ```python
 import numpy as np
@@ -61,7 +61,7 @@ with AnyGram().fit(docs, vocab_size=5) as lm:
     opts = dict(order='inf', cache=True)
     p = lm.ntp(prefix, **opts)
     batch = [prefix + [w] for w in range(lm.vocab_size)]
-    costs = lm.bits(batch, loo=False, token_wise=True, **opts)
+    costs = lm.bits(batch, loo=-1, token_wise=True, **opts)
     last = np.array([a[-1] for a in costs])
     assert abs(p.sum() - 1) <= 1e-13
     np.testing.assert_allclose(-np.log2(np.maximum(p, 1e-300)), last,
@@ -84,13 +84,15 @@ with AnyGram().fit(docs, vocab_size=5) as lm:
 语料中包含空文档、单词文档和 120 个相同 token 组成的文档。测试先检查 `base_params` 和 `cache_params` 的形状与有限性，再分两步验证：
 
 1. 组合两种模式、1、2、5 和无穷阶、两种 `loo` 取值。每组逐词代价之和与 `bits()` 总分的绝对差须小于 $`10^{-9}`$ 比特。
-2. 启用前缀缓存，按 `[1, 2, 4, 'inf', 2]` 查询，核对顺序、重复阶数和逐阶查询的结果。对最长 5 个词的文档批次，检查 `[5, 6, 64, 'inf', 6]` 只调用两次原生打分。用 `bits(docs, loo=True)` 核对 `train_bits()`；用总比特数除以总字节数核对两种 BPB，用每个 token 的平均比特数取 2 的幂核对无穷阶 `ppl()`。
+2. 启用前缀缓存，按 `[1, 2, 4, 'inf', 2]` 查询，核对顺序、重复阶数和逐阶查询的结果。对最长 5 个词的文档批次，检查 `[5, 6, 64, 'inf', 6]` 只调用两次原生打分。用 `bits(docs, loo=1)` 核对 `train_bits()`；用总比特数除以总字节数核对两种 BPB，用每个 token 的平均比特数取 2 的幂核对无穷阶 `ppl()`。
 
 若只有 BPB 不同，先核对分母是否为原文的总字节数。若只有训练集打分不同，先显式对齐 `loo`：`bits()` 默认关闭，`train_bits()` 默认开启。
 
+**重叠率阈值。** `test_numeric_loo_contract` 核对七个方法的默认值、非法输入与不同训练阈值的等价性。`test_overlap_coverage_and_ties` 按一阶词频直接复算重复副本、摘录、不连续匹配、并列与阈值边界。`test_excerpt_excludes_source_at_all_orders` 删除来源文档后重建索引并沿用原门控，对照两种索引位宽、两种缓存设置下的一阶、二阶、三阶和无穷阶逐词代价。
+
 **`test_unbounded_training_walk_and_refits`**
 
-在包含空篇、重复篇和长重复片段的语料上，开启前缀缓存，用 `bits(docs, loo=True, cache=True)` 核对拟合后及重载后的无穷阶训练总分。另对基座分别做一次拆分和一次合并，比较批量和逐条调用 `delta_bits(..., exact=True)` 的结果。
+在包含空篇、重复篇和长重复片段的语料上，开启前缀缓存，用 `bits(docs, loo=1, cache=True)` 核对拟合后及重载后的无穷阶训练总分。另对基座分别做一次拆分和一次合并，比较批量和逐条调用 `delta_bits(..., exact=True)` 的结果。
 
 **`test_finite_top_counts_across_orders_and_loo_bins`**
 
@@ -141,7 +143,7 @@ $$
 
 **`test_delta_bits_sign_and_refit_agreement`**
 
-对 80 篇合成文档应用 `[20] → [1, 2]`。在两种模式下，用另一份模型执行 `replace()`，求改写后与改写前的 `train_bits()` 之差。这个差值与 `delta_bits(..., exact=True)` 的绝对误差须在 $`10^{-8}`$ 比特以内。两条路径均使用无穷阶、`loo=True` 和单线程。
+对 80 篇合成文档应用 `[20] → [1, 2]`。在两种模式下，用另一份模型执行 `replace()`，求改写后与改写前的 `train_bits()` 之差。这个差值与 `delta_bits(..., exact=True)` 的绝对误差须在 $`10^{-8}`$ 比特以内。两条路径均使用无穷阶、`loo=1` 和单线程。
 
 随后换用一批 20 条拆分规则：
 
@@ -151,7 +153,7 @@ $$
 
 **`test_perturb_single_batch_and_shuffle`**
 
-单线程分别计算一批规则和其中的每一条，要求最大绝对差为 0。关闭缓存时用 6 条规则和 `loo=True`；开启缓存时再加 2 条右侧含源词的规则，并测试两种 `loo` 取值。两组分别查一阶和无穷阶。用 3 种排列重训后，增量最大绝对差须小于 $`10^{-12}`$ 比特。另以两篇合计 23 字节的文档检验双现状态：交换两篇文档或插入空文档，两种模式下的快速估计均须在同一容差内保持一致。
+单线程分别计算一批规则和其中的每一条，要求最大绝对差为 0。关闭缓存时用 6 条规则和 `loo=1`；开启缓存时再加 2 条右侧含源词的规则，并测试两种 `loo` 取值。两组分别查一阶和无穷阶。用 3 种排列重训后，增量最大绝对差须小于 $`10^{-12}`$ 比特。另以两篇合计 23 字节的文档检验双现状态：交换两篇文档或插入空文档，两种模式下的快速估计均须在同一容差内保持一致。
 
 **`test_frequent_row_thread_stability`**
 
@@ -159,7 +161,7 @@ $$
 
 **`test_sparse_dense_frequent_row_parity`**
 
-在词表大小为 4,096 的 500 篇 1,024 词文档中周期性植入高频词。取 12 条拆分规则作为稀疏批次（$`12\times 24\lt V`$），再追加 168 条规则形成稠密批次（$`180\times 24\ge V`$）。分别用 1 个和 4 个线程运行 `(loo, cache)` 为 `(True, False)`、`(True, True)` 和 `(False, True)` 的三组测试。比较前 12 条规则的稀疏与稠密结果、单线程与多线程结果，相对容差为 $`10^{-6}`$，绝对容差为 $`10^{-4}`$ 比特。
+在词表大小为 4,096 的 500 篇 1,024 词文档中周期性植入高频词。取 12 条拆分规则作为稀疏批次（$`12\times 24\lt V`$），再追加 168 条规则形成稠密批次（$`180\times 24\ge V`$）。分别用 1 个和 4 个线程运行 `(loo, cache)` 为 `(1, False)`、`(1, True)` 和 `(-1, True)` 的三组测试。比较前 12 条规则的稀疏与稠密结果、单线程与多线程结果，相对容差为 $`10^{-6}`$，绝对容差为 $`10^{-4}`$ 比特。
 
 **`test_rule_buffers_and_validation`**
 
@@ -200,7 +202,7 @@ $$
 `ANYGRAM2` 的文件头为 832 字节，格式版本为 `1`，参数模式标记为 `F408`。测试从偏移 832 逐条读取 24 字节的区段目录项，并核对偏移 15 处标志字节的第 4 位（`0x10`）与唯一可选区段 `0x80000200` 是否一致。
 
 - `fit()` 校准 408 个参数：84 个基座参数与 324 个缓存参数。默认保存包含缓存区段。对于只有篇首的查询（空篇或单词文档、`ntp([])`、`gen([], max_tokens=1)`），启用缓存与基座结果相同。
-- `save(path, cache=False)` 省略缓存区段。重载后执行基座查询再默认保存，文件仍只含基座。以 `cache=True` 查询 6、7 阶后再保存，文件恢复缓存区段，且 `train_bits()` 与 `bits(docs, loo=True)` 的差值四舍五入到小数点后 10 位为零。
+- `save(path, cache=False)` 省略缓存区段。重载后执行基座查询再默认保存，文件仍只含基座。以 `cache=True` 查询 6、7 阶后再保存，文件恢复缓存区段，且 `train_bits()` 与 `bits(docs, loo=1)` 的差值四舍五入到小数点后 10 位为零。
 - 对只有空篇和单词文档的语料，调用 `replace()` 增加篇长后，默认保存仍应包含缓存区段。
 
 **`test_save_load_roundtrip_and_no_compact_kwarg`**
@@ -213,7 +215,7 @@ $$
 
 直接读取文件头中的 84 个归一化门控，按计数档乘以 1、2、3 后与 `base_params` 逐项比较。缓存区段包含 324 个双精度数：前 313 个与基座合计 397 个，服务高阶模型；末尾 11 个供独立的一阶缓存使用。分别将两组缓存参数置为 0.25，验证只有对应阶数的打分发生变化。
 
-在词表大小为 220 的语料上，比较两种模式的 `train_bits()`、`bits(docs, loo=True)` 与逐词代价之和。重载后核对参数及前 8 篇文档的总分。合并一个实际出现的二元组后，检查缓存参数已重新校准、两种模式的总分有限且为正。
+在词表大小为 220 的语料上，比较两种模式的 `train_bits()`、`bits(docs, loo=1)` 与逐词代价之和。重载后核对参数及前 8 篇文档的总分。合并一个实际出现的二元组后，检查缓存参数已重新校准、两种模式的总分有限且为正。
 
 ### 4.2 文件异常与加载校验
 
@@ -279,11 +281,11 @@ $$
 
 **`test_bytepiece_trainer_callbacks`**
 
-模拟 BytePiece 1.0.1 训练器，通过 `ag_fit_trainer` 创建句柄，用 `ag_free(void*)` 释放。对一阶、三阶和无穷阶，组合两种 `loo` 取值和两种模式，检查以下约定：
+模拟 BytePiece 1.0.1 训练器，通过 `ag_fit_trainer` 创建句柄，用 `ag_free(void*)` 释放。对一阶、三阶和无穷阶，组合 `loo` 的四个取值（`-1`、`0`、`0.5`、`1`）和两种模式，检查以下约定：
 
 - `ag_score_ex` 的总分、逐词代价分别与 `train_bits()`、`bits(..., token_wise=True)` 对齐；`ag_score_delete_words_ex` 返回的左右收益之和等于 `-delta_bits()`，计数等于训练词频。候选中包含重复项和未出现的词。
 - `options=0` 使用基座，`options=1` 开启前缀缓存。直连接口 `ag_score_loo` 和 `ag_score_delete_words` 省去最后的 `options` 参数；返回值、逐词代价、左右收益和计数与相应扩展接口传入 `0` 时逐项相等。
-- 扩展接口拒绝 `0` 和 `1` 之外的选项，测试取 `-1`、`2`、`3`、`4` 和 `256`。两组接口都要拒绝负阶数、非二值 `loo` 和非法拆分偏移。
+- 扩展接口拒绝 `0` 和 `1` 之外的选项，测试取 `-1`、`2`、`3`、`4` 和 `256`。两组接口都要拒绝负阶数、非有限或大于 1 的 `loo` 和非法拆分偏移。
 
 **`test_c_abi_null_pointers_and_exports`**
 
@@ -304,7 +306,7 @@ int main() {
 
     auto score = [&] {
         double bits = 0;
-        assert(!ag_bits(model, ids, lengths, 2, 0, false, true, nullptr, &bits));
+        assert(!ag_bits(model, ids, lengths, 2, 0, -1.0, true, nullptr, &bits));
         assert(std::isfinite(bits));
     };
     std::thread worker(score);
@@ -313,7 +315,7 @@ int main() {
 
     const uint32_t rule[] = {2, 0, 1}, offsets[] = {0, 1, 3};
     double delta = 0;
-    assert(!ag_delta_bits(model, rule, offsets, 1, 1, true, false, true, &delta));
+    assert(!ag_delta_bits(model, rule, offsets, 1, 1, 1.0, false, true, &delta));
     assert(std::abs(delta + std::log2(20001.0 * 20003 / 9)) <= 1e-12);
     ag_free(model);
 }

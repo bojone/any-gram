@@ -20,8 +20,8 @@
 规则 $`r:u\to v`$ 的两侧都是非空 token 序列。在训练语料 $`D`$ 的每篇文档内，从左到右选择互不重叠的 $`u`$，将每个匹配替换为 $`v`$，得到 $`D_r`$。一次替换中写入的词不会再被本条规则展开。若有 $`m_r`$ 处匹配，token 总数改变 $`m_r(\vert v\vert-\vert u\vert)`$。
 
 ```text
-delta_bits(rules, order='inf', loo=True, cache=False, exact=False)
-delta_bpb(rules, byte_lens, order='inf', loo=True, cache=False, exact=False)
+delta_bits(rules, order='inf', loo=1, cache=False, exact=False)
+delta_bpb(rules, byte_lens, order='inf', loo=1, cache=False, exact=False)
 ```
 
 两个方法都按输入顺序返回每条规则的增量。每条规则都从同一份 $`D`$ 出发。要在模型中实施某条规则，用 `replace(u, v)`。右侧可引入新 ID，命中时词表会按需扩大。若要比较同一份原文的两种分词，需由调用者保证两侧解码出的字节相同。
@@ -43,7 +43,7 @@ $$
 - **复核（`exact=True`）**：除下一条的一阶特例外，对每条有效规则改写语料副本、重建索引，并从头重新校准模型（`fit_joint`），直接计算 $`\Delta_{\mathrm{refit}}`$。结果与对改写后语料重新 `fit()` 及调用 `replace()` 后重打分一致。
 - **一阶且关闭前缀缓存**：只需要词频、文档长度与词表大小。两种模式都走精确的一阶计数公式。
 
-`train_bits()` 和 `delta_bits()` 默认 `loo=True`，`bits(docs)` 默认 `loo=False`。核对两份语料时应保持评测设置相同，并为两份语料分别指定相应的词表大小。留一时按文档分别扣除一份副本。
+`train_bits()` 和 `delta_bits()` 默认 `loo=1`，`bits(docs)` 默认 `loo=-1`。微扰前后分别评测各自的训练语料，`[0, 1]` 内的阈值都扣除当前文档的一份副本，负数使用完整训练统计。核对时应保持评测设置相同，并为两份语料分别指定相应的词表大小。
 
 ### 1.3 跨文档计数变化示例
 
@@ -83,7 +83,7 @@ with AnyGram().fit(docs, 3) as lm, AnyGram().fit(edited, 3) as other:
 | `order=1, cache=True` | 非空语料上的拆分走 11 门控一阶缓存路径（`dispatch_unigram_cache_gains`），右侧可含源词。 |
 | `order=2` | 对词表内规则，若含分隔符的训练流长 $`\le 2^{25}`$，`BigramDeltaEngine` 共享原始二阶统计，精确计算固定门控下的增量，省去后缀数组构建。流更长时按下一行重建索引。 |
 | 有限阶 `order >= 3` | 对词表内规则，逐条改写语料，用 `build_index` 重建索引，复用原门控完整打分。 |
-| `order='inf'` | `PerturbTurboEngine<IdxT>` 在单次扫描中处理拆分、通用替换和混合批次。缓存生效时支持两种 `loo` 设置；否则要求 `loo=True`，且词表内拆分的右侧不能含源词。 |
+| `order='inf'` | `PerturbTurboEngine<IdxT>` 在单次扫描中处理拆分、通用替换和混合批次。缓存生效时支持两种 `loo` 设置；否则要求 `loo >= 0`，且词表内拆分的右侧不能含源词。 |
 | 其他情况 | 包括有限阶 `order >= 2` 引入新 ID 的规则，以及不满足一阶缓存或无穷阶快速路径条件的批次。逐条改写并重校准（`fit_joint`）。 |
 
 一阶和有限高阶路径均支持两种 `loo` 设置。`exact=True` 除一阶无缓存外，均逐条重校准。
@@ -205,7 +205,7 @@ from any_gram import AnyGram
 def last_cost(training_doc):
     query = [2, 3]
     with AnyGram().fit([query, training_doc], vocab_size=4) as lm:
-        return lm.bits([query], loo=True, token_wise=True)[0][-1]
+        return lm.bits([query], loo=1, token_wise=True)[0][-1]
 
 before = last_cost([1, 0, 1])
 after = last_cost([1, 3, 1, 1])
@@ -265,8 +265,8 @@ $$
 
 分母项只依赖长度统计，分子项只涉及 $`a_x\ne0`$ 的词。两种评测方式的计数来源如下：
 
-- **`loo=False`**：所有文档共用一个分布。把上式对文档求和，便可用全语料的 `total_tokens`、`root_occ` 和规则的非重叠命中总数直接求差。单词拆分只需查词频。多词左侧若没有相同的非空真前缀和真后缀，两次匹配不可能重叠，也能直接用索引中的出现次数。若可能重叠且出现多次，则按篇从左到右重数。例如 `[0, 0]` 在 `[0, 0, 0]` 中出现两次，但只能替换一次。
-- **`loo=True`**：每篇的训练折不同。程序按篇长和词在各篇中的频次分别建立直方图。对单词拆分，先按全局计数变化计算各直方图的贡献，再对源词与目标词共同出现的文档逐篇修正。对多词左侧，选取其中全局频次最低的词触发候选检查，核对各词在篇内的频次后，再从左到右统计非重叠匹配。每批最多处理 1,024 条多词规则，以限制临时记录的数量。固定词表的单词拆分有一个特例：训练折为空时，前后都是均匀分布，代价增加 $`sm\log_2 V`$。
+- **`loo < 0`**：所有文档共用一个分布。把上式对文档求和，便可用全语料的 `total_tokens`、`root_occ` 和规则的非重叠命中总数直接求差。单词拆分只需查词频。多词左侧若没有相同的非空真前缀和真后缀，两次匹配不可能重叠，也能直接用索引中的出现次数。若可能重叠且出现多次，则按篇从左到右重数。例如 `[0, 0]` 在 `[0, 0, 0]` 中出现两次，但只能替换一次。
+- **`loo >= 0`**：每篇的训练折不同。程序按篇长和词在各篇中的频次分别建立直方图。对单词拆分，先按全局计数变化计算各直方图的贡献，再对源词与目标词共同出现的文档逐篇修正。对多词左侧，选取其中全局频次最低的词触发候选检查，核对各词在篇内的频次后，再从左到右统计非重叠匹配。每批最多处理 1,024 条多词规则，以限制临时记录的数量。固定词表的单词拆分有一个特例：训练折为空时，前后都是均匀分布，代价增加 $`sm\log_2 V`$。
 
 **概率下界。** 一阶无缓存时，每个词的概率至少为 $`\varepsilon/(N+\varepsilon V)`$。在模型支持的语料与词表范围内，固定的 $`\varepsilon=10^{-4}`$ 使这个下界远高于逐词打分的截断值 $`10^{-300}`$。两种 `exact` 设置都使用上述计数公式。
 
@@ -631,7 +631,7 @@ docs = [[2, 1], [2, 3], [0, 1, 3], [0, 1, 0, 1]]
 rules = [([2], [0, 1]), ([3], [1, 0]), ([0, 1], [2])]
 with AnyGram().fit(docs) as lm:
     for cache in (False, True):
-        opts = dict(loo=True, cache=cache)
+        opts = dict(loo=1, cache=cache)
         fast = lm.delta_bits(rules, order='inf', **opts)
         fixed = lm.delta_bits(rules, order=2**31-1, **opts)
         refit = lm.delta_bits(rules, order='inf', exact=True, **opts)

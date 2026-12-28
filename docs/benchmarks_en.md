@@ -33,7 +33,7 @@ The three sizes share one held-out set. We checked whole documents for exact byt
 ### 1.2 Prediction settings and timing
 
 - **Base** uses the default `cache=False`. **Base + Cache** (**+ Cache** in tables) sets `cache=True`, updating local statistics from the prefix already read in the current document. Each document starts with an empty context. `∞` denotes `order='inf'`.
-- **BPB** measures prediction bits per byte; lower is better. Held-out scoring uses `loo=False`. With total prediction bits $`L_d`$ and original byte count $`B_d`$ for each domain, the combined score weights each domain by its bytes. Reductions use unrounded values relative to Base at the same training size and order.
+- **BPB** measures prediction bits per byte; lower is better. Held-out scoring uses `loo=-1`. With total prediction bits $`L_d`$ and original byte count $`B_d`$ for each domain, the combined score weights each domain by its bytes. Reductions use unrounded values relative to Base at the same training size and order.
 
 $$
 \mathrm{BPB}=\frac{\sum_d L_d}{\sum_d B_d}=\frac{\sum_d B_d\thinspace\mathrm{BPB}(d)}{\sum_d B_d},
@@ -143,7 +143,7 @@ The next table gives scoring time for the full set in milliseconds, with **Base 
 
 For each multi-byte token observed in training, we excluded the token itself and used dynamic programming to find the decomposition with the highest sum of BytePiece scores over the remaining vocabulary. Each source token has one rule that preserves its original bytes. `K` counts rules. For 300M we also drew 60 rules without replacement from the full list sorted by source ID, using `np.random.default_rng(42)`.
 
-Each batch and setting starts in a fresh process that loads the default file. Timing covers one call to `delta_bits(rules, order='inf', loo=True, exact=False, cache=...)`. Memory columns report the process high-water mark `VmHWM` through the end of the call. Each rule applies independently to the same original corpus.
+Each batch and setting starts in a fresh process that loads the default file. Timing covers one call to `delta_bits(rules, order='inf', loo=1, exact=False, cache=...)`. Memory columns report the process high-water mark `VmHWM` through the end of the call. Each rule applies independently to the same original corpus.
 
 | Training set | K | Base (s) | + Cache (s) | Base (MiB) | + Cache (MiB) |
 | :--- | ---: | ---: | ---: | ---: | ---: |
@@ -264,7 +264,7 @@ def bench(train, test, n_bytes, vocab, rules, prefix, threads=2):
                 expected[cache] = curve[-1]
                 print(cache, 'BPB:', curve.round(6))
                 t = perf_counter()
-                deltas = lm.delta_bits(rules, loo=True, cache=cache)
+                deltas = lm.delta_bits(rules, loo=1, cache=cache)
                 print('delta_bits (s), rules:', perf_counter() - t, len(deltas))
 
         for verify in (False, True):

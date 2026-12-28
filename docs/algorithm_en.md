@@ -9,7 +9,7 @@ any-gram 0.2.0 estimates next-token probabilities with interpolated Modified Kne
 | Sections | Topics |
 | :--- | :--- |
 | [1. Interpolated backoff](#1-any-order-interpolated-backoff) · [2. Gated model & calibration](#2-hierarchical-gated-model-and-one-pass-stationary-calibration) | Conditional probabilities, interpolation, 408 gates, and the projected fixed-point step |
-| [3. Suffix index](#3-linear-space-index--telescoping-interval-jumps) · [4. Queries](#4-multi-order-queries-complexity-and-ntp--gen) · [5. Exclusion](#5-document-level-leave-one-out-lootrue) | State compression, multi-order queries, and document exclusion |
+| [3. Suffix index](#3-linear-space-index--telescoping-interval-jumps) · [4. Queries](#4-multi-order-queries-complexity-and-ntp--gen) · [5. Exclusion](#5-document-level-leave-one-out) | State compression, multi-order queries, and document exclusion |
 | [6. Prefix cache](#6-document-prefix-cache-cache) · [7. Checks and references](#7-verification-protocol--references) | Within-document frequencies, suffix matches, and numerical verification |
 
 ## 1. Any-order interpolated backoff
@@ -626,7 +626,7 @@ All candidates share the $`A_j`$. Compute them from long contexts to short, writ
 
 `gen()` advances the cursor and optional prefix cache within a single call. After computing the next probability vector, temperature $`\tau=0`$ selects the smallest ID among the maximizers. Positive temperatures sample in proportion to $`P(w)^{1/\tau}`$. `seed` initializes the random number sequence.
 
-## 5. Document-level leave-one-out (`loo=True`)
+## 5. Document-level leave-one-out
 
 Document-level leave-one-out scoring fixes the calibrated parameters and vocabulary and excludes the contribution of the document being scored. For example, `Zhou` occurs only in document 4. Excluding this document removes the count of `Zhou sits` when predicting `sits`.
 
@@ -704,18 +704,28 @@ with AnyGram().fit(docs) as lm:
     eps = 1e-4
     q = (1 - eps) / 12 + eps / 11
     p = (1 - d1 + (d1 + d3) * q) / 4
-    costs = lm.bits([docs[3]], order=2, loo=True, token_wise=True)[0]
+    costs = lm.bits([docs[3]], order=2, loo=1, token_wise=True)[0]
     assert np.isclose(-np.log2(p), costs[-1])
     print(f'{p:.6f}  {costs[-1]:.6f}')  # 0.160992  2.634941
 ```
 
-**Document starts and duplicates.** Once a prefix of $`e`$ uniquely identifies a training document by its beginning, every longer prefix does too. `leaf_from` records the last index of the first such prefix. If none exists, the boundary can be treated as the document length. A duplicate or a longer document starting with all of $`e`$ can supply the same start-of-document neighbor. `loo=True` excludes one copy for a whole-document match. Identifying that match also requires checking the end boundary.
+**Document starts and duplicates.** Once a prefix of $`e`$ uniquely identifies a training document by its beginning, every longer prefix does too. `leaf_from` records the last index of the first such prefix. If none exists, the boundary can be treated as the document length. A duplicate or a longer document starting with all of $`e`$ can supply the same start-of-document neighbor. `loo=1` excludes one copy for a whole-document match. Identifying that match also requires checking the end boundary.
+
+### 5.4 Overlap thresholds for external documents
+
+Let $`q`$ be a nonempty query of length $`L`$. For $`0\le \tau=\mathrm{loo}\le 1`$, an exact whole-document match takes priority. Otherwise, at each position $`i`$ (numbered from 1), find the longest suffix of the query prefix that occurs in training. If it occurs only once, its training position identifies a source document $`e_i`$. Write $`\ell_i`$ for the suffix length. All shorter unique matches ending at this position are contained in this span and have the same source. If the longest match occurs more than once, no shorter match ending here can be unique.
+
+$$
+r(q,e)=\frac{1}{L}\left\lvert\bigcup_{i:e_i=e}[i-\ell_i+1,i]\right\rvert.
+$$
+
+Intervals contain integer query positions. Select the earliest training document maximizing $`r(q,e)`$. Exclude it only when the maximum is positive and at least $`\tau`$. Exclusion removes the entire source document using §5.1–5.3, while prediction still follows $`q`$. In particular, at `loo=1`, spans from one source must cover all query positions. The spans can come from separate locations in that source.
 
 ## 6. Document-prefix cache (`cache`)
 
 The document prefix cache (`cache=True`) adjusts the global prediction using word frequencies and sequences observed earlier in the current document. For the prefix `reads books reads`, the longest suffix matching the training corpus is `reads`. The cache also records one occurrence of `reads books` in this document.
 
-**Predict, then update.** When predicting $`w_i`$, the cache contains only $`w_{0:i}`$ from the current document. Use the global distribution for the first token, update the counts after every observation, and reset at the next document. With `loo=True`, one copy of the document is excluded from the training statistics. Tokens already read in this document remain available.
+**Predict, then update.** When predicting $`w_i`$, the cache contains only $`w_{0:i}`$ from the current document. Use the global distribution for the first token, update the counts after every observation, and reset at the next document. Excluding a training document affects global counts only. Tokens already read in the query remain available.
 
 ![The base model processes matching suffixes. The prefix cache then adjusts predictions using local frequencies and suffix matches.](assets/prefix_cache_flow_en.svg)
 
@@ -882,7 +892,7 @@ The examples in §§2, 5, and 6 reconstruct predictions for the base model, docu
 | Full implicit span | `test_implicit_tail_full_length_and_geometric_credit` checks geometric-tail attributions, the `ntp` probability ratio, and the token cost difference for a 128-token context. |
 | One-pass calibration and cache reconstruction | `test_joint_training_and_optional_cache` uses `save(path, cache=False)` to write an `ANYGRAM2` file without the cache parameter section. It checks that `train_bits()` agrees with leave-one-out scoring when cache parameters are rebuilt on demand after loading. |
 | Independent `order=1` cache gates and fast perturbation | `test_order1_independent_cache_and_fast_perturb` verifies the 11 independent `order=1` cache gates and their analytical perturbation path. |
-| Consistency of leave-one-out scores | `test_cache_section_and_recalibration` compares `train_bits()`, `bits(docs, loo=True)`, and the sum of per-token costs with caching on and off. It also checks parameters and scores across a save/load cycle. |
+| Consistency of leave-one-out scores | `test_cache_section_and_recalibration` compares `train_bits()`, `bits(docs, loo=1)`, and the sum of per-token costs with caching on and off. It also checks parameters and scores across a save/load cycle. |
 
 These checks compare different paths through the same model. Editing the corpus and recalibrating introduces a different comparison; see [Perturbation](perturbation_en.md) and [Testing](../tests/README_en.md).
 

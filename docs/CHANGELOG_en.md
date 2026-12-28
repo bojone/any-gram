@@ -9,7 +9,7 @@
 ### Upgrading from 0.1.3
 
 - **Scoring and generation.** Use `bits(docs)` for total bits and `bits(docs, token_wise=True)` for per-token costs grouped by document. `train_bits()` and `train_bpb()` score the stored training corpus directly. `ntp()` returns the next-token distribution and `gen()` generates a continuation. Methods that accept multiple orders evaluate each distinct order once and return results in input order. See the [API reference](guide_en.md#7-api-reference).
-- **Leave-one-out scoring.** `loo` changes from an overlap threshold to a Boolean switch. `loo=True` excludes one copy of an exact whole-document match while keeping the gates fixed. Leave-one-out scoring defaults to off for external documents and on for training-set scoring and replacement perturbation.
+- **Leave-one-out scoring.** `loo` is a numeric overlap threshold. External scoring defaults to `-1` (full counts). Training scores and replacement perturbations default to `1` (exclude one copy of each training document). External queries can also exclude a training document by unique-span coverage at any order. See the [guide](guide_en.md#22-document-level-leave-one-out-scoring).
 - **Model files.** `load()` reads `ANYGRAM2`. Run `python tools/convert_v1.py old.agm new.agm` to refit and save a model from the token stream in an `ANYGRAM1` file. Legacy unigram-only files store only frequencies and require refitting from the original corpus.
 
 ### Model and calibration
