@@ -7,7 +7,6 @@ import math
 import os
 from pathlib import Path
 import secrets
-import tempfile
 import threading
 import weakref
 
@@ -57,10 +56,6 @@ def _int_arg(value, name, lo=None, hi=None):
     if (lo is not None and v < lo) or (hi is not None and v > hi):
         raise ValueError(f'{name} must be in [{lo}, {hi}], got {v}')
     return v
-
-
-def _positive(value, name, maximum):
-    return _int_arg(value, name, 1, maximum)
 
 
 def _is_order_seq(order):
@@ -194,18 +189,13 @@ def _pack(docs):
 
 
 def _prefix(values, vocab):
-    if isinstance(values, (str, bytes)):
-        raise ValueError('expected a flat 1D sequence of token ids')
     if not isinstance(values, (list, tuple, np.ndarray, range)) and isinstance(values, Iterable):
         values = list(values)
     return _ids(values, vocab, _UINT32_MAX)
 
 
 def _rule(old, new, vocab):
-    a, b = _ids(old, vocab, _UINT32_MAX), _ids(new, MAX_VOCAB, _UINT32_MAX)
-    if not len(a) or not len(b):
-        raise ValueError('both sides must be nonempty')
-    return a, b
+    return _ids(old, vocab, _UINT32_MAX), _ids(new, MAX_VOCAB, _UINT32_MAX)
 
 
 def _pack_rules(rules, vocab):
@@ -237,8 +227,6 @@ def _pack_rules(rules, vocab):
 
 
 def _total_bytes(byte_lens, n_tokens):
-    if isinstance(byte_lens, (bool, np.bool_)):
-        raise ValueError('invalid original byte count')
     if isinstance(byte_lens, np.ndarray):
         raw = byte_lens
     elif isinstance(byte_lens, Iterable) and not isinstance(byte_lens, (str, bytes)):
@@ -275,7 +263,7 @@ class AnyGram:
     """
 
     def __init__(self, n_threads=1):
-        self.n_threads = _positive(n_threads, 'n_threads', _UINT32_MAX)
+        self.n_threads = _int_arg(n_threads, 'n_threads', 1, _UINT32_MAX)
         self._lock = threading.RLock()
         self._lib = _verified_library()
         self._handle = None
@@ -301,7 +289,7 @@ class AnyGram:
         ``docs`` may be an iterable of 1D integer sequences or a 2-tuple
         ``(flat, lens)`` of 1D NumPy arrays representing pre-packed documents.
         """
-        v = None if vocab_size is None else _positive(vocab_size, 'vocab_size', MAX_VOCAB)
+        v = None if vocab_size is None else _int_arg(vocab_size, 'vocab_size', 1, MAX_VOCAB)
         x, lengths = _pack(docs)
         required = int(x.max()) + 1 if x.size else 0
         if v is None:
@@ -353,15 +341,12 @@ class AnyGram:
             self._require_model()
             dst = Path(path)
             dst.parent.mkdir(parents=True, exist_ok=True)
-            with tempfile.TemporaryDirectory(dir=dst.parent) as folder:
-                tmp = Path(folder) / 'model.agm'
-                self._lib.ag_save(self._handle, os.fsencode(tmp))
-                tmp.replace(dst)
+            self._lib.ag_save(self._handle, os.fsencode(dst))
 
     @classmethod
     def load(cls, path, n_threads=1, *, verify=False):
         """Zero-copy mmap-load a saved ANYGRAM2 model (``verify=True`` checks xxHash64)."""
-        nt = _positive(n_threads, 'n_threads', _UINT32_MAX)
+        nt = _int_arg(n_threads, 'n_threads', 1, _UINT32_MAX)
         verify_flag = _bool_flag(verify, 'verify')
         lib = _verified_library()
         handle = Handle()

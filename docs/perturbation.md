@@ -77,8 +77,8 @@ with AnyGram().fit(docs, 3) as lm, AnyGram().fit(edited, 3) as other:
 
 先合并重复规则。左右两侧相同或没有命中的规则返回 0，不参与分派。记 $`p=|u|, q=|v|`$。无穷阶快速路径支持 $`1\le p,q\le 256`$，内部按规则分为两支：
 
-- **词表内拆分**（下文简称拆分）：$`p=1, q\ge 2`$，右侧所有 ID 均小于 $`V`$。
-- **通用替换**：其余规则，包括合并、等长替换、多词换多词，以及右侧引入新 ID 的拆分。
+- **词表内拆分**（下文简称拆分）：$`p=1, q\ge 2`$，右侧所有 ID 均小于 $`V`$ 且不含源词。
+- **通用替换**：其余规则，包括合并、等长替换、多词换多词、右侧引入新 ID 的拆分，以及右侧含源词的词表内拆分。
 
 两支可混批。无穷阶快速路径和一阶缓存快速路径要求整批有效规则都符合各自条件；二阶及以上有限阶按规则是否引入新 ID 分流。
 
@@ -88,14 +88,14 @@ with AnyGram().fit(docs, 3) as lm, AnyGram().fit(edited, 3) as other:
 | `order=1, cache=True` | 非空语料上的拆分走 11 门控一阶缓存路径（`dispatch_unigram_cache_gains`），右侧可含源词。 |
 | `order=2` | 对词表内规则，若含分隔符的训练流长 $`\le 2^{25}`$，`BigramDeltaEngine` 共享原始二阶统计，精确计算固定门控下的增量，省去后缀数组构建。流更长时按下一行重建索引。 |
 | 有限阶 `order >= 3` | 对词表内规则，逐条改写语料，用 `build_index` 重建索引，复用原门控完整打分。 |
-| `order='inf'` | `PerturbTurboEngine<IdxT>` 为整批共享一次原语料打分。缓存生效时支持 `loo < 0` 和 `loo >= 0`；否则要求 `loo >= 0`，且词表内拆分的右侧不能含源词。对触发 §4.4 重叠检查的拆分，单独重建索引并用原门控完整打分。 |
+| `order='inf'` | `PerturbTurboEngine<IdxT>` 为整批共享一次原语料打分。缓存生效时支持 `loo < 0` 和 `loo >= 0`；否则要求 `loo >= 0`。对触发 §4.4 重叠检查的拆分，单独重建索引并用原门控完整打分。 |
 | 其他情况 | 包括有限阶 `order >= 2` 引入新 ID 的规则，以及不满足一阶缓存或无穷阶快速路径条件的批次。逐条改写并重校准（`fit_joint`）。 |
 
 有限阶支持 `loo < 0` 和 `loo >= 0`。`exact=True` 除一阶无缓存外，均逐条重校准。无穷阶共享打分之前，若源串可与自身重叠且出现多次，程序会为该规则额外逐篇统计非重叠命中数（§4.2）。
 
 无穷阶分派中，`cache=True` 且至少一篇**原文档**含两个或更多词时，缓存才生效。若原文档都至多含一词，快速路径对展开后的块也省略缓存；完整重打分会按改写后的篇长重新判断。快速路径要求语料非空，含分隔符的训练流长度至少为 4。`can_run_turbo` 检查文档数、最长篇长、索引编号、规则规模和局部计数的容量：32 位和 64 位索引分别要求每个词的频次小于 $`2^{30}`$ 和 $`2^{31}`$。超出范围时整批转为逐条重校准。
 
-**规则独立作用，近似方法由批次决定。** 无穷阶下，若 `cache=False`，加入一条右侧含源词的词表内拆分，就会使整批转为逐条重校准：
+**规则独立作用，同批共享一次原语料打分。** 右侧含源词的词表内拆分走通用替换分支，与普通拆分混批时不会改变其他规则的结果：
 
 ```python
 import numpy as np
@@ -107,12 +107,11 @@ docs = [[2, 1], [2, 3], [0, 1, 3], [0, 1, 0, 1]]
 with AnyGram().fit(docs) as lm:
     single = lm.delta_bits([split])[0]
     mixed = lm.delta_bits([split, self_split])
-    refit = lm.delta_bits([split, self_split], exact=True)
-    np.testing.assert_allclose(mixed, refit, atol=1e-10, rtol=0)
+    np.testing.assert_allclose(mixed[0], single, atol=1e-12, rtol=0)
     print(f'{single:.4f}  {mixed[0]:.4f}')
 ```
 
-两项结果对应同一条拆分规则。批量初筛时，按计算路径对候选规则分组可避免整批回退。逐条复核使用 `exact=True`。
+两项结果对应同一条拆分规则。只有规则长度超过 256 或超出 `can_run_turbo` 容量时，整批才转为逐条重校准。逐条复核使用 `exact=True`。
 
 ## 2. 损失增量分解
 
@@ -604,9 +603,9 @@ $$
 | 拆分块与右端桥 | `[6.5]`、`[6.8]` | `del_bridge_layer`、`del_score_step`、`del_score_restored` |
 | 通用替换的命中块与右端重放 | `[6.4]`、`[6.8]` | `GenIndex`、`GenDoc`、`gen_fold`、`gen_score_match`、`gen_score_right` |
 | 通用替换的篇内历史与带符号修正 | `[4b]`、`[6.9]` | `GenMatchHistory`、`cache_replace_step`、`cache_hit_gain_corr` |
-| 候选准备、文档扫描与线程汇总 | `[6.6]`、`[6.8]` | `LooCtx`、`prepare_candidates`、`scan_corpus`、`scan_corpus_local` |
+| 候选准备、文档扫描与线程汇总 | `[6.6]`、`[6.8]` | `LooCtx`、`prepare_candidates`、`scan_corpus`、`scan_corpus_impl` |
 | 缓存的查询、重放和命中修正 | `[4b]` | `cache_uni_step`、`cache_query_only`、`cache_replace_step`、`cache_right_step`、`cache_hit_gain_corr` |
-| 缓存路径的区间求和 | `[6.7]`、`[6.9]` | `ActiveByToken`、`CacheSplits::Cand::close_interval`、`scan_corpus_cache` |
+| 缓存路径的区间求和 | `[6.7]`、`[6.9]` | `ActiveByToken`、`CacheSplits::Cand::close_interval`、`scan_corpus_impl` |
 | 全局计数变化与损失结算 | `[6.7]` | `accumulate_global_adjoint`、`finalize_gains` |
 
 ### 6.3 验证用例与判据
@@ -619,7 +618,7 @@ $$
 | 重复文档与部分匹配 | 训练集有相同副本时只扣一份，核对仍然存在的词对。外部查询未整篇命中时，按[原理 §5.4](algorithm.md) 核对覆盖率达到阈值及略低于阈值两种情况。 |
 | 两行有多个共享后继 | 用 §4.3 的两行例子检查折扣和与总概率。 |
 | 行总数刚好跨档 | 在 4 和 5、32 和 33、256 和 257 之间变化时，按新总数选折扣。 |
-| 源词本身也在拆分右侧 | 检查一次改写只展开原匹配；按 §1.4 核对是否走快速路径或触发重校准。 |
+| 源词本身也在拆分右侧 | 检查一次改写只展开原匹配；按 §1.4 走通用替换快速路径，并核对单条与混批结果一致。 |
 | 两个源词紧邻 | 前一个窗口在后一个源词之前结束，后一个拆分的前词改为前块末词。 |
 | 子词在原文首次出现 | 用 §5.4 的位置 3 和 5 检查，词种数差应在该位置打分后更新。 |
 | 多条规则共用一个子词 | 按每条规则的重数和源词出现次数分别计算 $`\Delta c`$。 |

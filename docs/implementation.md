@@ -64,7 +64,7 @@ with TemporaryDirectory() as folder:
 | `[3]` | 84 参数 4 分档折扣索引与基座辅助函数：`Discounts` |
 | `[4]` | 在线文档前缀缓存：`PatriciaTrie`、`TrieCursor` 及 Turbo 微扰桥接辅助结构 |
 | `[4b]` | `namespace gated`：408 个门控的参数布局、`kSchemaTag`、通用 16 位先验 `kInitU16`、`eval_token`、`eval_ord1_cache` 与投影不动点更新 `update` |
-| `[5]` | `ModelBase` 与 `CompactModel<IdxT>`：`[5.1]` 紧凑布局、`[5.2]` `EdgeAccel`、`[5.3]` 节点与边访问器、`[5.4]` `ExclTable`/`Cursor`、`[5.5]` LOO 遍历与 `raw_buckets`、`[5.6]` 打分辅助函数、`[5.7]` 采样与前缀游标、`[5.8]` 门控校准与打分、`[5.9]` 预测与生成、`[5.10]` 语料改写、存取与热冷重排、`[5.11]` `build_model` |
+| `[5]` | `ModelBase` 与 `CompactModel<IdxT>`：`[5.1]` 紧凑布局、`[5.2]` 一阶反向位图、`[5.3]` 节点与边访问器、`[5.4]` `ExclTable`/`Cursor`、`[5.5]` LOO 遍历与 `raw_buckets`、`[5.6]` 打分辅助函数、`[5.7]` 采样与前缀游标、`[5.8]` 门控校准与打分、`[5.9]` 预测与生成、`[5.10]` 语料改写、存取与热冷重排、`[5.11]` `build_model` |
 | `[6]` | 批量微扰：`[6.1]` `Unigram`、行与边的累加槽、`TaggedSink`、`FastWriteCache`；`[6.2]` 至 `[6.7]` `PerturbTurboBase<IdxT>` 的共享状态、查边、桥接与全局结算；`[6.8]` `PerturbTurboEngine<IdxT>` 的逐词计算与局部扫描；`[6.9]` 缓存扫描、`BigramDeltaEngine`、`dispatch_unigram_cache_gains` 与 `AG_PART` 显式实例化切分 |
 | `[7]` | `Session` 状态机（`std::variant<FittedState, PendingWords>`）、`build_index`、`load_model_dispatch`、拟合流程与 `extern "C"` 接口 |
 
@@ -276,12 +276,11 @@ $$
 
 除关闭前缀缓存的一阶计数公式外，当 `exact=True` 或没有可用的快速路径时，引擎对每条规则改写语料副本、完整重建索引并从通用 16 位先验重校准。线程池只在一层分配工作：若并发规则数较少且单次重建语料足够大，则串行处理各条规则、把整个线程池交给每次重建；否则将不同规则分给不同线程并行处理。
 
-对于无穷阶批量拆分，许多规则会查同一条边、经过相同的回退路径，或向同一统计量写入贡献。下面四个结构分别减少这些重复工作：
+对于无穷阶批量拆分，许多规则会查同一条边、经过相同的回退路径，或向同一统计量写入贡献。下面三个结构分别减少这些重复工作：
 
 | 加速器 | 所在区段 | 作用机制 |
 | :--- | :--- | :--- |
-| `EdgeAccel` | `[5.2]` | 高频一阶转移可直接查表，位图可排除部分未命中；高出度行按桶缩小二分查找范围。 |
-| `FastTransCache` | `[6.1]` | 每线程 32,768 个直映槽，按 `(v, tok)` 复用目标状态、长度和续接计数；`batch_trans_ftc` 为批量查找预取数据。 |
+| `EdgeAccel` | `[5.2]` | 记录一阶行的非 SEP 边区间，并为高频后继维护前驱位图，在查找前排除大部分未命中。 |
 | `BridgeBank`、`BridgeMemo` | `[6.4]` | 多线程共享常用的回退桥接结果；线程私有的备忘表减少重复求交。 |
 | `FastWriteCache` + `TaggedSink` | `[6.1]` | 先在线程内按双精度合并写入（默认 8,192 槽、每批 256 项），再分条带上锁经 `TaggedSink` 刷入低频紧缩槽或高频 FP64 热表。 |
 

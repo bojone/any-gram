@@ -77,8 +77,8 @@ Together the documents save about 25.405788 bits. The unedited second document a
 
 First deduplicate the rules. Identity rules and rules with no matches return zero and are ignored when selecting the path. Write $`p=|u|, q=|v|`$. The unbounded fast path supports $`1\le p,q\le 256`$ and assigns each rule to one of two branches:
 
-- **In-vocabulary split** (split for short): $`p=1, q\ge 2`$ and every destination ID is below $`V`$.
-- **General replacement**: all other rules, including merges, equal-length edits, many-to-many substitutions, and splits introducing new IDs.
+- **In-vocabulary split** (split for short): $`p=1, q\ge 2`$, every destination ID is below $`V`$, and the source token does not appear on the right side.
+- **General replacement**: all other rules, including merges, equal-length edits, many-to-many substitutions, splits introducing new IDs, and in-vocabulary splits whose right side contains the source.
 
 Both branches can run in one batch. The unbounded and unigram-cache fast paths each require every effective rule in the batch to qualify. Finite orders $`\ge 2`$ partition rules by whether they introduce new IDs.
 
@@ -88,14 +88,14 @@ Both branches can run in one batch. The unbounded and unigram-cache fast paths e
 | `order=1, cache=True` | Splits on a nonempty corpus use the 11-gate unigram cache (`dispatch_unigram_cache_gains`). The right side may include the source. |
 | `order=2` | For in-vocabulary rules and a stream of length $`\le 2^{25}`$ including separators, `BigramDeltaEngine` shares the original bigram statistics to compute exact fixed-gate deltas without building a suffix array. Longer streams use the index rebuild in the next row. |
 | Finite `order >= 3` | For each in-vocabulary rule, rewrite the corpus, rebuild the index with `build_index`, and rescore in full with the original gates. |
-| `order='inf'` | `PerturbTurboEngine<IdxT>` shares one scoring pass across the batch. An active cache supports both negative and nonnegative `loo`. Otherwise `loo >= 0` is required and in-vocabulary splits must exclude the source from the right side. Splits flagged by the overlap check in §4.4 receive a separate index rebuild and a full scoring pass at the original gates. |
+| `order='inf'` | `PerturbTurboEngine<IdxT>` shares one scoring pass across the batch. An active cache supports both negative and nonnegative `loo`; otherwise `loo >= 0` is required. Splits flagged by the overlap check in §4.4 receive a separate index rebuild and a full scoring pass at the original gates. |
 | Other cases | Rewrite and recalibrate per rule (`fit_joint`). This includes new IDs at finite `order >= 2` and batches ineligible for the unigram-cache or unbounded-order fast path. |
 
 All finite orders support both `loo < 0` and `loo >= 0`. With `exact=True`, every case except uncached unigrams uses per-rule recalibration. Before the shared unbounded scoring pass, each rule whose source can overlap itself and occurs more than once requires an extra pass to count non-overlapping matches by document (§4.2).
 
 For unbounded-order dispatch the cache is active when `cache=True` and at least one **original** document contains two or more tokens. If every original document has at most one token, the fast path omits the cache even for an expanded block. Full rescoring checks the edited lengths again. The fast path requires a nonempty corpus with at least four symbols including separators. `can_run_turbo` checks the document count, maximum document length, index ranges, batch dimensions, and local counts: each token frequency must be below $`2^{30}`$ for a 32-bit index or $`2^{31}`$ for a 64-bit index. Exceeding a limit sends the batch to per-rule recalibration.
 
-**Each edit is independent, but the batch selects the approximation.** At `cache=False`, adding one in-vocabulary split whose right side contains the source token sends the entire unbounded batch to per-rule recalibration:
+**Each edit is independent, and the batch shares one scoring pass.** An in-vocabulary split whose right side contains the source uses the general replacement branch; mixing it with an ordinary split does not change the other rule's result:
 
 ```python
 import numpy as np
@@ -107,12 +107,11 @@ docs = [[2, 1], [2, 3], [0, 1, 3], [0, 1, 0, 1]]
 with AnyGram().fit(docs) as lm:
     single = lm.delta_bits([split])[0]
     mixed = lm.delta_bits([split, self_split])
-    refit = lm.delta_bits([split, self_split], exact=True)
-    np.testing.assert_allclose(mixed, refit, atol=1e-10, rtol=0)
+    np.testing.assert_allclose(mixed[0], single, atol=1e-12, rtol=0)
     print(f'{single:.4f}  {mixed[0]:.4f}')
 ```
 
-Both results refer to the same split. Grouping candidates by evaluation path avoids fallback for an entire batch during screening. Per-rule verification uses `exact=True`.
+Both results refer to the same split. The batch falls back to per-rule recalibration only when a side exceeds 256 tokens or a `can_run_turbo` capacity limit is exceeded. Per-rule verification uses `exact=True`.
 
 ## 2. Decomposition of the change in loss
 
@@ -604,9 +603,9 @@ Batch evaluation starts at `Session::delta_bits` in [`_core.cpp`](../any_gram/_c
 | Split blocks and right bridges | `[6.5]`, `[6.8]` | `del_bridge_layer`, `del_score_step`, `del_score_restored` |
 | General replacements: matched blocks and right replay | `[6.4]`, `[6.8]` | `GenIndex`, `GenDoc`, `gen_fold`, `gen_score_match`, `gen_score_right` |
 | General replacements: prefix history and signed corrections | `[4b]`, `[6.9]` | `GenMatchHistory`, `cache_replace_step`, `cache_hit_gain_corr` |
-| Candidate preparation, document scan, and worker reduction | `[6.6]`, `[6.8]` | `LooCtx`, `prepare_candidates`, `scan_corpus`, `scan_corpus_local` |
+| Candidate preparation, document scan, and worker reduction | `[6.6]`, `[6.8]` | `LooCtx`, `prepare_candidates`, `scan_corpus`, `scan_corpus_impl` |
 | Cache query, replay, and hit correction | `[4b]` | `cache_uni_step`, `cache_query_only`, `cache_replace_step`, `cache_right_step`, `cache_hit_gain_corr` |
-| Interval sums on the cache path | `[6.7]`, `[6.9]` | `ActiveByToken`, `CacheSplits::Cand::close_interval`, `scan_corpus_cache` |
+| Interval sums on the cache path | `[6.7]`, `[6.9]` | `ActiveByToken`, `CacheSplits::Cand::close_interval`, `scan_corpus_impl` |
 | Global count effects and loss aggregation | `[6.7]` | `accumulate_global_adjoint`, `finalize_gains` |
 
 ### 6.3 Validation cases and criteria
@@ -619,7 +618,7 @@ The following cases isolate individual calculations on small corpora. The [test 
 | Duplicates and partial matches | Check which pairs survive removal of one duplicate. For an external query without a whole-document match, test coverage at and just below the threshold in [Algorithm §5.4](algorithm_en.md). |
 | Rows sharing multiple successors | Check the discount sum and total probability in the example of §4.3. |
 | Row totals crossing a boundary | Recompute the discount bin when moving between 4 and 5, 32 and 33, or 256 and 257. |
-| Source appears in its own expansion | Expand original matches only once. Use §1.4 to check whether the batch stays on a fast path or triggers recalibration. |
+| Source appears in its own expansion | Expand original matches only once. Per §1.4 it uses the general replacement fast path, and single and mixed-batch results must agree. |
 | Adjacent sources | The first window stops before the next source. The second split now follows the last piece of the first. |
 | First original occurrence of a piece | At positions 3 and 5 of §5.4 the type change updates after scoring the position. |
 | Several rules share one piece | Compute $`\Delta c`$ using each rule's multiplicity and source count separately. |

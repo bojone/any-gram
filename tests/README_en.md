@@ -164,7 +164,7 @@ Next use a batch of 20 splits:
 
 **`test_perturb_single_batch_and_shuffle`**
 
-Compare a batch against separate calls for each rule on one thread. The maximum absolute difference must be zero. With caching off, use six rules and `loo=1`. With caching on, add two splits containing the source on the right and test both `loo` values. Both groups test orders one and infinity. Refitting on three document permutations must change deltas by less than $`10^{-12}`$ bits. A separate case uses two documents totaling 23 bytes to exercise two-occurrence states. Reversing the documents or inserting empty ones must preserve the fast estimates within the same tolerance in both modes.
+Compare a batch against separate calls for each rule on one thread. The maximum absolute difference must be zero. Use eight rules (including two splits containing the source on the right), testing `loo=1` with caching off and both `loo` values with caching on, at orders one and infinity. Refitting on three document permutations must change deltas by less than $`10^{-12}`$ bits. A separate case uses two documents totaling 23 bytes to exercise two-occurrence states. Reversing the documents or inserting empty ones must preserve the fast estimates within the same tolerance in both modes.
 
 **`test_frequent_row_thread_stability`**
 
@@ -188,7 +188,7 @@ A generator reuses the same pair of arrays for successive rules. Compare its res
 
 **`test_delta_bits_self_containing_dup_and_long_rules`**
 
-Test the unbounded base. A source token on the right or a batch containing a 260-token right side makes the default call fall back to recalibration. The maximum absolute difference from `exact=True` must be below $`10^{-10}`$ bits. For splits into two identical tokens, correlation between fast estimates and recalibration must exceed 0.90. The batch with a 64-token right side is checked for finite values only. See the [dispatch table](../docs/perturbation_en.md#14-evaluation-paths-for-rule-batches).
+Test the unbounded base. Splits whose right side contains the source stay on the fast path; values must be finite and correlate with `exact=True` above 0.90. A batch containing a 260-token right side falls back to recalibration, and the maximum absolute difference from `exact=True` must be below $`10^{-10}`$ bits. For splits into two identical tokens, correlation between fast estimates and recalibration must exceed 0.90. The batch with a 64-token right side is checked for finite values only. See the [dispatch table](../docs/perturbation_en.md#14-evaluation-paths-for-rule-batches).
 
 **`test_order1_independent_cache_and_fast_perturb`**
 

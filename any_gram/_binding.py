@@ -187,25 +187,16 @@ def library():
     """Load (compiling on first use if needed) and bind the native C ABI library."""
     source = Path(__file__).with_name('_core.cpp')
     target, need_build = _resolve_target(source)
-    if need_build and not target.exists():
+    if need_build:
         lock_path = target.parent / f'.{target.name}.lock'
         if fcntl is not None:
             with open(lock_path, 'a+') as lf:
-                locked = False
                 try:
                     fcntl.flock(lf.fileno(), fcntl.LOCK_EX)
-                    locked = True
                 except OSError:
-                    locked = False
-                try:
-                    if not target.exists():
-                        _compile_core(source, target)
-                finally:
-                    if locked:
-                        try:
-                            fcntl.flock(lf.fileno(), fcntl.LOCK_UN)
-                        except OSError:
-                            pass
+                    pass
+                if not target.exists():
+                    _compile_core(source, target)
         elif not target.exists():
             _compile_core(source, target)
 

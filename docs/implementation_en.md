@@ -64,7 +64,7 @@ The numbers below refer to the section map at the top of [`_core.cpp`](../any_gr
 | `[3]` | 84-parameter 4-bin discount layout and base layer helpers: `Discounts` |
 | `[4]` | Online document-prefix cache: `PatriciaTrie`, `TrieCursor`, and Turbo perturbation split/bridge helpers |
 | `[4b]` | `namespace gated`: 408-gate layout, `kSchemaTag`, universal 16-bit prior `kInitU16`, `eval_token`, `eval_ord1_cache`, and the projected fixed-point step `update` |
-| `[5]` | `ModelBase` and `CompactModel<IdxT>`: `[5.1]` compact layout, `[5.2]` `EdgeAccel`, `[5.3]` node and edge accessors, `[5.4]` `ExclTable`/`Cursor`, `[5.5]` LOO batch walks and `raw_buckets`, `[5.6]` scoring helpers, `[5.7]` sampling and prefix cursors, `[5.8]` gate calibration and scoring, `[5.9]` prediction and generation, `[5.10]` corpus rewriting, persistence, and hot/cold repacking, `[5.11]` `build_model` |
+| `[5]` | `ModelBase` and `CompactModel<IdxT>`: `[5.1]` compact layout, `[5.2]` root-1 reverse bitmap, `[5.3]` node and edge accessors, `[5.4]` `ExclTable`/`Cursor`, `[5.5]` LOO batch walks and `raw_buckets`, `[5.6]` scoring helpers, `[5.7]` sampling and prefix cursors, `[5.8]` gate calibration and scoring, `[5.9]` prediction and generation, `[5.10]` corpus rewriting, persistence, and hot/cold repacking, `[5.11]` `build_model` |
 | `[6]` | Batched perturbations: `[6.1]` `Unigram`, row and edge accumulators, `TaggedSink`, and `FastWriteCache`; `[6.2]` through `[6.7]` shared state, edge lookup, bridging, and global settlement in `PerturbTurboBase<IdxT>`; `[6.8]` per-token kernels and local scans in `PerturbTurboEngine<IdxT>`; `[6.9]` cache scans, `BigramDeltaEngine`, `dispatch_unigram_cache_gains`, and `AG_PART` explicit instantiation splits |
 | `[7]` | `Session` state machine (`std::variant<FittedState, PendingWords>`), `build_index`, `load_model_dispatch`, fitting, and the `extern "C"` interface |
 
@@ -276,12 +276,11 @@ With `exact=False`, `Session::delta_bits` selects a fast path by order, `loo`, `
 
 Except for the uncached unigram count formula, when `exact=True` or no fast path applies, each rule rewrites a corpus copy and refits the model from the universal 16-bit prior. The thread pool parallelizes one level at a time: if few rules can run concurrently and each rebuild is large, rules run sequentially with the full pool per rebuild; otherwise rules are distributed across threads.
 
-For unbounded split batches, four structures amortize repeated lookups and writes:
+For unbounded split batches, three structures amortize repeated lookups and writes:
 
 | Accelerator | Section | Mechanism |
 | :--- | :--- | :--- |
-| `EdgeAccel` | `[5.2]` | Direct lookup for hot unigram transitions; bitmaps filter misses; buckets narrow binary searches in high-degree rows. |
-| `FastTransCache` | `[6.1]` | 32,768 direct-mapped slots per thread reuse destination, length, and continuation count for `(v, tok)`; `batch_trans_ftc` prefetches batches. |
+| `EdgeAccel` | `[5.2]` | Stores non-SEP edge ranges of unigram rows and predecessor bitmaps for frequent successors, filtering most misses before lookup. |
 | `BridgeBank`, `BridgeMemo` | `[6.4]` | Threads share common backoff bridge results; a private memo table avoids repeated intersections. |
 | `FastWriteCache` + `TaggedSink` | `[6.1]` | Coalesces updates in FP64 per thread (default 8,192 slots, 256-entry flush batches) and flushes under striped locks via `TaggedSink` into compact low-frequency slots or FP64 hot tables. |
 
