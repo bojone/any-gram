@@ -537,9 +537,9 @@ $$
 
 The last term accounts for the contribution of each extra type until it ceases to be extra. In the diagram the second interval is $`(2,7)`$, with $`J=\lbrace3,5\rbrace`$ and a final type change of $`-1`$. The type term is $`I_u(2,7)-I_u(2,4)-I_u(2,6)=-u_3+u_6`$. The code in `close_interval` accumulates savings and reverses the sign for the public bit delta.
 
-With prefix sums, each interval sum and each first-occurrence correction take constant work. The whole document also requires scanning, registering pieces, and walking the candidate list `active_pool` for the current token.
+With prefix sums, each interval sum and each first-occurrence correction take constant work. The whole document also requires scanning, registering pieces, and walking the candidate list `split_doc.active.pool` for the current token.
 
-**Hit correction (`cache_hit_gain_corr`).** At positions 3 and 5 in the diagram, the inserted `a` and `b` also change the count of the target itself. When the target is a replacement piece and $`\Delta c \gt 0`$, `active_pool` already identifies the affected candidates. `cache_hit_gain_corr` re-evaluates `cache_uni_step` at $`(Z_0 + \Delta Z, U_0 + \Delta U, c_0 + \Delta c)`$ (handling `u0_bin` crossings and the $`Z_0 = U_0 \to Z_0 \gt U_0`$ transition), forms $`P'_{\mathrm{pre}} = \max\bigl(0, P + K_{\mathrm{suf}}(p'_{\mathrm{uni}} - p_{\mathrm{uni}})\bigr)`$, and subtracts the linear term already covered by interval summation. With the public sign convention this gives
+**Hit correction (`cache_hit_gain_corr`).** At positions 3 and 5 in the diagram, the inserted `a` and `b` also change the count of the target itself. When the target is a replacement piece and $`\Delta c \gt 0`$, `split_doc.active.pool` already identifies the affected candidates. `cache_hit_gain_corr` re-evaluates `cache_uni_step` at $`(Z_0 + \Delta Z, U_0 + \Delta U, c_0 + \Delta c)`$ (handling `u0_bin` crossings and the $`Z_0 = U_0 \to Z_0 \gt U_0`$ transition), forms $`P'_{\mathrm{pre}} = \max\bigl(0, P + K_{\mathrm{suf}}(p'_{\mathrm{uni}} - p_{\mathrm{uni}})\bigr)`$, and subtracts the linear term already covered by interval summation. With the public sign convention this gives
 
 $$
 \Delta_{\mathrm{hit,corr}}=\bigl[\ell(P'_{\mathrm{pre}})-\ell(P)\bigr]-\bigl(g_i\Delta Z-u_i\Delta U\bigr).
@@ -547,7 +547,7 @@ $$
 
 Adding the correction to the linear term recovers the exact unigram loss difference at fixed global inputs and the original suffix map. On non-target tokens whose $`(Z_0, U_0)`$ crosses a `u0_bin` threshold, interval aggregation uses the smooth within-bin derivatives $`(g_i, u_i)`$, which is a source of approximation error; interactions with simultaneous global-chain or cached-suffix changes at the same position can also contribute error.
 
-**General replacements.** At an untouched position after $`h`$ completed matches, $`\Delta Z=(q-p)h`$ and $`\Delta c=a_x h`$ (§4.1). A merge can make both negative, so `cache_hit_gain_corr_signed` accepts signed corrections. For example, if a token occurred only inside earlier merged blocks and now has count zero, its first occurrence outside a block increases $`\Delta U`$ by one after prediction.
+**General replacements.** At an untouched position after $`h`$ completed matches, $`\Delta Z=(q-p)h`$ and $`\Delta c=a_x h`$ (§4.1). A merge can make both negative, so `cache_hit_gain_corr` accepts signed corrections. For example, if a token occurred only inside earlier merged blocks and now has count zero, its first occurrence outside a block increases $`\Delta U`$ by one after prediction.
 
 **Independent order-one cache.** The `order=1, cache=True` split path updates both the empirical base and prefix counts at piece hits. Only with `loo >= 0` and a nonempty training fold does it apply fold corrections to documents containing the source. Under the same conditions it also corrects unmatched documents containing at least 1/32 of all training tokens (at most 32 documents). Other unmatched documents use a global approximation to denominator changes.
 
@@ -603,10 +603,10 @@ Batch evaluation starts at `Session::delta_bits` in [`_core.cpp`](../any_gram/_c
 | Recording the suffix chain | `[6.8]` | `StepOutT`, `StepTraceT`, `score_step_fast_loo` |
 | Split blocks and right bridges | `[6.5]`, `[6.8]` | `del_bridge_layer`, `del_score_step`, `del_score_restored` |
 | General replacements: matched blocks and right replay | `[6.4]`, `[6.8]` | `GenIndex`, `GenDoc`, `gen_fold`, `gen_score_match`, `gen_score_right` |
-| General replacements: prefix history and signed corrections | `[4b]`, `[6.9]` | `GenMatchHistory`, `cache_replace_step`, `cache_hit_gain_corr_signed` |
+| General replacements: prefix history and signed corrections | `[4b]`, `[6.9]` | `GenMatchHistory`, `cache_replace_step`, `cache_hit_gain_corr` |
 | Candidate preparation, document scan, and worker reduction | `[6.6]`, `[6.8]` | `LooCtx`, `prepare_candidates`, `scan_corpus`, `scan_corpus_local` |
 | Cache query, replay, and hit correction | `[4b]` | `cache_uni_step`, `cache_query_only`, `cache_replace_step`, `cache_right_step`, `cache_hit_gain_corr` |
-| Interval sums on the cache path | `[6.9]` | `scan_corpus_cache`, `CacheDocCand`, `close_interval` |
+| Interval sums on the cache path | `[6.7]`, `[6.9]` | `ActiveByToken`, `CacheSplits::Cand::close_interval`, `scan_corpus_cache` |
 | Global count effects and loss aggregation | `[6.7]` | `accumulate_global_adjoint`, `finalize_gains` |
 
 ### 6.3 Validation cases and criteria

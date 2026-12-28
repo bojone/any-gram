@@ -2,14 +2,14 @@
 //
 // Section Map (exact line ranges):
 //   [1]  L80-410      Foundations, Math, Parallel, Locks, BigAlloc, ZeroBuf
-//   [1b] L411-1356    ANYGRAM2 SectionTable I/O, xxHash64, mmap, Containers, Maps & Documents
-//   [2]  L1357-2999   Parallel Repeat-Only Suffix Index (EdgeStore, Hot/Cold Nodes, PackedRep)
-//   [3]  L3000-3068   84-Param 4-Bin Discounts & Base Layer Helpers
-//   [4]  L3069-3388   Online Document-Prefix Cache (PatriciaTrie, Split/Bridge for Turbo)
-//   [4b] L3389-4204   408-Param Hierarchical Gated Model & One-Pass Stationary Calibration
-//   [5]  L4205-8634   ModelBase, CompactModel, Unified EdgeAccel, Gated Scoring/ntp/gen & build_model
-//   [6]  L8635-18262  Perturbation Foundations & PerturbTurboEngine (Wavefront, General p->q, 4 Emit -> 3 Settle)
-//   [7]  L18263-18759 Session (std::variant State Machine) & C ABI (extern "C" ag_*)
+//   [1b] L411-1344    ANYGRAM2 SectionTable I/O, xxHash64, mmap, Containers, Maps & Documents
+//   [2]  L1345-2985   Parallel Repeat-Only Suffix Index (EdgeStore, Hot/Cold Nodes, PackedRep)
+//   [3]  L2986-3054   84-Param 4-Bin Discounts & Base Layer Helpers
+//   [4]  L3055-3374   Online Document-Prefix Cache (PatriciaTrie, Split/Bridge for Turbo)
+//   [4b] L3375-4158   408-Param Hierarchical Gated Model & One-Pass Stationary Calibration
+//   [5]  L4159-8522   ModelBase, CompactModel, Unified EdgeAccel, Gated Scoring/ntp/gen & build_model
+//   [6]  L8523-17953  Perturbation Foundations & PerturbTurboEngine (Wavefront, General p->q, 4 Emit -> 3 Settle)
+//   [7]  L17954-18450 Session (std::variant State Machine) & C ABI (extern "C" ag_*)
 //
 // Training uses the full leave-one-document-out objective. Floating-point reductions may vary.
 //
@@ -1001,17 +1001,6 @@ struct CompactSeq {
     with_reader([&](auto get) { for (size_t i = lo; i < hi; ++i) if (i != skip) fn(i, get(i)); });
   }
 
-  inline uint32_t lcp(size_t pa, size_t pb, uint32_t lim) const {
-    if (is_byte_mode()) {
-      const uint8_t* a = d8.data() + pa;
-      const uint8_t* b = d8.data() + pb;
-      uint32_t i = 0;
-      while (i < lim && a[i] == b[i]) ++i;
-      return i;
-    }
-    return with_reader([&](auto get) { uint32_t i = 0; while (i < lim && get(pa + i) == get(pb + i)) ++i; return i; });
-  }
-
   inline bool equals_u32(size_t beg, const uint32_t* doc, uint32_t L) const {
     return with_reader([&](auto get) { for (uint32_t i = 0; i < L; ++i) if (get(beg + i) != doc[i]) return false; return true; });
   }
@@ -1259,7 +1248,6 @@ struct Documents {
   const uint32_t* tokens;
   const uint32_t* lens;
   std::vector<size_t> offsets, nonempty;
-  std::vector<uint32_t> leaf_from;
   std::atomic<size_t> next{0};
   Documents(const uint32_t* t, const uint32_t* l, size_t n) : tokens(t), lens(l), offsets(n + 1, 0) {
     for (size_t d = 0; d < n; ++d) offsets[d + 1] = offsets[d] + l[d];
@@ -1458,15 +1446,13 @@ template <typename IdxT> struct EdgeStore {
     return dispatch_edge_mode(mode, [&](auto t) { return find_impl<decltype(t)::value, WantIdx>(e6.data(), e8.data(), lo, hi, w, out_dst); });
   }
 
-  template <EdgeSpec ES, bool WantIdx>
-  inline std::conditional_t<WantIdx, uint64_t, IdxT> find_spec(uint64_t lo, uint64_t hi, uint32_t w, IdxT* out_dst = nullptr) const {
-    if constexpr (ES == EdgeSpec::Pack20_28) return find_impl<EdgeMode::Pack20_28, WantIdx>(e6.data(), nullptr, lo, hi, w, out_dst);
-    else if constexpr (ES == EdgeSpec::Pack10_30) return find_impl<EdgeMode::Pack10_30, WantIdx>(e6.data(), nullptr, lo, hi, w, out_dst);
-    else return find_runtime<WantIdx>(lo, hi, w, out_dst);
+  template <EdgeSpec ES>
+  inline IdxT find_dst_spec(uint64_t lo, uint64_t hi, uint32_t w) const {
+    if constexpr (ES == EdgeSpec::Pack20_28) return find_impl<EdgeMode::Pack20_28, false>(e6.data(), nullptr, lo, hi, w);
+    else if constexpr (ES == EdgeSpec::Pack10_30) return find_impl<EdgeMode::Pack10_30, false>(e6.data(), nullptr, lo, hi, w);
+    else return find_runtime<false>(lo, hi, w);
   }
 
-  inline IdxT find_dst_runtime(uint64_t lo, uint64_t hi, uint32_t w) const { return find_runtime<false>(lo, hi, w); }
-  template <EdgeSpec ES> inline IdxT find_dst_spec(uint64_t lo, uint64_t hi, uint32_t w) const { return find_spec<ES, false>(lo, hi, w); }
   inline uint64_t find_range(uint64_t lo, uint64_t hi, uint32_t w, IdxT* out_dst = nullptr) const { return find_runtime<true>(lo, hi, w, out_dst); }
 
   void append_sections(std::vector<Section>& secs) const {
@@ -3632,35 +3618,44 @@ template <bool TrackK = false>
   });
 }
 
-static inline double cache_uni_step(double p_glob, const Cfg& cfg, uint32_t b7, uint64_t Z0, uint32_t U0, uint64_t c0,
-                                    double* out_pi0 = nullptr, double* out_dp_dZ = nullptr, double* out_dp_dU = nullptr) {
-  if (Z0 == 0ULL || U0 == 0u) {
-    if (out_pi0) *out_pi0 = 1.0;
-    if (out_dp_dZ) *out_dp_dZ = 0.0;
-    if (out_dp_dU) *out_dp_dU = 0.0;
-    return p_glob;
+struct UniCacheBack {
+  size_t idx_pi0 = 0, idx_phi0 = 0;
+  double p_in = 0.0, q0_loc = 0.0, q0_exc = 0.0, q0_unif = 0.0;
+  bool has_phi0 = false;
+};
+
+struct UniCacheGrad {
+  double pi0 = 1.0, dp_dZ = 0.0, dp_dU = 0.0;
+};
+
+template <bool IsOrd1 = false>
+[[gnu::always_inline]] static inline double cache_uni_step(
+    double p_in, const Cfg& cfg, uint32_t b7, uint64_t Z0, uint32_t U0, uint64_t c0,
+    UniCacheBack* bk = nullptr, UniCacheGrad* grad = nullptr) {
+  if (!Z0 || !U0) {
+    if (bk) *bk = {};
+    if (grad) *grad = {};
+    return p_in;
   }
   const uint32_t u0_bin = u0_bin_of(Z0, U0);
-  const double pi0 = cfg.p[idx_cache_pi0(pi0_b_of_b7(b7), u0_bin)];
-  const bool has_phi0 = (Z0 > U0);
-  const double inv_U0 = fast_inv_count(U0);
-  const double q0_unif = (c0 > 0ULL) ? inv_U0 : 0.0;
-  double q0_loc = q0_unif;
-  double dp_dZ = 0.0, dp_dU = 0.0;
+  const size_t idx_pi0 = IsOrd1 ? idx_cache_ord1_pi0(u0_bin) : idx_cache_pi0(pi0_b_of_b7(b7), u0_bin);
+  const double pi0 = cfg.p[idx_pi0];
+  const double inv_U0 = c0 || grad ? fast_inv_count(U0) : 0.0;
+  const double q0_unif = c0 ? inv_U0 : 0.0;
+  const bool has_phi0 = Z0 > U0;
+  double q0_exc = 0.0, q0_loc = q0_unif;
+  size_t idx_phi0 = 0;
   if (has_phi0) {
-    const double phi0 = cfg.p[idx_cache_phi0(u0_bin)];
-    const double inv_E0 = fast_inv_count(Z0 - U0);
-    const double q0_exc = (c0 > 1ULL) ? (double(c0 - 1ULL) * inv_E0) : 0.0;
+    idx_phi0 = IsOrd1 ? idx_cache_ord1_phi0(u0_bin) : idx_cache_phi0(u0_bin);
+    const double phi0 = cfg.p[idx_phi0];
+    const double inv_E0 = c0 > 1 || grad ? fast_inv_count(Z0 - U0) : 0.0;
+    q0_exc = c0 > 1 ? double(c0 - 1) * inv_E0 : 0.0;
     q0_loc = phi0 * q0_exc + (1.0 - phi0) * q0_unif;
-    if (out_dp_dZ) dp_dZ = -(1.0 - pi0) * phi0 * q0_exc * inv_E0;
-    if (out_dp_dU) dp_dU = (1.0 - pi0) * (phi0 * q0_exc * inv_E0 - (1.0 - phi0) * q0_unif * inv_U0);
-  } else {
-    if (out_dp_dU) dp_dU = -(1.0 - pi0) * q0_unif * inv_U0;
-  }
-  if (out_pi0) *out_pi0 = pi0;
-  if (out_dp_dZ) *out_dp_dZ = dp_dZ;
-  if (out_dp_dU) *out_dp_dU = dp_dU;
-  return pi0 * p_glob + (1.0 - pi0) * q0_loc;
+    if (grad) *grad = {pi0, -(1.0 - pi0) * phi0 * q0_exc * inv_E0,
+                       (1.0 - pi0) * (phi0 * q0_exc * inv_E0 - (1.0 - phi0) * q0_unif * inv_U0)};
+  } else if (grad) *grad = {pi0, 0.0, -(1.0 - pi0) * q0_unif * inv_U0};
+  if (bk) *bk = {idx_pi0, idx_phi0, p_in, q0_loc, q0_exc, q0_unif, has_phi0};
+  return pi0 * p_in + (1.0 - pi0) * q0_loc;
 }
 
 static inline doc_cache::QueryOut cache_query_only(
@@ -3675,10 +3670,10 @@ static inline doc_cache::QueryOut cache_query_only(
   q.b_bin = uint8_t(b_bin);
   q.p_glob = p_glob;
   q.valid_uni = (i > 0u && U0 > 0u);
-  double pi0 = 1.0, dp_dZ = 0.0, dp_dU = 0.0;
-  double p = cache_uni_step(p_glob, cfg, b_bin, uint64_t(i), U0, uint64_t(c0), &pi0, &dp_dZ, &dp_dU);
+  UniCacheGrad grad;
+  double p = cache_uni_step(p_glob, cfg, b_bin, i, U0, c0, nullptr, &grad);
   q.p_uni = p;
-  q.k_0 = pi0;
+  q.k_0 = grad.pi0;
   double K_suf = 1.0;
   cache.walk_readonly(doc, i, [&](uint32_t nid, const auto& nd, uint32_t lo, uint32_t hi) {
     const uint32_t old_c = cache.pat.foll_count(nd, w);
@@ -3690,25 +3685,14 @@ static inline doc_cache::QueryOut cache_query_only(
   q.K_eff = K_suf;
   if (q.valid_uni && q.P > kProbFloor && q.P < 1.0) {
     const double sc = (q.K_eff * kInvLn2) / q.P;
-    q.g_i = -sc * dp_dZ;
-    q.u_i = sc * dp_dU;
+    q.g_i = -sc * grad.dp_dZ;
+    q.u_i = sc * grad.dp_dU;
   }
   return q;
 }
 
 static inline double cache_hit_gain_corr(const doc_cache::QueryOut& q, const Cfg& cfg, double bits_00, uint32_t Z0,
-                                         uint32_t delta_c, uint32_t delta_Z, int32_t delta_U) {
-  if (!q.valid_uni || !delta_c) return 0.0;
-  const uint64_t Zn = uint64_t(Z0) + uint64_t(delta_Z);
-  const uint32_t Un = uint32_t(std::max<int64_t>(1, int64_t(q.U0) + int64_t(delta_U)));
-  const uint64_t cn = uint64_t(q.c0) + uint64_t(delta_c);
-  const double p_uni_n = cache_uni_step(q.p_glob, cfg, uint32_t(q.b_bin), Zn, Un, cn);
-  const double P_pre_n = std::max(0.0, q.P + q.K_eff * (p_uni_n - q.p_uni));
-  return (bits_00 - token_bits(P_pre_n)) - (-q.g_i * double(delta_Z) + q.u_i * double(delta_U));
-}
-
-static inline double cache_hit_gain_corr_signed(const doc_cache::QueryOut& q, const Cfg& cfg, double bits_00, uint32_t Z0,
-                                                int64_t delta_c, int64_t delta_Z, int32_t delta_U) {
+                                         int64_t delta_c, int64_t delta_Z, int32_t delta_U) {
   if (!q.valid_uni || (!delta_c && !delta_Z && !delta_U)) return 0.0;
   const uint64_t Zn = uint64_t(std::max<int64_t>(1, int64_t(Z0) + delta_Z));
   const uint32_t Un = uint32_t(std::max<int64_t>(1, int64_t(q.U0) + int64_t(delta_U)));
@@ -3977,36 +3961,6 @@ struct alignas(64) Acc {
   std::array<double, kTotalNP> A{}, B{};
 };
 
-struct UniCacheBack {
-  size_t idx_pi0 = 0, idx_phi0 = 0;
-  double p_in = 0.0, q0_loc = 0.0, q0_exc = 0.0, q0_unif = 0.0;
-  bool has_phi0 = false;
-};
-
-template <bool AccumStats, bool IsOrd1>
-[[gnu::always_inline]] static inline double uni_cache_step(
-    double p_in, const Cfg& cfg, uint32_t b7, uint64_t Z0, uint32_t U0, uint32_t c0, UniCacheBack* bk = nullptr) {
-  if (Z0 == 0ULL || U0 == 0u) {
-    if constexpr (AccumStats) *bk = {};
-    return p_in;
-  }
-  const uint32_t u0_bin = u0_bin_of(Z0, uint64_t(U0));
-  const size_t idx_pi0 = IsOrd1 ? idx_cache_ord1_pi0(u0_bin) : idx_cache_pi0(pi0_b_of_b7(b7), u0_bin);
-  const double pi0 = cfg.p[idx_pi0];
-  const bool has_phi0 = (Z0 > uint64_t(U0));
-  const double q0_unif = (c0 > 0u) ? fast_inv_count(U0) : 0.0;
-  double q0_exc = 0.0, q0_loc = q0_unif;
-  size_t idx_phi0 = 0;
-  if (has_phi0) {
-    idx_phi0 = IsOrd1 ? idx_cache_ord1_phi0(u0_bin) : idx_cache_phi0(u0_bin);
-    const double phi0 = cfg.p[idx_phi0];
-    q0_exc = (c0 > 1u) ? (double(c0 - 1u) * fast_inv_count(Z0 - uint64_t(U0))) : 0.0;
-    q0_loc = phi0 * q0_exc + (1.0 - phi0) * q0_unif;
-  }
-  if constexpr (AccumStats) *bk = {idx_pi0, idx_phi0, p_in, q0_loc, q0_exc, q0_unif, has_phi0};
-  return pi0 * p_in + (1.0 - pi0) * q0_loc;
-}
-
 [[gnu::always_inline]] static inline void uni_cache_bwd(
     double& W, const Cfg& cfg, const UniCacheBack& bk, double* acc_A, double* acc_B) {
   const double pi0 = cfg.p[bk.idx_pi0];
@@ -4061,7 +4015,7 @@ inline double eval_token(
   UniCacheBack ubk;
   if (use_cache_eff) {
     const uint32_t b7 = b7_of(b_ref);
-    p = uni_cache_step<AccumStats, false>(p, cfg, b7, Z0_cache, U0_cache, c0_cache, AccumStats ? &ubk : nullptr);
+    p = cache_uni_step(p, cfg, b7, Z0_cache, U0_cache, c0_cache, AccumStats ? &ubk : nullptr);
     for (uint32_t t = 0; t < n_csteps; ++t) {
       const auto& S = csteps[t];
       cache_suffix_step<AccumStats, false>(p, nullptr, cfg, b7, S.dbin, S.Z, S.U, S.c, S.hit_last != 0u, AccumStats ? &cback[t] : nullptr);
@@ -4177,7 +4131,7 @@ static inline double eval_ord1_cache(const Cfg& cfg, double q_0, uint64_t Z0, ui
                                      double* acc_A = nullptr, double* acc_B = nullptr) {
   if (Z0 == 0ULL || U0 == 0u) return q_0;
   UniCacheBack bk;
-  const double p_out = uni_cache_step<AccumStats, true>(q_0, cfg, 0u, Z0, U0, c0, AccumStats ? &bk : nullptr);
+  const double p_out = cache_uni_step<true>(q_0, cfg, 0u, Z0, U0, c0, AccumStats ? &bk : nullptr);
   if constexpr (AccumStats) {
     if (p_out > 0.0 && std::isfinite(p_out)) {
       double W = 1.0 / p_out;
@@ -5015,13 +4969,11 @@ template <typename IdxT> struct CompactModel : ModelBase {
     }
     return uint64_t(flat_nodes[v].edge_begin);
   }
-  inline uint32_t etok(size_t e) const { return edges.tok_at(e); }
   inline IdxT edst(size_t e) const { return edges.dst_at(e); }
   [[gnu::always_inline]] inline uint32_t node_is_inline(size_t v) const { return v < n_hot ? flat_is_inl(flat_nodes[v]) : cold_is_inl(cold_nodes[v - n_hot]); }
   inline uint32_t node_inline_tok(size_t v) const { return v < n_hot ? inline_tok(flat_nodes[v]) : cold_inline_tok(cold_nodes[v - n_hot]); }
   inline IdxT node_inline_dst(size_t v) const { return v < n_hot ? inline_dst(flat_nodes[v]) : cold_inline_dst(cold_nodes[v - n_hot]); }
   inline IdxT edst_slot(uint64_t es) const { return (es & kInlineSlotFlag) ? node_inline_dst(size_t(es & ~kInlineSlotFlag)) : edst(size_t(es)); }
-  inline uint64_t edge_slot_out(IdxT v, uint32_t w, IdxT* out_dst = nullptr) const { return edge_slot_out_flat(v, w, out_dst); }
   inline uint64_t find_edge_packed(IdxT v, uint32_t w, IdxT* out_dst = nullptr) const {
     if (size_t(v) >= n_hot) {
       const size_t ci = size_t(v) - n_hot; const auto& cn = cold_nodes[ci];
@@ -5045,6 +4997,7 @@ template <typename IdxT> struct CompactModel : ModelBase {
   }
 
   template <EdgeSpec ES> inline uint32_t doc_leaf_from_t(const uint32_t* doc, uint32_t len) const {
+    if (len && root_cs[doc[0]] == root_occ[doc[0]]) return 0u;
     IdxT v = root_trans[V];
     if (!v || size_t(v) >= n_states) return 0u;
     for (uint32_t i = 0; i < len; ++i) {
@@ -5429,7 +5382,7 @@ template <typename IdxT> struct CompactModel : ModelBase {
       }
       set_from_hit(hit);
     }
-    template <EdgeSpec ES, bool LOO> inline void advance_t(const Statistics<LOO>& stats, uint32_t w, uint32_t order = 0) {
+    template <EdgeSpec ES = EdgeSpec::Runtime> inline void advance(const Statistics<false>& stats, uint32_t w, uint32_t order = 0) {
       if (order == 1) return;
       const auto& m = stats.m;
       trim(m, order);
@@ -5445,9 +5398,6 @@ template <typename IdxT> struct CompactModel : ModelBase {
         k = v ? m.context_len(size_t(v)) : 0u;
       }
       apply_hits(stats, w, hit);
-    }
-    template <bool LOO> inline void advance(const Statistics<LOO>& stats, uint32_t w, uint32_t order = 0) {
-      advance_t<EdgeSpec::Runtime>(stats, w, order);
     }
   };
 
@@ -5580,49 +5530,6 @@ template <typename IdxT> struct CompactModel : ModelBase {
     return ok.load(std::memory_order_relaxed);
   }
 
-  void prepare_own_leaf_from(Documents& docs, int n_threads) const {
-    docs.leaf_from.assign(docs.size(), UINT32_MAX);
-    std::vector<size_t> b_off(size_t(V) + 1, 0);
-    for (size_t d : docs.nonempty) ++b_off[docs[d][0] + 1];
-    for (size_t b = 1; b <= V; ++b) b_off[b] += b_off[b - 1];
-    std::vector<size_t> b_cur = b_off, b_docs(docs.nonempty.size());
-    for (size_t d : docs.nonempty) b_docs[b_cur[docs[d][0]]++] = d;
-    std::vector<uint32_t> active_b;
-    auto after_first = [&](size_t d) { return docs.corpus_begin(d) + 1; };
-    for (uint32_t b = 0; b < V; ++b) {
-      const size_t lo = b_off[b], hi = b_off[b + 1];
-      if (hi == lo + 1) docs.leaf_from[b_docs[lo]] = 0;
-      else if (hi > lo + 1) active_b.push_back(b);
-    }
-    std::sort(active_b.begin(), active_b.end(), [&](uint32_t a, uint32_t b) { return (b_off[a + 1] - b_off[a]) > (b_off[b + 1] - b_off[b]); });
-    parallel_dynamic(active_b.size(), 4, n_threads, [&](size_t lo, size_t hi) {
-      std::vector<uint32_t> lcp;
-      for (size_t bi = lo; bi < hi; ++bi) {
-        const uint32_t b = active_b[bi];
-        const size_t a = b_off[b], e = b_off[b + 1], n = e - a;
-        std::sort(b_docs.begin() + a, b_docs.begin() + e, [&](size_t x, size_t y) {
-          const uint32_t lx = docs.lens[x], ly = docs.lens[y], m = std::min(lx, ly);
-          if (m > 1) {
-            const size_t pa = after_first(x), pb = after_first(y);
-            const uint32_t i = corpus.lcp(pa, pb, m - 1);
-            if (i < m - 1) return corpus_at(pa + i) < corpus_at(pb + i);
-          }
-          return lx < ly;
-        });
-        lcp.resize(n - 1);
-        for (size_t j = 0; j + 1 < n; ++j) {
-          const size_t dx = b_docs[a + j], dy = b_docs[a + j + 1];
-          const uint32_t m = std::min(docs.lens[dx], docs.lens[dy]);
-          lcp[j] = 1u + (m > 1 ? corpus.lcp(after_first(dx), after_first(dy), m - 1) : 0u);
-        }
-        for (size_t j = 0; j < n; ++j) {
-          const uint32_t ml = std::max(j > 0 ? lcp[j - 1] : 0u, j + 1 < n ? lcp[j] : 0u);
-          if (ml < docs.lens[b_docs[a + j]]) docs.leaf_from[b_docs[a + j]] = ml;
-        }
-      }
-    });
-  }
-
   inline uint32_t doc_rev_lcp(size_t pos_a, size_t pos_b, uint32_t min_l, uint32_t i) const {
     size_t k = min_l;
     while (k <= i && pos_b >= k && corpus_at(pos_a - k) == corpus_at(pos_b - k)) ++k;
@@ -5698,10 +5605,14 @@ template <typename IdxT> struct CompactModel : ModelBase {
   struct BatchDocSpan {
     const uint32_t* ptr;
     uint32_t len;
-    size_t beg;
+    size_t beg, idx;
   };
 
-  template <bool ExactP2Len = true>
+  struct RepView {
+    const IdxT *rep, *par;
+    const uint32_t* l2;
+  };
+
   void compute_batch_rep_t(const BatchDocSpan* docs, size_t n_batch, std::vector<IdxT>& out_rep, std::vector<size_t>& out_off,
                            std::vector<IdxT>* out_par, std::vector<uint32_t>* out_l2) const {
     out_off.resize(n_batch + 1);
@@ -5780,7 +5691,7 @@ template <typename IdxT> struct CompactModel : ModelBase {
       else if (!nxt && L.par == kNoPar && L.rw && size_t(L.rw) < lb) {
         const auto& pr = p2_of(L.rw);
         L.par = (size_t(pr.p0) == pos) ? pr.p1 : pr.p0;
-        L.l2 = ExactP2Len ? doc_rev_lcp(pos, size_t(L.par), 1u, L.i) : 1u;
+        L.l2 = doc_rev_lcp(pos, size_t(L.par), 1u, L.i);
       }
       if (L.par != kNoPar && L.l2 <= L.i && L.l2 <= (nxt ? context_len(size_t(nxt)) : 0u)) {
         L.par = kNoPar;
@@ -5804,7 +5715,7 @@ template <typename IdxT> struct CompactModel : ModelBase {
         const auto& pr = p2_of(dst);
         L.par = (size_t(pr.p0) == pos) ? pr.p1 : pr.p0;
         const uint32_t min_l = std::min(context_len(size_t(L.v)), L.i) + 1u;
-        L.l2 = ExactP2Len ? doc_rev_lcp(pos, size_t(L.par), min_l, L.i) : min_l;
+        L.l2 = doc_rev_lcp(pos, size_t(L.par), min_l, L.i);
       }
       if (!lk) advance_tok(L, s, L.rw);
       else { L.v = lk; L.st = 0; if (prefetch_lk) prefetch_node(size_t(lk)); }
@@ -5897,10 +5808,14 @@ template <typename IdxT> struct CompactModel : ModelBase {
     }
   }
 
-  template <bool TrackLists = false, typename R1TransFn>
-  void build_fast_excl_t(const PackedRep<IdxT>& rep_at_pos, const P2BitSet& has_p2, const uint32_t* doc,
-            uint32_t Le, size_t e_beg, size_t e_end, ExclTable& ex, R1TransFn&& r1_trans, const IdxT* doc_rep = nullptr,
-            const IdxT* pre_p2_par = nullptr, const uint32_t* pre_p2_l2 = nullptr) const {
+  template <bool TrackLists, bool UseEA = false>
+  void build_fast_excl_t(const BatchDocSpan& span, RepView reps, ExclTable& ex) const {
+    const auto [doc, Le, e_beg, idx] = span;
+    const size_t e_end = e_beg + Le;
+    const auto [doc_rep, pre_p2_par, pre_p2_l2] = reps;
+    auto r1_trans = [&](uint32_t len, uint32_t i, const uint32_t* d, IdxT v, uint32_t w) {
+      return (UseEA && len == 1u && i && d[i - 1] < V && v == root_trans[d[i - 1]]) ? ea_trans_r1(d[i - 1], v, w) : trans_flat(v, w);
+    };
     ex.reset(Le, e_beg, e_end, TrackLists, TrackLists);
     ex.doc0_cnt = 0;
     ex.p2_par.resize(Le);
@@ -5913,10 +5828,10 @@ template <typename IdxT> struct CompactModel : ModelBase {
     uint32_t prev_l2 = 0u;
     for (uint32_t i = 0; i < Le; ++i) {
       const size_t pos = e_beg + i;
-      if (Le - i > 16u) prefetch_node(size_t(doc_rep ? doc_rep[i + 16] : rep_at_pos.at(pos + 16)));
+      if (Le - i > 16u) prefetch_node(size_t(doc_rep ? doc_rep[i + 16] : cached_rep.at(pos + 16)));
       const uint32_t w = doc[i];
       if (w == w0) ex.doc0_cnt += 1;
-      const IdxT u = doc_rep ? doc_rep[i] : rep_at_pos.at(pos);
+      const IdxT u = doc_rep ? doc_rep[i] : cached_rep.at(pos);
       const uint32_t u_len = u ? context_len(size_t(u)) : 0u;
       const IdxT rv = (u && u_len > i + 1u) ? clamp_len_flat(u, i + 1u) : u;
       IdxT par = kNoPar;
@@ -5926,7 +5841,7 @@ template <typename IdxT> struct CompactModel : ModelBase {
         par = pre_p2_par[i];
         l2 = pre_p2_l2[i];
         pos_has_p2 = (par != kNoPar);
-      } else if ((pos_has_p2 = has_p2.test(pos))) {
+      } else if ((pos_has_p2 = cached_has_p2.test(pos))) {
         reconstruct_p2_at(doc, i, pos, w, u_len, rv_prev, prev_par, prev_l2, r1_trans, par, l2);
       }
       const bool par_in_doc = (par != kNoPar) && (size_t(par) >= e_beg && size_t(par) < e_end);
@@ -6159,86 +6074,60 @@ template <typename IdxT> struct CompactModel : ModelBase {
     }
   }
 
-  struct SubBatchDoc {
-    std::vector<uint32_t> doc;
-    size_t beg = 0, end = 0, idx = 0;
+  struct WalkScratch {
+    std::vector<uint32_t> docs[16], l2;
+    std::vector<IdxT> rep, par;
+    std::vector<size_t> off;
+
+    void trim_reps(size_t limit) {
+      if (rep.capacity() > limit) { std::vector<IdxT>().swap(rep); std::vector<IdxT>().swap(par); std::vector<uint32_t>().swap(l2); }
+    }
   };
 
-  template <bool ExactP2Len, typename GetDocId, typename OnSubDoc>
-  void run_online_subbatches(size_t i0, size_t i1, size_t min_len, GetDocId&& doc_id_at,
-                             std::vector<SubBatchDoc>& bdocs, std::vector<IdxT>& brep, std::vector<size_t>& boff,
-                             std::vector<IdxT>& bpar, std::vector<uint32_t>& bl2, OnSubDoc&& on_subdoc) const {
-    for (size_t k = i0; k < i1;) {
-      size_t sub_nb = 0, btoks = 0;
-      while (k < i1 && sub_nb < 16u) {
-        const size_t d = doc_id_at(k), beg = doc_starts[d] + 1, end = doc_starts[d + 1];
-        const size_t len = end - beg;
-        if (sub_nb > 0 && btoks + len > 65536u) break;
-        if (len >= min_len) {
-          auto& bd = bdocs[sub_nb++];
-          bd.beg = beg; bd.end = end; bd.idx = k;
-          doc_view(beg, end, bd.doc);
-          btoks += len;
-        }
-        ++k;
-      }
-      if (!sub_nb) continue;
+  template <typename DocId, typename Visit>
+  void walk_reps(const std::vector<DocId>& order, size_t first, size_t last, bool online,
+                 WalkScratch& buf, Visit&& visit) const {
+    for (size_t k = first; k < last;) {
       BatchDocSpan spans[16];
-      for (size_t b = 0; b < sub_nb; ++b) spans[b] = {bdocs[b].doc.data(), uint32_t(bdocs[b].end - bdocs[b].beg), bdocs[b].beg};
-      compute_batch_rep_t<ExactP2Len>(spans, sub_nb, brep, boff, &bpar, &bl2);
-      for (size_t b = 0; b < sub_nb; ++b) {
-        auto& bd = bdocs[b];
-        const size_t o = boff[b];
-        on_subdoc(bd, uint32_t(bd.end - bd.beg), brep.data() + o, bpar.data() + o, bl2.data() + o);
-        if (bd.doc.capacity() > 32768) std::vector<uint32_t>().swap(bd.doc);
+      size_t n = 0, tokens = 0;
+      for (; k < last && n < 16; ++k) {
+        const size_t d = order[k], beg = doc_starts[d] + 1, end = doc_starts[d + 1];
+        if (beg == end) continue;
+        if (n && tokens + (end - beg) > 65536u) break;
+        const BatchDocSpan span{doc_view(beg, end, buf.docs[n]), uint32_t(end - beg), beg, k};
+        if (!online) { visit(span, RepView{}); continue; }
+        spans[n++] = span;
+        tokens += span.len;
       }
-      if (brep.capacity() > 98304) {
-        std::vector<IdxT>().swap(brep);
-        std::vector<IdxT>().swap(bpar);
-        std::vector<uint32_t>().swap(bl2);
+      if (!n) continue;
+      compute_batch_rep_t(spans, n, buf.rep, buf.off, &buf.par, &buf.l2);
+      for (size_t b = 0; b < n; ++b) {
+        const size_t o = buf.off[b];
+        visit(spans[b], RepView{buf.rep.data() + o, buf.par.data() + o, buf.l2.data() + o});
+        if (buf.docs[b].capacity() > 32768) std::vector<uint32_t>().swap(buf.docs[b]);
       }
+      buf.trim_reps(98304);
     }
   }
 
-  template <typename InitFn, typename WorkerFn>
+  template <typename WorkerFn>
   void run_corpus_loo_batches(const std::vector<size_t>& doc_list, int n_threads,
-                              InitFn&& on_init, WorkerFn&& on_worker) const {
+                              WorkerFn&& on_worker) const {
     const size_t n_items = doc_list.size();
     if (!n_items) return;
     std::shared_lock<std::shared_mutex> rep_lk(rep_mu);
     const bool online_rep = !flat_nodes.empty() && !has_cached_rep();
     const size_t chunk = std::max<size_t>(1u, std::min<size_t>(online_rep ? 16u : 4u, n_items / std::max<size_t>(1u, size_t(n_threads) * 8u)));
-    on_init(n_threads);
     std::atomic<size_t> next_it{0};
     parallel_for(size_t(n_threads), n_threads, [&](size_t, size_t, int tid) {
       ExclTable ex;
-      std::vector<IdxT> brep, bpar;
-      std::vector<uint32_t> bl2, doc_buf;
-      std::vector<size_t> boff;
-      std::vector<SubBatchDoc> bdocs(online_rep ? 16 : 0);
-      auto dummy_r1 = [](uint32_t, uint32_t, const uint32_t*, IdxT, uint32_t) -> IdxT { return IdxT(0); };
-      auto flat_r1 = [&](uint32_t, uint32_t, const uint32_t*, IdxT v_min, uint32_t w) { return trans_flat(v_min, w); };
-      on_worker(tid, [&](auto&& on_doc, auto&& on_chunk) __attribute__((always_inline)) {
-        for (size_t i0; (i0 = next_it.fetch_add(chunk, std::memory_order_relaxed)) < n_items; on_chunk()) {
-          const size_t i1 = std::min(n_items, i0 + chunk);
-          if (online_rep) {
-            run_online_subbatches<true>(i0, i1, 1u, [&](size_t k) { return doc_list[k]; },
-                bdocs, brep, boff, bpar, bl2,
-                [&](const SubBatchDoc& bd, uint32_t Le, const IdxT* rp, const IdxT* pp, const uint32_t* lp) {
-                  build_fast_excl_t<false>(cached_rep, cached_has_p2, bd.doc.data(), Le, bd.beg, bd.end, ex, dummy_r1, rp, pp, lp);
-                  on_doc(bd.idx, LooDocCtx{bd.doc.data(), Le, &ex});
-                });
-            continue;
-          }
-          for (size_t ii = i0; ii < i1; ++ii) {
-            const size_t d = doc_list[ii], beg = doc_starts[d] + 1;
-            const uint32_t Le = uint32_t(doc_starts[d + 1] - beg);
-            if (!Le) continue;
-            const size_t end = beg + Le;
-            const uint32_t* doc = doc_view(beg, end, doc_buf);
-            build_fast_excl_t<false>(cached_rep, cached_has_p2, doc, Le, beg, end, ex, flat_r1, nullptr);
-            on_doc(ii, LooDocCtx{doc, Le, &ex});
-          }
+      WalkScratch buf;
+      on_worker(tid, [&](auto&& on_doc) __attribute__((always_inline)) {
+        for (size_t i0; (i0 = next_it.fetch_add(chunk, std::memory_order_relaxed)) < n_items;) {
+          walk_reps(doc_list, i0, std::min(n_items, i0 + chunk), online_rep, buf, [&](const BatchDocSpan& span, RepView reps) {
+            build_fast_excl_t<false>(span, reps, ex);
+            on_doc(span.idx, LooDocCtx{span.ptr, span.len, &ex});
+          });
         }
       });
     });
@@ -6285,7 +6174,7 @@ template <typename IdxT> struct CompactModel : ModelBase {
       const uint32_t w = excl[i];
       ex.doc0_cnt += (w == query_first);
       if (with_raw && vi_prev != UINT32_MAX) ex.add_raw_next(vi_prev, w, 1u);
-      st.template advance_t<ES>(full, w);
+      st.template advance<ES>(full, w);
       const size_t pos = known_beg + i;
       const IdxT rv = st.v3;
       const uint32_t rv_len = rv ? context_len(size_t(rv)) : 0u;
@@ -6393,7 +6282,7 @@ template <typename IdxT> struct CompactModel : ModelBase {
     const uint32_t depth = doc_cache::max_depth_for(order);
     Cursor st;
     for (size_t i = cs ? 0 : start; i < n; ++i) {
-      if (i >= start) st.template advance_t<EdgeSpec::Runtime>(full, prefix[i], order);
+      if (i >= start) st.advance(full, prefix[i], order);
       if (cs) cs->update_only(prefix, uint32_t(i), prefix[i], depth);
     }
     return st;
@@ -6527,7 +6416,7 @@ template <typename IdxT> struct CompactModel : ModelBase {
                             const std::vector<size_t>& dorder, std::vector<gated::Acc>& accs) const {
     const int nt = worker_count(dorder.size(), threads);
     accs.assign(size_t(nt), gated::Acc{});
-    run_corpus_loo_batches(dorder, nt, [](int) {},
+    run_corpus_loo_batches(dorder, nt,
       [&](int tid, auto&& run_loop) {
         doc_cache::State cs;
         cs.init(V);
@@ -6584,7 +6473,7 @@ template <typename IdxT> struct CompactModel : ModelBase {
                 csteps, acc.A.data(), acc.B.data(), lb, cback_buf.ensure(csteps.size()));
             advance_loo_walk_state(ex, ws, i);
           }
-        }, []() {});
+        });
       });
   }
 
@@ -6851,7 +6740,7 @@ template <typename IdxT> struct CompactModel : ModelBase {
   }
 
   template <bool OrderInf, EdgeSpec ES>
-  double em_tree_eval_docs_impl(Documents& docs, uint32_t order, double loo, bool is_own, const gated::Cfg& cfg,
+  double em_tree_eval_docs_impl(Documents& docs, uint32_t order, double loo, const gated::Cfg& cfg,
                                 bool use_cache_eff, double* out_bits) const {
     std::vector<double> doc_bits(docs.size(), 0.0);
     const size_t batch = use_cache_eff ? 2 : 4;
@@ -6874,13 +6763,13 @@ template <typename IdxT> struct CompactModel : ModelBase {
             doc_bits[d] = score_full();
             return;
           }
-          if (!is_own && std::any_of(doc, doc + length, [&](uint32_t w) { return w >= V; })) {
+          if (std::any_of(doc, doc + length, [&](uint32_t w) { return w >= V; })) {
             doc_bits[d] = -1.0;
             return;
           }
-          size_t beg = docs.corpus_begin(d), end = beg + length;
-          uint32_t leaf_from = (is_own && order != 1u) ? docs.leaf_from[d] : UINT32_MAX;
-          const bool excerpt = !is_own && !find_exact_doc_t<ES>(doc, length, beg, end, leaf_from);
+          size_t beg = 0, end = 0;
+          uint32_t leaf_from = UINT32_MAX;
+          const bool excerpt = !find_exact_doc_t<ES>(doc, length, beg, end, leaf_from);
           if (excerpt) {
             overlap.reset();
             const bool fused = OrderInf && loo > 0;
@@ -6890,7 +6779,7 @@ template <typename IdxT> struct CompactModel : ModelBase {
               const Statistics<false> full{*this, nullptr};
               Cursor st;
               for (uint32_t i = 0; i < length; ++i) {
-                st.template advance_t<ES>(full, doc[i]);
+                st.template advance<ES>(full, doc[i]);
                 overlap.observe(st, i + 1u);
               }
             }
@@ -6987,7 +6876,7 @@ template <typename IdxT> struct CompactModel : ModelBase {
       });
     }
     const int nt = worker_count(dorder.size(), threads);
-    run_corpus_loo_batches(dorder, nt, [](int) {},
+    run_corpus_loo_batches(dorder, nt,
       [&](int, auto&& run_loop) {
         doc_cache::State cs;
         if (use_cache_eff) cs.init(V);
@@ -7029,7 +6918,7 @@ template <typename IdxT> struct CompactModel : ModelBase {
             advance_loo_walk_state(ex, ws, i);
           }
           losses[d] = sum;
-        }, []() {});
+        });
       });
     return sum_doc_bits(losses);
   }
@@ -7039,32 +6928,30 @@ template <typename IdxT> struct CompactModel : ModelBase {
     Documents docs(tokens, lens, n_docs_q);
     if (docs.total() == 0) return 0.0;
     const bool unigram_total = order == 1u && !out_bits && (!use_cache || max_doc_len <= 1u);
-    const bool is_own = (loo >= 0 || unigram_total) && is_own_corpus_exact(docs, threads);
-    if (is_own && order == 0u) {
-      const bool use_cache_eff = prepare_em_tree_query(0u, max_doc_len, use_cache);
-      return em_tree_train_bits_inf_loo_fast(use_cache_eff, cfg_, out_bits);
-    }
-    if (is_own && unigram_total) {
-      return loo >= 0 ? em_tree_train_bits_ord1_loo_nocache(&docs) : em_tree_train_bits(1u, false, false);
-    }
+    if ((loo >= 0 || unigram_total) && is_own_corpus_exact(docs, threads))
+      return em_tree_corpus_bits(order, loo >= 0, use_cache, nullptr, &docs, out_bits);
     docs.schedule();
-    if (is_own && order >= 2u) prepare_own_leaf_from(docs, threads);
     const bool use_cache_eff = prepare_em_tree_query(order, lens[docs.nonempty.front()], use_cache);
     return dispatch_order_mode(order, [&](auto oi, auto es) {
       return em_tree_eval_docs_impl<decltype(oi)::value, decltype(es)::value>(
-          docs, order, loo, is_own, cfg_, use_cache_eff, out_bits);
+          docs, order, loo, cfg_, use_cache_eff, out_bits);
     });
   }
 
   double em_tree_train_bits(uint32_t order, bool loo, bool use_cache,
                             const gated::Cfg* custom_cfg = nullptr) override {
+    return em_tree_corpus_bits(order, loo, use_cache, custom_cfg, nullptr, nullptr);
+  }
+
+  double em_tree_corpus_bits(uint32_t order, bool loo, bool use_cache, const gated::Cfg* custom_cfg,
+                             const Documents* known_docs, double* out_bits) {
     if (!n_docs || !total_tokens) return 0.0;
     const bool use_cache_eff = prepare_em_tree_query(order, max_doc_len, use_cache);
     const gated::Cfg& cfg = custom_cfg ? *custom_cfg : cfg_;
     if (order == 0u && loo && !custom_cfg) {
-      return em_tree_train_bits_inf_loo_fast(use_cache_eff, cfg);
+      return em_tree_train_bits_inf_loo_fast(use_cache_eff, cfg, out_bits);
     }
-    if (order == 1u && !use_cache_eff) {
+    if (order == 1u && !use_cache_eff && !out_bits) {
       if (!loo) {
         double sum = 0.0, comp = 0.0;
         for (uint32_t w = 0; w < V; ++w) {
@@ -7077,19 +6964,19 @@ template <typename IdxT> struct CompactModel : ModelBase {
         }
         return sum + comp;
       }
-      return em_tree_train_bits_ord1_loo_nocache();
+      return em_tree_train_bits_ord1_loo_nocache(known_docs);
     }
-    const size_t count = n_docs, chunk = use_cache_eff ? 2 : 4;
-    std::vector<double> losses(count, 0.0);
-    const bool use_dorder = use_cache_eff && threads > 1;
+    const size_t chunk = use_cache_eff ? 2 : 4;
+    std::vector<double> losses(n_docs, 0.0);
     std::vector<size_t> dorder;
-    if (use_dorder) {
-      dorder.resize(count);
-      std::iota(dorder.begin(), dorder.end(), 0);
+    if ((known_docs && max_doc_len > 1) || (use_cache_eff && threads > 1)) {
+      dorder.reserve(n_docs);
+      for (size_t d = 0; d < n_docs; ++d) if (doc_starts[d + 1] > doc_starts[d] + 1) dorder.push_back(d);
       std::sort(dorder.begin(), dorder.end(), [&](size_t a, size_t b) {
         return doc_starts[a + 1] - doc_starts[a] > doc_starts[b + 1] - doc_starts[b];
       });
     }
+    const size_t count = dorder.empty() ? n_docs : dorder.size();
     return dispatch_order_mode(order, [&](auto oi_t, auto es_t) {
       constexpr bool OI = decltype(oi_t)::value;
       constexpr EdgeSpec ES = decltype(es_t)::value;
@@ -7101,16 +6988,17 @@ template <typename IdxT> struct CompactModel : ModelBase {
               gated::LayerBuf<64>& lays, gated::CacheSteps& csteps) {
             std::vector<uint32_t> buffer;
             steal_range(next, count, chunk, [&](size_t k) {
-              const size_t d = use_dorder ? dorder[k] : k;
+              const size_t d = dorder.empty() ? k : dorder[k];
               const size_t begin = size_t(doc_starts[d]) + 1, end = size_t(doc_starts[d + 1]);
               if (begin == end) return;
               const uint32_t length = uint32_t(end - begin);
-              const uint32_t* doc = doc_view(begin, end, buffer);
+              const uint32_t* doc = known_docs ? (*known_docs)[d] : doc_view(begin, end, buffer);
+              double* out = out_bits ? out_bits + (begin - d - 1) : nullptr;
               if constexpr (LOO) {
                 prepare_doc_excl<ES>(doc, length, begin, end, order == 1u ? UINT32_MAX : doc_leaf_from_t<ES>(doc, length), order, doc[0], excluded);
               }
               losses[d] = em_tree_score_doc_impl<LOO, OI, ES>(
-                  LOO ? &stats : nullptr, doc, length, order, cfg, nullptr, cs, lays, csteps);
+                  LOO ? &stats : nullptr, doc, length, order, cfg, out, cs, lays, csteps);
             });
           });
       };
@@ -7555,7 +7443,7 @@ template <typename IdxT> struct CompactModel : ModelBase {
       out_tokens[gen] = next_w;
       if (eos_token >= 0 && int64_t(next_w) == eos_token) return gen + 1u;
       if (gen + 1u < max_tokens) {
-        if (order != 1u) st.template advance_t<EdgeSpec::Runtime>(full, next_w, order);
+        if (order != 1u) st.advance(full, next_w, order);
         if (cs) {
           hist.push_back(next_w);
           cs->update_only(hist.data(), uint32_t(cur_len), next_w, cache_max_d);
@@ -10026,49 +9914,6 @@ template <typename IdxT> struct PerturbTurboBase {
     return flat_cont_n3_hot(m, idx, expect_len, out_len, out_occ);
   }
 
-  struct DocWalkBuf {
-    std::vector<uint32_t> doc, p2_l2;
-    size_t beg = 0, end = 0;
-    std::vector<IdxT> u_raw, p2_par;
-    void shrink_if_large() {
-      auto sv = [](auto& v) { if (v.capacity() > 16384) std::decay_t<decltype(v)>().swap(v); };
-      sv(doc);
-      sv(u_raw);
-      sv(p2_par);
-      sv(p2_l2);
-    }
-  };
-
-  void walk_docs_batch(DocWalkBuf* bufs, int B) const {
-    std::vector<typename CM::BatchDocSpan> spans(static_cast<size_t>(B));
-    for (int b = 0; b < B; ++b) spans[size_t(b)] = {bufs[b].doc.data(), uint32_t(bufs[b].end - bufs[b].beg), bufs[b].beg};
-    std::vector<IdxT> brep, bpar;
-    std::vector<uint32_t> bl2;
-    std::vector<size_t> boff;
-    m.template compute_batch_rep_t<true>(spans.data(), size_t(B), brep, boff, &bpar, &bl2);
-    for (int s = 0; s < B; ++s) {
-      auto& wb = bufs[s];
-      const size_t o0 = boff[size_t(s)], o1 = boff[size_t(s + 1)];
-      wb.u_raw.assign(brep.data() + o0, brep.data() + o1);
-      wb.p2_par.assign(bpar.data() + o0, bpar.data() + o1);
-      wb.p2_l2.assign(bl2.data() + o0, bl2.data() + o1);
-    }
-  }
-
-  template <bool TrackLists> void build_doc_excl(DocWalkBuf* wb, const uint32_t* doc, size_t beg, size_t end, ExclTable& ex) const {
-    const uint32_t len = uint32_t(end - beg);
-    if (wb) {
-      m.template build_fast_excl_t<TrackLists>(m.cached_rep, m.cached_has_p2, doc, len, beg, end, ex,
-        [&](uint32_t, uint32_t, const uint32_t*, IdxT v, uint32_t w) { return m.trans_flat(v, w); },
-        wb->u_raw.data(), wb->p2_par.data(), wb->p2_l2.data());
-    } else {
-      m.template build_fast_excl_t<TrackLists>(m.cached_rep, m.cached_has_p2, doc, len, beg, end, ex,
-        [&](uint32_t u_len, uint32_t i, const uint32_t* d, IdxT v, uint32_t w) {
-          return (u_len == 1u && i > 0 && d[i - 1] < m.V && v == m.root_trans[d[i - 1]]) ? m.ea_trans_r1(d[i - 1], v, w) : m.trans_flat(v, w);
-        });
-    }
-  }
-
   template <bool LOO> struct FastStats : CM::template Statistics<LOO> {
     using BaseSt = typename CM::template Statistics<LOO>;
     using BaseSt::m;
@@ -10301,10 +10146,9 @@ template <typename IdxT> struct PerturbTurboBase {
   struct SortedCursor {
     const PerturbTurboBase* eng = nullptr;
     uint64_t cur = 0, hi = 0;
-    StateRef node{};
     bool is_sorted_arr = false;
     SortedCursor() = default;
-    SortedCursor(const PerturbTurboBase& e, const StateRef& r, uint64_t max_len = UINT64_MAX) : eng(&e), node(r) {
+    SortedCursor(const PerturbTurboBase& e, const StateRef& r, uint64_t max_len = UINT64_MAX) : eng(&e) {
       if (r.kind == StateRef::Node3 && !e.m.node_is_inline(size_t(r.a))) {
         uint64_t eb = 0, ee = 0;
         e.m.node_non_sep_range(size_t(r.a), eb, ee);
@@ -10343,25 +10187,6 @@ template <typename IdxT> struct PerturbTurboBase {
       if (out_es) *out_es = UINT64_MAX;
       if (cur >= hi) return {};
       return __builtin_expect(eng->e6_ptr != nullptr, 1) ? advance_t<true>(tok, out_es) : advance_t<false>(tok, out_es);
-    }
-    [[gnu::always_inline]] inline StateRef advance(uint32_t tok, uint64_t* out_es = nullptr) {
-      if (is_sorted_arr) return advance_sorted(tok, out_es);
-      if (out_es) *out_es = UINT64_MAX;
-      if (node.kind == StateRef::Node3) {
-        if (eng->m.node_is_inline(size_t(node.a))) {
-          if (eng->m.node_inline_tok(size_t(node.a)) == tok) {
-            if (out_es) *out_es = CM::kInlineSlotFlag | uint64_t(node.a);
-            return eng->ref_of(eng->m.node_inline_dst(size_t(node.a)));
-          }
-          return {};
-        }
-        IdxT d = 0;
-        const uint64_t es = eng->m.edge_slot_out(node.a, tok, &d);
-        if (es == UINT64_MAX) return {};
-        if (out_es) *out_es = es;
-        return eng->ref_of(d);
-      }
-      return FastStats<false>{eng->m, nullptr, eng->n_states, eng->active_vocab_cnt}.next_ref(node, tok);
     }
   };
 
@@ -10416,7 +10241,7 @@ template <typename IdxT> struct PerturbTurboBase {
           IdxT ds_i;
           read_ed(i, y, ds_i);
           if (y >= m.V) break;
-          emit(y, ref_of(ds_i), sc.advance(y));
+          emit(y, ref_of(ds_i), sc.advance_sorted(y));
         }
       }
     };
@@ -10470,7 +10295,6 @@ template <typename IdxT> struct PerturbTurboBase {
     std::vector<MergeRowDelta> t0_merge;
     std::vector<uint8_t> w_in_B;
     std::vector<uint32_t> exact_ov_a0, exact_ov_a0a1, exact_ov_a0a1a2;
-    std::vector<int64_t> exact_dT_total;
     std::vector<CandHot> hot;
     std::vector<CandExt3> ext3;
     std::vector<double> em_int1_bref;
@@ -10987,6 +10811,32 @@ template <typename IdxT> struct PerturbTurboBase {
     });
   }
 
+  template <typename Emit> int64_t split_dc0(const CandidateIndex& splits, size_t cid, const FastStats<false>& full, Emit&& emit) const {
+    const uint32_t* seq = splits.sequence(cid);
+    const uint32_t w = splits.words[cid], n = splits.length(cid), a = seq[0], l = seq[n - 1];
+    const StateRef rw = ref_of(splits.root[cid]), rl = root_ref_of(l);
+    int64_t dT = -int64_t(m.root_cs[w]);
+    auto add = [&](uint32_t y, int32_t dt) { dT += dt; emit(y, dt); };
+    const bool ww = full.next_ref(rw, w).valid(), wa = full.next_ref(rw, a).valid();
+    // Redirect xw to xa first. Both ww and wa then supply the same la.
+    int32_t da = int32_t(m.root_cs[w] - splits.exact_ov_a0[cid]) - ww - wa;
+    if ((ww || wa) && !full.next_ref(rl, a) && !full.next_ref(rl, w)) ++da;
+    if (da) add(a, da);
+    common_followers_full(rw, rl, [&](uint32_t y, const StateRef&, const StateRef&) {
+      if (y != w && y != a) add(y, -1);
+    });
+    for (uint32_t j = 1; j < n; ++j) {
+      if (splits.pair_dst[splits.offsets[cid] + j]) continue;
+      const uint32_t u = seq[j - 1], v = seq[j];
+      if (v == a && full.next_ref(root_ref_of(u), w)) continue;
+      if (u == l && (v == a ? ww || wa : full.next_ref(rw, v).valid())) continue;
+      bool dup = false;
+      for (uint32_t q = 1; q < j && !dup; ++q) dup = (seq[q - 1] == u && seq[q] == v);
+      if (!dup) add(v, 1);
+    }
+    return dT;
+  }
+
   void build_cand_hot(CandidateIndex& splits, int n_threads) const {
     const FastStats<false> full{m, nullptr, n_states, active_vocab_cnt};
     const size_t n_cands = splits.size;
@@ -11023,7 +10873,8 @@ template <typename IdxT> struct PerturbTurboBase {
         ch.rcs_a0 = m.root_cs[ch.a0]; ch.rcs_a1 = m.root_cs[ch.a1];
         const BridgeDelta f0 = splits.first[off];
         ch.f0_m1 = int32_t(f0.m1); ch.f0_m2 = int32_t(f0.m2); ch.f0_m3 = int32_t(f0.m3);
-        ch.exact_ov_a0 = splits.exact_ov_a0[c]; ch.exact_ov_a0a1 = splits.exact_ov_a0a1[c]; ch.exact_dT_total = splits.exact_dT_total[c];
+        ch.exact_ov_a0 = splits.exact_ov_a0[c]; ch.exact_ov_a0a1 = splits.exact_ov_a0a1[c];
+        if (!splits.w_in_B[c]) ch.exact_dT_total = split_dc0(splits, c, full, [](uint32_t, int32_t) {});
         uint8_t fl = (splits.w_in_B[c] ? CandHot::kWInB : 0) | (splits.t0_merge[c].valid ? CandHot::kT0MergeValid : 0) |
                      (!splits.ov_off.empty() && splits.ov_off[c] < splits.ov_off[c + 1] ? CandHot::kHasOv : 0);
         const bool w_in_b = (fl & CandHot::kWInB) != 0;
@@ -12049,21 +11900,6 @@ template <typename IdxT> struct PerturbTurboBase {
     });
   }
 
-  template <typename InLeftFn, typename OnA0Fn, typename OnOtherFn>
-  [[gnu::always_inline]] inline void for_novel_bigrams(
-      const LooCtx& ctx, size_t cid, const uint32_t* seq, uint32_t len_b, const StateRef& rw, uint32_t a0, uint32_t a_last,
-      bool rb_a_last_a0, InLeftFn&& in_left, OnA0Fn&& on_a0, OnOtherFn&& on_other) const {
-    for (uint32_t j = 1; j < len_b; ++j) {
-      if (ctx.splits.pair_dst[ctx.splits.offsets[cid] + j]) continue;
-      const uint32_t u = seq[j - 1], vt = seq[j];
-      bool dup = false;
-      for (uint32_t q = 1; q < j && !dup; ++q) dup = (seq[q - 1] == u && seq[q] == vt);
-      if (dup) continue;
-      if (vt == a0) { if (!in_left(u) && !(u == a_last && rb_a_last_a0)) on_a0(u); }
-      else if (!(u == a_last && ctx.full_st.next_ref(rw, vt))) on_other(u, vt);
-    }
-  }
-
   [[gnu::always_inline]] inline void fill_sub_b(const LooCtx& ctx, size_t cid, const StateRef& rl,
                                                 const uint32_t* seq, uint32_t lb, uint32_t s_lim, StateRef* out) const {
     for (uint32_t s = 0, sl = 1; s < s_lim; ++s, ++sl) {
@@ -12147,7 +11983,7 @@ template <typename IdxT> struct PerturbTurboBase {
           ea = uint64_t(ctx.left_hot_esa032[p]);
           da0 = m.edst(size_t(ea));
         } else {
-          ea = m.edge_slot_out(v, a0, &da0);
+          ea = m.edge_slot_out_flat(v, a0, &da0);
           if (ea == UINT64_MAX) return;
         }
         if (size_t(rw_id) < n_states) for (IdxT lv = static_cast<IdxT>(m.node_link(size_t(v))); lv; lv = static_cast<IdxT>(m.node_link(size_t(lv)))) if (lv == rw_id) return;
@@ -12589,21 +12425,17 @@ template <typename IdxT> struct PerturbTurboBase {
       splits.exact_ov_a0.assign(ctx.n_cands, 0);
       splits.exact_ov_a0a1.assign(ctx.n_cands, 0);
       splits.exact_ov_a0a1a2.assign(ctx.n_cands, 0);
-      splits.exact_dT_total.assign(ctx.n_cands, 0);
       parallel_lpt2(ctx.n_cands, std::min(ctx.n_cands, size_t(ctx.nt) * 32), 64, ctx.nt, [&](size_t lo, size_t hi) {
         for (size_t cid = lo; cid < hi; ++cid) {
           const IdxT rw_id = splits.root[cid];
           if (!rw_id || splits.w_in_B[cid]) continue;
-          const StateRef rw = ref_of(rw_id);
           const uint32_t w = splits.words[cid], len_b = splits.length(cid);
           const uint32_t* seq = splits.sequence(cid);
-          const uint32_t a0 = seq[0], a1 = seq[1], a_last = seq[len_b - 1];
+          const uint32_t a0 = seq[0], a1 = seq[1];
           const uint32_t a2 = (len_b >= 3u) ? seq[2] : m.V;
           const size_t lb = size_t(ctx.left1_off[w]), le = size_t(ctx.left1_off[w + 1]);
-          const StateRef r_last = root_ref_of(a_last);
           const uint64_t* bsr_a0 = m.ea_rev_bits_for(a0);
-          uint32_t ov0 = 0, ov01 = 0, ov012 = 0, new_left = 0;
-          bool has_a_last_in_new_left = false;
+          uint32_t ov0 = 0, ov01 = 0, ov012 = 0;
           for (size_t p = lb; p < le; ++p) {
             if (p + 8 < le) {
               const uint32_t xa = ctx.left1_x[p + 8];
@@ -12624,26 +12456,11 @@ template <typename IdxT> struct PerturbTurboBase {
                 ++ov01;
                 if (len_b >= 3u && ctx.full_st.next_ref(x01, a2)) ++ov012;
               }
-            } else { ++new_left; has_a_last_in_new_left |= (x == a_last); }
+            }
           }
           splits.exact_ov_a0[cid] = ov0;
           splits.exact_ov_a0a1[cid] = ov01;
           splits.exact_ov_a0a1a2[cid] = ov012;
-          int64_t dT = -int64_t(m.root_cs[w]) + int64_t(new_left);
-          bool w_follows_w = false, rb_a_last_a0 = false;
-          for_followers_full_slot(rw, [&](uint32_t y, uint64_t, const StateRef&) {
-            if (y == w) w_follows_w = true;
-            else if (r_last && ctx.full_st.next_ref(r_last, y)) --dT;
-            else if (y == a0) rb_a_last_a0 = true;
-          });
-          if (rb_a_last_a0 && has_a_last_in_new_left) --dT;
-          if (w_follows_w && !(r_last && ctx.full_st.next_ref(r_last, a0)) && !rb_a_last_a0 && !has_a_last_in_new_left) {
-            ++dT; rb_a_last_a0 = true;
-          }
-          for_novel_bigrams(ctx, cid, seq, len_b, rw, a0, a_last, rb_a_last_a0,
-            [&](uint32_t u) { return std::binary_search(ctx.left1_x.begin() + lb, ctx.left1_x.begin() + le, u); },
-            [&](uint32_t) { ++dT; }, [&](uint32_t, uint32_t) { ++dT; });
-          splits.exact_dT_total[cid] = dT;
         }
       });
     }
@@ -13129,7 +12946,6 @@ template <typename IdxT> struct PerturbTurboBase {
       };
       struct EmitCarry {
         uint32_t inc_prefix[kMaxB]{}, ov_full_B = 0u, emitted_t0_a0_mask = 0u, self_ov_mask = 0u;
-        bool w_follows_w = false, rb_a_last_a0 = false;
         StateRef v_full_B{};
         double dL_rep_layer_birth = 0.0;
       };
@@ -13147,7 +12963,7 @@ template <typename IdxT> struct PerturbTurboBase {
         void add_zero(uint32_t cnt, double mean_alpha) { zc[nz] = cnt; za[nz++] = mean_alpha; }
       };
       std::vector<std::pair<uint32_t, int32_t>> dc0_list;
-      std::vector<uint32_t> new_left_x, new_left_own;
+      std::vector<uint32_t> new_left_own;
       std::vector<L1OwnFix> l1_own_fix;
       std::vector<EdgeMod> emods;
       std::vector<RowGrp> rgrps;
@@ -13184,7 +13000,6 @@ template <typename IdxT> struct PerturbTurboBase {
         const size_t l1_b = is_g ? 0u : size_t(ctx.left1_off[w]);
         const size_t l1_e = is_g ? 0u : size_t(ctx.left1_off[w + 1]);
         dc0_list.clear();
-        new_left_x.clear();
         new_left_own.clear();
         emods.clear();
         row_locs.clear();
@@ -13371,7 +13186,6 @@ template <typename IdxT> struct PerturbTurboBase {
               };
               if (!sparse && !may_have_a0 && x < m.V && es_w != UINT64_MAX && !(es_w & CM::kInlineSlotFlag)) {
                 const bool is_fast = edge_n3_shared_ptr && ((edge_n3_shared_ptr[size_t(es_w) >> 6] >> (size_t(es_w) & 63)) & 1ULL);
-                new_left_x.push_back(x);
                 for (uint32_t j = 1; j < p_lim; ++j) ++carry.inc_prefix[j];
                 mark_left_dup(1u);
                 if (is_fast) new_left_own.push_back(kShared32);
@@ -13397,7 +13211,6 @@ template <typename IdxT> struct PerturbTurboBase {
                 ? ((x < m.V) ? edge_owner_slot(rx.a, w, es_w, dst_w, w_owner) : ((dst_w.kind == StateRef::Leaf) ? doc_of(ctx, size_t(dst_w.a)) : w_owner))
                 : edge_owner_slot(IdxT(0), 0u, UINT64_MAX, rx, kShared32);
               if (!x_a0) {
-                new_left_x.push_back(x);
                 new_left_own.push_back(ow_xw);
                 for (uint32_t j = 1; j < p_lim; ++j) ++carry.inc_prefix[j];
                 mark_left_dup(1u);
@@ -13437,11 +13250,6 @@ template <typename IdxT> struct PerturbTurboBase {
           walk_cand_right(ctx, rw, w, a0, a_last, p_lim, init_sub_b, w_owner,
             [&](uint32_t t, const StateRef& dst_w, const StateRef& sub_y, const StateRef* sub_b, uint32_t ow_w, uint32_t y_raw, uint32_t y, uint64_t es_w, const StateRef& dst_wn, const StateRef* next_sub_b, const uint64_t* es_sub_b) -> uint32_t {
               if (next_sub_b[0]) cover(y);
-              if (!t) {
-                if (y_raw == w) carry.w_follows_w = true;
-                else if (next_sub_b[0]) dc0_list.emplace_back(y_raw, -1);
-                else if (y_raw == a0) carry.rb_a_last_a0 = true;
-              }
               const uint32_t ow_wn = (next_sub_b[0] && dst_w.kind == StateRef::Node3) ? edge_owner_slot(dst_w.a, y_raw, es_w, dst_wn, ow_w) : ow_w;
               if (t >= 1u && next_sub_b[0] && sub_y.kind == StateRef::Node3 && uint32_t(m.node_len(size_t(sub_y.a))) == t) {
                 const IdxT loc_o = (t < kH) ? occ_ref(dst_wn) : IdxT(0);
@@ -13514,20 +13322,7 @@ template <typename IdxT> struct PerturbTurboBase {
 
         // ---- Settle 1/3: unigram continuation & empirical base delta ----
         auto settle_base_delta = [&]() -> double {
-          const int64_t dT_total = splits.exact_dT_total[cid];
-          auto in_new_left = [&](uint32_t x) -> bool {
-            return std::binary_search(new_left_x.begin(), new_left_x.end(), x);
-          };
-          int32_t dc0_a0 = int32_t(new_left_x.size());
-          if (carry.rb_a_last_a0 && in_new_left(a_last)) --dc0_a0;
-          if (carry.w_follows_w && !(r_last && full_st.next_ref(r_last, a0)) && !carry.rb_a_last_a0 && !in_new_left(a_last)) {
-            ++dc0_a0;
-            carry.rb_a_last_a0 = true;
-          }
-          for_novel_bigrams(ctx, cid, seq, len_b, rw, a0, a_last, carry.rb_a_last_a0, in_new_left,
-            [&](uint32_t) { ++dc0_a0; },
-            [&](uint32_t, uint32_t vt) { dc0_list.emplace_back(vt, +1); });
-          if (dc0_a0) dc0_list.emplace_back(a0, dc0_a0);
+          const int64_t dT_total = split_dc0(splits, cid, full_st, [&](uint32_t y, int32_t dt) { dc0_list.emplace_back(y, dt); });
           sort_merge(dc0_list, std::less<>{}, [](const auto& a, const auto& b) { return a.first == b.first; },
             [](auto& a, const auto& b) { a.second += b.second; }, [](const auto& a) { return a.second != 0; });
           const auto& ca = ctx.caux[cid];
@@ -14047,6 +13842,70 @@ template <typename IdxT> struct PerturbTurboBase {
   }
 };
 
+template <typename Delta>
+struct ActiveByToken {
+  struct Entry { uint32_t dci, next; Delta delta; };
+  std::vector<Entry> pool;
+  std::vector<uint32_t> head, used;
+  FlatMap<uint32_t> fallback;
+
+  ActiveByToken(uint32_t V, size_t reserve) : head(V <= doc_cache::kDirectVMax ? V : 0u) {
+    pool.reserve(reserve);
+  }
+  void clear() {
+    if (head.empty()) fallback.clear();
+    else { for (uint32_t w : used) head[w] = 0u; used.clear(); }
+    pool.clear();
+  }
+  uint32_t get(uint32_t w) const { return head.empty() ? fallback.get(w) : head[w]; }
+  void push(uint32_t w, uint32_t dci, Delta delta) {
+    uint32_t& hd = head.empty() ? fallback.upsert(w) : head[w];
+    if (!hd && !head.empty()) used.push_back(w);
+    pool.push_back({dci, hd, delta});
+    hd = uint32_t(pool.size());
+  }
+};
+
+struct CacheSplits {
+  struct Cand {
+    uint32_t cid, hits;
+    double r1, r2, gain, cut_g, cut_u;
+    int32_t cut_delta;
+    bool doc0_hit;
+    uint32_t last_pos = 0;
+    void close_interval(uint32_t sh, uint32_t h, double g, double u) {
+      if (h) gain += double(cut_delta) * (u - cut_u) - double(sh) * double(h) * (g - cut_g);
+    }
+  };
+  std::vector<Cand> cands;
+  FlatMap<uint32_t> index;
+  ActiveByToken<uint32_t> active;
+
+  explicit CacheSplits(uint32_t V) : active(V, 512) { cands.reserve(256); }
+  void clear() { active.clear(); index.clear(); cands.clear(); }
+  uint32_t record(uint32_t cid, double rho, bool first) {
+    uint32_t& slot = index.upsert(cid);
+    if (!slot) {
+      cands.push_back({cid, 1u, rho, rho * rho, 0.0, 0.0, 0.0, 0, first});
+      slot = uint32_t(cands.size());
+    } else {
+      auto& ds = cands[slot - 1u];
+      ++ds.hits;
+      ds.r1 += rho;
+      ds.r2 += rho * rho;
+      ds.doc0_hit |= first;
+    }
+    return slot - 1u;
+  }
+  void activate(uint32_t dci, uint32_t w, const uint32_t* seq, uint32_t len) {
+    for (uint32_t j = 0; j < len; ++j) {
+      const uint32_t pc = seq[j];
+      if (pc == w || std::find(seq, seq + j, pc) != seq + j) continue;
+      active.push(pc, dci, uint32_t(std::count(seq + j, seq + len, pc)));
+    }
+  }
+};
+
 template <typename IdxT> struct PerturbTurboEngine : PerturbTurboBase<IdxT> {
   using Base = PerturbTurboBase<IdxT>;
   using CM = typename Base::CM;
@@ -14058,7 +13917,6 @@ template <typename IdxT> struct PerturbTurboEngine : PerturbTurboBase<IdxT> {
   using Edge = typename Base::Edge;
   using ExclNode = typename Base::ExclNode;
   using ExclTable = typename Base::ExclTable;
-  using DocWalkBuf = typename Base::DocWalkBuf;
   using CandHot = typename Base::CandHot;
   using CandExt3 = typename Base::CandExt3;
   using CandidateIndex = typename Base::CandidateIndex;
@@ -14083,7 +13941,7 @@ template <typename IdxT> struct PerturbTurboEngine : PerturbTurboBase<IdxT> {
         Base::rem_cstar, Base::continuation_base_v, Base::empirical_base_v,
         Base::m, Base::em_cfg_, Base::n_states, Base::E_out, Base::active_vocab_cnt,
         Base::ref_of, Base::prefetch_corpus, Base::batch_bkt_edge_search, Base::batch_r1_fwd,
-        Base::flat_cont_n3, Base::walk_docs_batch,
+        Base::flat_cont_n3,
         Base::cursor_ref, Base::exact_cursor, Base::extend_exact, Base::prefetch_cand_hot, Base::cs1_to_lc, Base::prefetch_lp2_ref,
         Base::exact_ov_at, Base::append_merged_row, Base::base_tot_for_cand, Base::try_get_int1_fast, Base::walk_j_interval,
         Base::finish_bridge_n3_impl, Base::del_bridge_layer, Base::prepare_candidates, Base::scan_corpus_pre,
@@ -16488,33 +16346,17 @@ template <typename IdxT> struct PerturbTurboEngine : PerturbTurboBase<IdxT> {
   void scan_docs(const LooCtx& ctx, DocSchedule& schedule, bool use_cached_rep, ExclTable& ex, ProcessDoc&& process_doc) const {
     const bool walk = ctx.use_loo && !use_cached_rep;
     const size_t batch = walk ? 12u : 8u;
-    std::vector<DocWalkBuf> bufs(walk ? batch : 0u);
-    std::vector<uint32_t> doc_buf;
+    typename CM::WalkScratch buf;
     auto run = [&](size_t lo, size_t n) {
-      if (!walk) {
-        for (size_t j = 0; j < n; ++j) {
-          const uint32_t d = ctx.doc_order[lo + j];
-          process_doc(d, m.doc_view(m.doc_starts[d] + 1, m.doc_starts[d + 1], doc_buf), nullptr);
-        }
-        return;
-      }
-      for (size_t j = 0; j < n; ++j) {
-        const uint32_t d = ctx.doc_order[lo + j];
-        auto& wb = bufs[j];
-        wb.beg = m.doc_starts[d] + 1;
-        wb.end = m.doc_starts[d + 1];
-        m.doc_view(wb.beg, wb.end, wb.doc);
-      }
-      walk_docs_batch(bufs.data(), int(n));
-      for (size_t j = 0; j < n; ++j) process_doc(ctx.doc_order[lo + j], bufs[j].doc.data(), &bufs[j]);
+      m.walk_reps(ctx.doc_order, lo, lo + n, walk, buf, process_doc);
     };
     for (size_t i; (i = schedule.next_heavy.fetch_add(1, std::memory_order_relaxed)) < schedule.heavy_cut; ) {
       run(i, 1u);
       const uint32_t d = ctx.doc_order[i];
       if (m.doc_starts[d + 1] - m.doc_starts[d] > 4096) {
         ex.shrink_if_large();
-        if (walk) bufs[0].shrink_if_large();
-        else if (doc_buf.capacity() > 16384) std::vector<uint32_t>().swap(doc_buf);
+        if (buf.docs[0].capacity() > 16384) std::vector<uint32_t>().swap(buf.docs[0]);
+        buf.trim_reps(16384);
       }
     }
     const size_t n = ctx.doc_order.size();
@@ -16563,9 +16405,9 @@ template <typename IdxT> struct PerturbTurboEngine : PerturbTurboBase<IdxT> {
         sc.clear();
       };
       AdjointWriter writer(*this, ctx, wk);
-      auto process_doc = [&](uint32_t d, const uint32_t* doc, DocWalkBuf* pre_walk) {
-        const size_t beg = m.doc_starts[d] + 1, end = m.doc_starts[d + 1];
-        const uint32_t L = uint32_t(end - beg);
+      auto process_doc = [&](const typename CM::BatchDocSpan& span, typename CM::RepView reps) {
+        const uint32_t d = ctx.doc_order[span.idx], L = span.len;
+        const uint32_t* doc = span.ptr;
         bool doc_has_cand = true;
         uint8_t any_act = 0;
         if constexpr (Sparse) {
@@ -16575,8 +16417,8 @@ template <typename IdxT> struct PerturbTurboEngine : PerturbTurboBase<IdxT> {
             break;
           }
         }
-        if (Sparse && !doc_has_cand) this->template build_doc_excl<false>(pre_walk, doc, beg, end, ex);
-        else this->template build_doc_excl<true>(pre_walk, doc, beg, end, ex);
+        if (Sparse && !doc_has_cand) m.template build_fast_excl_t<false, true>(span, reps, ex);
+        else m.template build_fast_excl_t<true, true>(span, reps, ex);
         if constexpr (Sparse) {
           node_act.resize(ex.nodes.size());
           for (size_t vi = 0; vi < ex.nodes.size(); ++vi) {
@@ -16590,7 +16432,7 @@ template <typename IdxT> struct PerturbTurboEngine : PerturbTurboBase<IdxT> {
         const uint64_t Z0 = totals.continuations, Nraw = totals.tokens;
         const double invZ0 = Z0 > 0 ? 1.0 / double(Z0) : 0.0, invZ_emp = 1.0 / (double(Nraw) + kUnigramEps * double(m.V));
         const double prior_mass = gen.expands_vocab ? (Z0 ? kUnigramEps : 1.0) / double(m.V) : 0.0;
-        AdjointDoc<true> adj{stats, d, beg, invZ0, invZ_emp, prior_mass};
+        AdjointDoc<true> adj{stats, d, span.beg, invZ0, invZ_emp, prior_mass};
         auto& [doc_r1, doc_r2, doc_G_Nraw, doc0_ae] = adj.sum;
         typename CM::LooWalkState ws;
         uint32_t prev_w = m.V;
@@ -16808,39 +16650,17 @@ template <typename IdxT> struct PerturbTurboEngine : PerturbTurboBase<IdxT> {
     const uint64_t* act_v2_bp = sparse ? ctx.act_v2_bits.data() : nullptr;
     DocSchedule schedule(ctx);
     const double base_uniform = kUnigramEps / double(m.V), inv_V = 1.0 / double(m.V);
-    const bool direct_v = (m.V <= doc_cache::kDirectVMax);
     parallel_for(size_t(nt), nt, [&](size_t, size_t, int tid_i) {
       auto& wk = workers[size_t(tid_i)];
       const auto& gen = ctx.gen;
       const bool has_gen = (gen.n_gen > 0u);
       wk.init(ctx.n_cands, m.V, gen.n_gen);
       GenDoc<true, LOO> gen_doc(gen, wk, m.V);
-      struct GenActiveEnt { uint32_t dci, next; int32_t net_delta; };
       gated::GenMatchHistory gen_history;
-      std::vector<uint32_t> gen_act_head(has_gen && direct_v ? m.V : 0u, 0u), gen_act_used;
-      FlatMap<uint32_t, 1024> gen_act_head_fb;
-      std::vector<GenActiveEnt> gen_active_pool;
+      ActiveByToken<int32_t> gen_active(has_gen ? m.V : 0u, has_gen ? 256 : 0);
       MatchScratch match;
       gated::GenMatchPath prev_matches;
-      if (has_gen) {
-        gen_history.nodes.reserve(256);
-        gen_active_pool.reserve(256);
-      }
-      auto gen_act_get = [&](uint32_t tok) __attribute__((always_inline)) -> uint32_t {
-        return direct_v ? gen_act_head[tok] : gen_act_head_fb.get(tok);
-      };
-      auto gen_act_push = [&](uint32_t tok, uint32_t dci, int32_t net_delta) __attribute__((always_inline)) {
-        if (direct_v) {
-          uint32_t& hd = gen_act_head[tok];
-          if (!hd) gen_act_used.push_back(tok);
-          gen_active_pool.push_back({dci, hd, net_delta});
-          hd = uint32_t(gen_active_pool.size());
-        } else {
-          uint32_t& hd = gen_act_head_fb.upsert(tok);
-          gen_active_pool.push_back({dci, hd, net_delta});
-          hd = uint32_t(gen_active_pool.size());
-        }
-      };
+      if (has_gen) gen_history.nodes.reserve(256);
       ExclTable ex;
       FastTransCache<IdxT> ftc;
       const FastStats<LOO> stats{m, LOO ? &ex : nullptr, n_states, active_vocab_cnt};
@@ -16853,57 +16673,20 @@ template <typename IdxT> struct PerturbTurboEngine : PerturbTurboBase<IdxT> {
       doc_cache::State cache;
       cache.init(m.V);
       doc_cache::QueryPath orig_path;
-      std::vector<uint32_t> act_head(direct_v ? m.V : 0u, 0u), act_used, uni_lpos(direct_v ? m.V : 0u, 0u);
-      FlatMap<uint32_t, 1024> act_head_fb, uni_lpos_fb;
-      struct ActiveEnt { uint32_t dci, mult, next; };
-      std::vector<ActiveEnt> active_pool;
-      active_pool.reserve(512);
-      auto act_get = [&](uint32_t tok) __attribute__((always_inline)) -> uint32_t {
-        return direct_v ? act_head[tok] : act_head_fb.get(tok);
-      };
-      auto act_push = [&](uint32_t tok, uint32_t dci, uint32_t mult) __attribute__((always_inline)) {
-        if (direct_v) {
-          uint32_t& hd = act_head[tok];
-          if (!hd) act_used.push_back(tok);
-          active_pool.push_back({dci, mult, hd});
-          hd = uint32_t(active_pool.size());
-        } else {
-          uint32_t& hd = act_head_fb.upsert(tok);
-          active_pool.push_back({dci, mult, hd});
-          hd = uint32_t(active_pool.size());
-        }
-      };
-      auto lpos_get = [&](uint32_t tok) __attribute__((always_inline)) -> uint32_t {
-        if (direct_v) return uni_lpos[tok];
-        const uint32_t v = uni_lpos_fb.get(tok);
-        return v ? (v - 1u) : 0u;
-      };
-      auto lpos_set = [&](uint32_t tok, uint32_t pos) __attribute__((always_inline)) {
-        if (direct_v) uni_lpos[tok] = pos;
-        else uni_lpos_fb.upsert(tok) = pos + 1u;
-      };
+      CacheSplits split_doc(m.V);
       std::vector<RgItem> active_wins, next_wins;
       std::vector<Cursor> rg_mc_cur, rg_mc_nxt;
       active_wins.reserve(64);
       next_wins.reserve(64);
       rg_mc_cur.reserve(64);
       rg_mc_nxt.reserve(64);
-      struct CacheDocCand {
-        uint32_t cid, hits;
-        double r1, r2, gain, cut_g, cut_u;
-        int32_t cut_delta;
-        bool doc0_hit;
-      };
-      FlatMap<uint32_t, 1024> doc_cid_map;
-      std::vector<CacheDocCand> doc_cands;
-      doc_cands.reserve(256);
       StepOutT<kH> step_out;
       AdjointWriter writer(*this, ctx, wk);
-      auto process_doc = [&](uint32_t d, const uint32_t* doc, DocWalkBuf* pre_walk) {
-        const size_t beg = m.doc_starts[d] + 1, end = m.doc_starts[d + 1];
-        const uint32_t L = uint32_t(end - beg);
+      auto process_doc = [&](const typename CM::BatchDocSpan& span, typename CM::RepView reps) {
+        const uint32_t d = ctx.doc_order[span.idx], L = span.len;
+        const uint32_t* doc = span.ptr;
         if constexpr (LOO) {
-          this->template build_doc_excl<true>(pre_walk, doc, beg, end, ex);
+          m.template build_fast_excl_t<true, true>(span, reps, ex);
           if (sparse) {
             node_act.resize(ex.nodes.size());
             for (size_t vi = 0; vi < ex.nodes.size(); ++vi) {
@@ -16917,29 +16700,19 @@ template <typename IdxT> struct PerturbTurboEngine : PerturbTurboBase<IdxT> {
         const double invZ0 = Z0 > 0 ? 1.0 / double(Z0) : 0.0, invZ_emp = 1.0 / (double(Nraw) + kUnigramEps * double(m.V));
         memo.doc = d;
         cache.reset();
-        if (direct_v) { for (uint32_t tok : act_used) act_head[tok] = 0u; act_used.clear(); }
-        else { act_head_fb.clear(); uni_lpos_fb.clear(); }
-        active_pool.clear();
+        split_doc.clear();
         active_wins.clear();
         next_wins.clear();
         rg_mc_cur.clear();
         rg_mc_nxt.clear();
-        doc_cid_map.clear();
-        doc_cands.clear();
         if (__builtin_expect(has_gen, 0)) {
-          if (direct_v) {
-            for (uint32_t tok : gen_act_used) gen_act_head[tok] = 0u;
-            gen_act_used.clear();
-          } else {
-            gen_act_head_fb.clear();
-          }
-          gen_active_pool.clear();
+          gen_active.clear();
           gen_history.clear();
           gen_doc.reset(doc, L);
         }
         double before_g = 0.0, before_u = 0.0;
         const double prior_mass = gen.expands_vocab ? (Z0 ? kUnigramEps : 1.0) / double(m.V) : 0.0;
-        AdjointDoc<LOO> adj{stats, d, beg, invZ0, invZ_emp, prior_mass};
+        AdjointDoc<LOO> adj{stats, d, span.beg, invZ0, invZ_emp, prior_mass};
         auto& [doc_r1, doc_r2, doc_G_Nraw, doc0_ae] = adj.sum;
         const uint32_t doc0_word = doc[0];
         typename CM::LooWalkState ws;
@@ -16948,11 +16721,6 @@ template <typename IdxT> struct PerturbTurboEngine : PerturbTurboBase<IdxT> {
         uint32_t head_cur = (L > 0) ? splits.head[doc[0]] : 0u, head_nxt = (L > 1) ? splits.head[doc[1]] : 0u;
         if (head_cur) __builtin_prefetch(splits.hot.data() + (head_cur - 1u), 0, 1);
         if (head_nxt) __builtin_prefetch(splits.hot.data() + (head_nxt - 1u), 0, 1);
-        auto close_interval = [&](CacheDocCand& ds, uint32_t h_cnt) __attribute__((always_inline)) {
-          if (!h_cnt) return;
-          ds.gain += double(ds.cut_delta) * (before_u - ds.cut_u)
-                   - double(splits.shift(ds.cid)) * double(h_cnt) * (before_g - ds.cut_g);
-        };
         for (uint32_t i = 0u; i < L; ++i) {
           const uint32_t w = doc[i], head_w = head_cur;
           head_cur = head_nxt;
@@ -17026,11 +16794,11 @@ template <typename IdxT> struct PerturbTurboEngine : PerturbTurboBase<IdxT> {
           const auto pos = writer.record(sparse, adj, i, w, prev_w, pred, base_p, c_emp0, &cap, &qout);
           const double pos_rho0 = pos.rho, pos_prior = pos.prior;
           if (i >= 1u) {
-            for (uint32_t e = act_get(w); e; e = active_pool[e - 1u].next) {
-              const auto& ent = active_pool[e - 1u];
-              auto& ds = doc_cands[ent.dci];
+            for (uint32_t e = split_doc.active.get(w); e; e = split_doc.active.pool[e - 1u].next) {
+              const auto& ent = split_doc.active.pool[e - 1u];
+              auto& ds = split_doc.cands[ent.dci];
               const uint32_t src_w = splits.words[ds.cid], h_src = cache.rt.uni_get(src_w);
-              const uint32_t delta_c = ent.mult * h_src;
+              const uint32_t delta_c = ent.delta * h_src;
               if (delta_c) ds.gain += gated::cache_hit_gain_corr(qout, em_cfg_, bits_00, i, delta_c, splits.shift(ds.cid) * h_src, ds.cut_delta);
               if (qout.c0 == 0u) { ds.gain += (through_u - ds.cut_u); --ds.cut_delta; }
             }
@@ -17120,7 +16888,7 @@ template <typename IdxT> struct PerturbTurboEngine : PerturbTurboBase<IdxT> {
               const double rb_ref = ch_g_bref * step_out.tail[t].b_ref;
               const double P11 = gated::cache_right_step<true>(
                   cache, doc, i, m.V, w, t, 1u, seq_ev, len_ev, 0u, rp, rb_ref, qout, em_cfg_, orig_path, nullptr);
-              if (P11 != qout.P) doc_cands[ev.dci].gain += bits_00 - fast_token_bits(P11);
+              if (P11 != qout.P) split_doc.cands[ev.dci].gain += bits_00 - fast_token_bits(P11);
             }
           }
           if (const uint32_t head = head_w) {
@@ -17132,31 +16900,18 @@ template <typename IdxT> struct PerturbTurboEngine : PerturbTurboBase<IdxT> {
             const bool left_base_ok = (LOO && i > 0u && !ct_before.in_p2 && cur_cache.n > 0u && cur_cache.n < 16u &&
                                   cur_cache.s[0].v == ct_before.v3 && cur_cache.s[0].k == ct_before.l2);
             const uint32_t h_src = qout.c0;
-            const uint32_t last_w_p = h_src ? lpos_get(w) : 0u;
             for (uint32_t ch_l = head; ch_l; ch_l = splits.next[ch_l]) {
               const uint32_t cid = ch_l - 1u;
               const CandHot& ch_c = splits.hot[cid];
               const uint32_t len_b = ch_c.len_b, sh = len_b - 1u;
               const uint32_t* seq = splits.sequence(cid);
-              uint32_t& dslot = doc_cid_map.upsert(cid);
-              uint32_t dci;
-              if (!dslot) {
-                dci = uint32_t(doc_cands.size());
-                dslot = dci + 1u;
-                doc_cands.push_back({cid, 1u, pos_rho0, pos_rho0 * pos_rho0, 0.0, through_g, through_u, 0, i == 0u});
-              }
-              else {
-                dci = dslot - 1u;
-                auto& ds = doc_cands[dci];
-                ++ds.hits;
-                ds.r1 += pos_rho0;
-                ds.r2 += pos_rho0 * pos_rho0;
-                ds.doc0_hit |= (i == 0u);
-              }
-              auto& ds = doc_cands[dci];
+              const uint32_t dci = split_doc.record(cid, pos_rho0, i == 0u);
+              auto& ds = split_doc.cands[dci];
+              const uint32_t last_w_p = ds.last_pos;
+              ds.last_pos = i;
               uint32_t U_cur = qout.U0;
               if (h_src > 0u) {
-                close_interval(ds, h_src);
+                ds.close_interval(sh, h_src, before_g, before_u);
                 U_cur = uint32_t(int64_t(qout.U0) + int64_t(ds.cut_delta));
               }
               ds.cut_g = through_g;
@@ -17271,16 +17026,7 @@ template <typename IdxT> struct PerturbTurboEngine : PerturbTurboBase<IdxT> {
               ds.gain += bits_00 - cost;
               if (h_src == 0u) {
                 ds.cut_delta = int32_t(U_cur) - int32_t(qout.U0) - 1;
-                for (uint32_t j = 0u; j < len_b; ++j) {
-                  const uint32_t pc = seq[j];
-                  if (pc == w) continue;
-                  bool dup = false;
-                  for (uint32_t q = 0u; q < j; ++q) if (seq[q] == pc) { dup = true; break; }
-                  if (dup) continue;
-                  uint32_t mult = 1u;
-                  for (uint32_t q = j + 1u; q < len_b; ++q) if (seq[q] == pc) ++mult;
-                  act_push(pc, dci, mult);
-                }
+                split_doc.activate(dci, w, seq, len_b);
               }
               if (has_next) {
                 bool any_c = false;
@@ -17335,7 +17081,7 @@ template <typename IdxT> struct PerturbTurboEngine : PerturbTurboBase<IdxT> {
                 for (uint32_t ti = 0; ti < gm.n_freq; ++ti) {
                   const auto [tk, net, n_src] = gm.freq[ti];
                   if (n_src && cache.rt.uni_get(tk) == 0u) ++src_unseen;
-                  if (net) gen_act_push(tk, dci, net);
+                  if (net) gen_active.push(tk, dci, net);
                 }
                 gs.cut_delta = int32_t(U_cur) - int32_t(qout.U0) - int32_t(src_unseen);
               }
@@ -17344,18 +17090,18 @@ template <typename IdxT> struct PerturbTurboEngine : PerturbTurboBase<IdxT> {
             gen_doc.advance(i, bits_00, pos_rho0, pos_prior, match_cost, through_g, through_u);
             // Unigram cache correction at untouched positions for active general rules
             if (i >= 1u && w < m.V) {
-              for (uint32_t e = gen_act_get(w); e; e = gen_active_pool[e - 1u].next) {
-                const auto& ent = gen_active_pool[e - 1u];
+              for (uint32_t e = gen_active.get(w); e; e = gen_active.pool[e - 1u].next) {
+                const auto& ent = gen_active.pool[e - 1u];
                 auto& gs = gen_doc.cands[ent.dci];
                 if (i < gs.last_end || !gs.hits_done) continue;
                 const auto& gm = gen.meta[gs.gid];
-                const int64_t dc = int64_t(ent.net_delta) * int64_t(gs.hits_done);
+                const int64_t dc = int64_t(ent.delta) * int64_t(gs.hits_done);
                 const int64_t dZ = int64_t(int32_t(gm.q) - int32_t(gm.p)) * int64_t(gs.hits_done);
-                gs.gain += gated::cache_hit_gain_corr_signed(qout, em_cfg_, bits_00, i, dc, dZ, gs.cut_delta);
-                if (ent.net_delta > 0 && qout.c0 == 0u) {
+                gs.gain += gated::cache_hit_gain_corr(qout, em_cfg_, bits_00, i, dc, dZ, gs.cut_delta);
+                if (ent.delta > 0 && qout.c0 == 0u) {
                   gs.gain += (through_u - gs.cut_u);
                   --gs.cut_delta;
-                } else if (ent.net_delta < 0 && qout.c0 > 0u && int64_t(qout.c0) + dc <= 0) {
+                } else if (ent.delta < 0 && qout.c0 > 0u && int64_t(qout.c0) + dc <= 0) {
                   gs.gain -= (through_u - gs.cut_u);
                   ++gs.cut_delta;
                 }
@@ -17373,11 +17119,8 @@ template <typename IdxT> struct PerturbTurboEngine : PerturbTurboBase<IdxT> {
           }
           before_g = through_g;
           before_u = through_u;
-          if (i == 0u) { if (L > 1u) { cache.observe_first(w); lpos_set(w, 0u); } }
-          else {
-            cache.update_from_path(doc, i, w, orig_path);
-            lpos_set(w, i);
-          }
+          if (i) cache.update_from_path(doc, i, w, orig_path);
+          else if (L > 1u) cache.observe_first(w);
           active_wins.swap(next_wins);
           next_wins.clear();
           rg_mc_cur.swap(rg_mc_nxt);
@@ -17388,8 +17131,8 @@ template <typename IdxT> struct PerturbTurboEngine : PerturbTurboBase<IdxT> {
         ctx.R2_Z[d] = doc_r2;
         ctx.G_Nraw[d] = doc_G_Nraw;
         ctx.base_lost[d] = LOO ? uint32_t(ex.lost_c1) : 0u;
-        for (auto& ds : doc_cands) {
-          if (L > 1u) close_interval(ds, cache.rt.uni_get(splits.words[ds.cid]));
+        for (auto& ds : split_doc.cands) {
+          if (L > 1u) ds.close_interval(splits.shift(ds.cid), cache.rt.uni_get(splits.words[ds.cid]), before_g, before_u);
           writer.finish_split(adj, doc0_word, ds);
         }
         if (__builtin_expect(has_gen, 0)) gen_doc.finish_doc(ctx, d, doc0_ae, before_g, before_u);
@@ -17935,35 +17678,12 @@ void dispatch_unigram_cache_gains(CompactModel<IdxT>& m, const std::vector<const
     auto& wk = workers[size_t(tid)];
     doc_cache::RootTable cache;
     cache.init(m.V);
-    std::vector<uint32_t> doc_buf, act_head(direct_v ? m.V : 0u, 0u), act_used, dcnt(direct_v ? m.V : 0u, 0u), dcnt_used;
-    FlatMap<uint32_t, 1024> act_head_fb, dcnt_fb;
-    struct ActEnt { uint32_t dci, mult, next; };
-    std::vector<ActEnt> act_pool;
-    act_pool.reserve(512);
-    struct DC {
-      uint32_t cid, hits;
-      double r1, r2, gain, cut_g, cut_u;
-      int32_t cut_delta;
-    };
-    FlatMap<uint32_t, 1024> dc_map;
-    std::vector<DC> dcands;
-    dcands.reserve(256);
+    std::vector<uint32_t> doc_buf, dcnt(direct_v ? m.V : 0u, 0u), dcnt_used;
+    FlatMap<uint32_t, 1024> dcnt_fb;
+    CacheSplits split_doc(m.V);
     std::vector<BaseWordGradD> doc_w_alpha(direct_v ? m.V : 0u);
     std::vector<uint32_t> doc_w_alpha_used;
     std::unordered_map<uint32_t, BaseWordGradD> doc_w_alpha_fb;
-    auto act_get = [&](uint32_t tok) { return direct_v ? act_head[tok] : act_head_fb.get(tok); };
-    auto act_push = [&](uint32_t tok, uint32_t dci, uint32_t mult) {
-      if (direct_v) {
-        uint32_t& hd = act_head[tok];
-        if (!hd) act_used.push_back(tok);
-        act_pool.push_back({dci, mult, hd});
-        hd = uint32_t(act_pool.size());
-      } else {
-        uint32_t& hd = act_head_fb.upsert(tok);
-        act_pool.push_back({dci, mult, hd});
-        hd = uint32_t(act_pool.size());
-      }
-    };
     for (size_t di; (di = next_d.fetch_add(1, std::memory_order_relaxed)) < doc_order.size(); ) {
       const uint32_t d = doc_order[di];
       const size_t beg = m.doc_starts[d] + 1, end = m.doc_starts[d + 1];
@@ -17993,16 +17713,8 @@ void dispatch_unigram_cache_gains(CompactModel<IdxT>& m, const std::vector<const
       const uint64_t N_fold = loo ? (m.total_tokens - L) : m.total_tokens;
       const double Z_fold = double(N_fold) + epsV, inv_Zf = (N_fold > 0ULL) ? (1.0 / Z_fold) : 0.0;
       cache.clear();
-      if (direct_v) { for (uint32_t t : act_used) act_head[t] = 0u; act_used.clear(); } else act_head_fb.clear();
-      act_pool.clear();
-      dc_map.clear();
-      dcands.clear();
+      split_doc.clear();
       double doc_r1 = 0.0, doc_r2 = 0.0, before_g = 0.0, before_u = 0.0;
-      auto close_iv = [&](DC& ds, uint32_t h_cnt) {
-        if (!h_cnt) return;
-        const uint32_t sh = uint32_t(unique[ds.cid]->to.len - 1u);
-        ds.gain += double(ds.cut_delta) * (before_u - ds.cut_u) - double(sh) * double(h_cnt) * (before_g - ds.cut_g);
-      };
       for (uint32_t i = 0u; i < L; ++i) {
         const uint32_t w = doc[i];
         const uint64_t c_f = glob_cnt[w] - uint64_t(get_dcnt(w));
@@ -18039,11 +17751,11 @@ void dispatch_unigram_cache_gains(CompactModel<IdxT>& m, const std::vector<const
           }
         }
         if (i >= 1u) {
-          for (uint32_t e = act_get(w); e; e = act_pool[e - 1u].next) {
-            const auto& ent = act_pool[e - 1u];
-            auto& ds = dcands[ent.dci];
+          for (uint32_t e = split_doc.active.get(w); e; e = split_doc.active.pool[e - 1u].next) {
+            const auto& ent = split_doc.active.pool[e - 1u];
+            auto& ds = split_doc.cands[ent.dci];
             const uint32_t src_w = unique[ds.cid]->from[0], h_src = cache.uni_get(src_w);
-            const uint64_t delta_c = uint64_t(ent.mult) * h_src;
+            const uint64_t delta_c = uint64_t(ent.delta) * h_src;
             if (delta_c) {
               const uint32_t sh = uint32_t(unique[ds.cid]->to.len - 1u);
               const uint64_t dz = uint64_t(sh) * h_src;
@@ -18051,13 +17763,13 @@ void dispatch_unigram_cache_gains(CompactModel<IdxT>& m, const std::vector<const
               const uint64_t f_w = loo ? (glob_cnt[src_w] - uint64_t(get_dcnt(src_w))) : glob_cnt[src_w];
               const uint64_t N_new = N_fold + uint64_t(sh) * f_w;
               const double Z_new = double(N_new) + epsV;
-              const double p_glob_new = (N_new > 0ULL) ? ((double(c_f + uint64_t(ent.mult) * f_w) + kUnigramEps) / Z_new) : inv_V;
+              const double p_glob_new = (N_new > 0ULL) ? ((double(c_f + uint64_t(ent.delta) * f_w) + kUnigramEps) / Z_new) : inv_V;
               const double p = prefix(i + dz, u, qout.c0 + delta_c, p_glob_new, nullptr);
               ds.gain += bits_00 - fast_token_bits(p) + qout.g_i * double(dz) - qout.u_i * ds.cut_delta;
               if (pos_alpha > 0.0) {
                 ds.r1 += pos_rho;
                 ds.r2 += pos_rho * pos_rho;
-                const double d_eff = double(uint64_t(ent.mult) * f_w) * (Z_fold / Z_new);
+                const double d_eff = double(uint64_t(ent.delta) * f_w) * (Z_fold / Z_new);
                 if (d_eff > 0.0) ds.gain -= fast_log2_pos(1.0 + pos_alpha * d_eff);
               }
             }
@@ -18071,23 +17783,11 @@ void dispatch_unigram_cache_gains(CompactModel<IdxT>& m, const std::vector<const
             const uint32_t cid = ch - 1u;
             const auto& to = unique[cid]->to;
             const uint32_t len_b = uint32_t(to.len), sh = len_b - 1u;
-            uint32_t& dslot = dc_map.upsert(cid);
-            uint32_t dci;
-            if (!dslot) {
-              dci = uint32_t(dcands.size());
-              dslot = dci + 1u;
-              dcands.push_back({cid, 1u, pos_rho, pos_rho * pos_rho, 0.0, through_g, through_u, 0});
-            } else {
-              dci = dslot - 1u;
-              auto& ds = dcands[dci];
-              ++ds.hits;
-              ds.r1 += pos_rho;
-              ds.r2 += pos_rho * pos_rho;
-            }
-            auto& ds = dcands[dci];
+            const uint32_t dci = split_doc.record(cid, pos_rho, i == 0u);
+            auto& ds = split_doc.cands[dci];
             uint32_t U_cur = qout.U0;
             if (h_src > 0u) {
-              close_iv(ds, h_src);
+              ds.close_interval(sh, h_src, before_g, before_u);
               U_cur = uint32_t(int64_t(qout.U0) + int64_t(ds.cut_delta));
             }
             ds.cut_g = through_g;
@@ -18112,16 +17812,7 @@ void dispatch_unigram_cache_gains(CompactModel<IdxT>& m, const std::vector<const
             ds.gain += bits_00 - cost;
             if (h_src == 0u) {
               ds.cut_delta = int32_t(U_cur) - int32_t(qout.U0) - 1;
-              for (uint32_t j = 0u; j < len_b; ++j) {
-                const uint32_t pc = to[j];
-                if (pc == w) continue;
-                bool dup = false;
-                for (uint32_t q = 0u; q < j; ++q) if (to[q] == pc) { dup = true; break; }
-                if (dup) continue;
-                uint32_t mult = 1u;
-                for (uint32_t q = j + 1u; q < len_b; ++q) if (to[q] == pc) ++mult;
-                act_push(pc, dci, mult);
-              }
+              split_doc.activate(dci, w, to.begin(), len_b);
             }
           }
         }
@@ -18165,9 +17856,9 @@ void dispatch_unigram_cache_gains(CompactModel<IdxT>& m, const std::vector<const
         }
         wk.gain[cid] -= adj;
       };
-      for (auto& ds : dcands) {
+      for (auto& ds : split_doc.cands) {
         const uint32_t cid = ds.cid, w = unique[cid]->from[0];
-        if (L > 1u) close_iv(ds, cache.uni_get(w));
+        if (L > 1u) ds.close_interval(uint32_t(unique[cid]->to.len - 1u), cache.uni_get(w), before_g, before_u);
         wk.gain[cid] += ds.gain;
         if (loo && N_fold) correct_fold(cid, ds.hits, std::max(0.0, doc_r1 - ds.r1), std::max(0.0, doc_r2 - ds.r2));
         auto& lk = locks[cid & 2047u];

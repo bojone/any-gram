@@ -135,7 +135,7 @@ struct Tape {
   template <bool FirstOrder>
   void unigram(uint32_t bin, uint32_t i, uint32_t U, uint32_t c) {
     UniCacheBack b;
-    const double value = uni_cache_step<true, FirstOrder>(p, cfg, bin, i, U, c, &b);
+    const double value = cache_uni_step<FirstOrder>(p, cfg, bin, i, U, c, &b);
     gate(value, b.idx_pi0, b.q0_loc, b.has_phi0, b.idx_phi0, b.q0_exc - b.q0_unif);
   }
 
@@ -152,7 +152,7 @@ Params pullback(const Model& m, const Cfg& cfg, const Direction& dir) {
   std::vector<size_t> docs(m.n_docs);
   std::iota(docs.begin(), docs.end(), 0);
   std::vector<Params> grads(m.threads);
-  m.run_corpus_loo_batches(docs, m.threads, [](int) {}, [&](int tid, auto run) {
+  m.run_corpus_loo_batches(docs, m.threads, [&](int tid, auto run) {
     Tape tape{cfg, dir, grads[tid]};
     doc_cache::State cs;
     cs.init(m.V);
@@ -189,7 +189,7 @@ Params pullback(const Model& m, const Cfg& cfg, const Direction& dir) {
         tape.backward();
         m.advance_loo_walk_state(ex, ws, i);
       }
-    }, []() {});
+    });
   });
   Params sum{};
   for (const auto& g : grads) for (size_t j = 0; j < kTotalNP; ++j) sum[j] += g[j];

@@ -537,9 +537,9 @@ $$
 
 最后一项补上每个新增词种在消失前的贡献。图中第二个区间是 $`(2,7)`$，$`J=\lbrace3,5\rbrace`$，篇末词种数差为 $`-1`$。代入上式，种类数项为 $`I_u(2,7)-I_u(2,4)-I_u(2,6)=-u_3+u_6`$。源码中的 `close_interval` 使用增益符号，输出比特增量时再取反。
 
-有了前缀和，每个区间求和与每次首现修正都只需常数次运算。整篇的工作量还包括扫描、登记子词和遍历当前词对应的候选列表 `active_pool`。
+有了前缀和，每个区间求和与每次首现修正都只需常数次运算。整篇的工作量还包括扫描、登记子词和遍历当前词对应的候选列表 `split_doc.active.pool`。
 
-**命中修正（`cache_hit_gain_corr`）。** 在图中的位置 3 和 5，已拆出的 `a`、`b` 还会改变待预测词自身的频次。当待预测词是拆分子词且 $`\Delta c \gt 0`$ 时，`active_pool` 已经定位到受影响的候选。此时 `cache_hit_gain_corr` 用更新后的三元组 $`(Z_0 + \Delta Z, U_0 + \Delta U, c_0 + \Delta c)`$ 重新调用 `cache_uni_step`（同时处理 `u0_bin` 跨桶及 $`Z_0 = U_0 \to Z_0 \gt U_0`$ 激活），令 $`P'_{\mathrm{pre}} = \max\bigl(0, P + K_{\mathrm{suf}}(p'_{\mathrm{uni}} - p_{\mathrm{uni}})\bigr)`$，扣掉区间求和将计入的线性份额，按公开符号得到
+**命中修正（`cache_hit_gain_corr`）。** 在图中的位置 3 和 5，已拆出的 `a`、`b` 还会改变待预测词自身的频次。当待预测词是拆分子词且 $`\Delta c \gt 0`$ 时，`split_doc.active.pool` 已经定位到受影响的候选。此时 `cache_hit_gain_corr` 用更新后的三元组 $`(Z_0 + \Delta Z, U_0 + \Delta U, c_0 + \Delta c)`$ 重新调用 `cache_uni_step`（同时处理 `u0_bin` 跨桶及 $`Z_0 = U_0 \to Z_0 \gt U_0`$ 激活），令 $`P'_{\mathrm{pre}} = \max\bigl(0, P + K_{\mathrm{suf}}(p'_{\mathrm{uni}} - p_{\mathrm{uni}})\bigr)`$，扣掉区间求和将计入的线性份额，按公开符号得到
 
 $$
 \Delta_{\mathrm{hit,corr}}=\bigl[\ell(P'_{\mathrm{pre}})-\ell(P)\bigr]-\bigl(g_i\Delta Z-u_i\Delta U\bigr).
@@ -547,7 +547,7 @@ $$
 
 将修正项和线性项相加，恰好得到固定全局输入与原后缀映射下的词频层精确损失差。对于非目标词位置，若 $`(Z_0, U_0)`$ 跨越 `u0_bin` 阈值，区间求和沿用分桶内的光滑导数 $`(g_i, u_i)`$，这是长程缓存估计的一项近似误差来源；若同一位置的全局回退链或缓存后缀也变化，两者与词频层的交互同样可能带来误差。
 
-**通用替换。** 对已完成 $`h`$ 次匹配的非命中位置，$`\Delta Z=(q-p)h`$，$`\Delta c=a_x h`$（§4.1）。合并可使二者为负，`cache_hit_gain_corr_signed` 允许带符号的修正。例如某词在原前缀中只出现在已被合并的块内，改写后词频为零；当它首次在块外出现时，预测后应把 $`\Delta U`$ 加一。
+**通用替换。** 对已完成 $`h`$ 次匹配的非命中位置，$`\Delta Z=(q-p)h`$，$`\Delta c=a_x h`$（§4.1）。合并可使二者为负，`cache_hit_gain_corr` 允许带符号的修正。例如某词在原前缀中只出现在已被合并的块内，改写后词频为零；当它首次在块外出现时，预测后应把 $`\Delta U`$ 加一。
 
 **独立一阶缓存。** `order=1, cache=True` 的拆分快速路径在子词命中处同时更新经验基底和篇内词频。仅当 `loo >= 0` 且训练折非空时，才对含源词的文档逐篇做折内修正。未命中的文档若篇长至少占训练词数的 1/32，也做此修正（最多 32 篇）；其余未命中文档的分母变化用全局统计近似。
 
@@ -603,10 +603,10 @@ $$
 | 后缀链记录 | `[6.8]` | `StepOutT`、`StepTraceT`、`score_step_fast_loo` |
 | 拆分块与右端桥 | `[6.5]`、`[6.8]` | `del_bridge_layer`、`del_score_step`、`del_score_restored` |
 | 通用替换的命中块与右端重放 | `[6.4]`、`[6.8]` | `GenIndex`、`GenDoc`、`gen_fold`、`gen_score_match`、`gen_score_right` |
-| 通用替换的篇内历史与带符号修正 | `[4b]`、`[6.9]` | `GenMatchHistory`、`cache_replace_step`、`cache_hit_gain_corr_signed` |
+| 通用替换的篇内历史与带符号修正 | `[4b]`、`[6.9]` | `GenMatchHistory`、`cache_replace_step`、`cache_hit_gain_corr` |
 | 候选准备、文档扫描与线程汇总 | `[6.6]`、`[6.8]` | `LooCtx`、`prepare_candidates`、`scan_corpus`、`scan_corpus_local` |
 | 缓存的查询、重放和命中修正 | `[4b]` | `cache_uni_step`、`cache_query_only`、`cache_replace_step`、`cache_right_step`、`cache_hit_gain_corr` |
-| 缓存路径的区间求和 | `[6.9]` | `scan_corpus_cache`、`CacheDocCand`、`close_interval` |
+| 缓存路径的区间求和 | `[6.7]`、`[6.9]` | `ActiveByToken`、`CacheSplits::Cand::close_interval`、`scan_corpus_cache` |
 | 全局计数变化与损失结算 | `[6.7]` | `accumulate_global_adjoint`、`finalize_gains` |
 
 ### 6.3 验证用例与判据
