@@ -8,8 +8,8 @@
 //   [4]  L3055-3374   Online Document-Prefix Cache (PatriciaTrie, Split/Bridge for Turbo)
 //   [4b] L3375-4158   408-Param Hierarchical Gated Model & One-Pass Stationary Calibration
 //   [5]  L4159-8522   ModelBase, CompactModel, Unified EdgeAccel, Gated Scoring/ntp/gen & build_model
-//   [6]  L8523-17953  Perturbation Foundations & PerturbTurboEngine (Wavefront, General p->q, 4 Emit -> 3 Settle)
-//   [7]  L17954-18450 Session (std::variant State Machine) & C ABI (extern "C" ag_*)
+//   [6]  L8523-17510  Perturbation Foundations & PerturbTurboEngine (Wavefront, General p->q, 4 Emit -> 3 Settle)
+//   [7]  L17511-18007 Session (std::variant State Machine) & C ABI (extern "C" ag_*)
 //
 // Training uses the full leave-one-document-out objective. Floating-point reductions may vary.
 //
@@ -10258,7 +10258,7 @@ template <typename IdxT> struct PerturbTurboBase {
   struct alignas(64) CandHot {
     int64_t exact_dT_total = 0;
     uint32_t w = 0, a0 = 0, a1 = 0, a_last = 0, rw_cs = 0, exact_ov_a0 = 0, exact_ov_a0a1 = 0, rcs_a0 = 0;
-    uint32_t rcs_a1 = 0, r_last_deg = 0, ext3_idx = UINT32_MAX;
+    uint32_t rcs_a1 = 0, r_last_deg = 0;
     IdxT r_a0 = 0, r_last = 0, rw_node = 0;
     Affine int1_aff{};
     uint64_t ov_bloom = 0ULL;
@@ -10271,18 +10271,11 @@ template <typename IdxT> struct PerturbTurboBase {
       return {pair01_a, pair01_b, static_cast<typename StateRef::Kind>(pair01_kind)};
     }
     inline BridgeDelta first0_bd() const { return {int64_t(f0_m1), int64_t(f0_m2), int64_t(f0_m3)}; }
-    static constexpr uint8_t kWInB = 1u << 0, kInt1Valid = 1u << 1, kInt1NeedsAv0 = 1u << 2, kInt2Valid = 1u << 3,
-                             kInt2NeedsAv0 = 1u << 4, kInt2M1Valid = 1u << 5, kT0MergeValid = 1u << 6, kHasOv = 1u << 7;
+    static constexpr uint8_t kWInB = 1u << 0, kInt1Valid = 1u << 1, kInt1NeedsAv0 = 1u << 2,
+                             kT0MergeValid = 1u << 6, kHasOv = 1u << 7;
   };
 
   static_assert(sizeof(IdxT) != 4 || sizeof(CandHot) == 128, "CandHot must be 128B for uint32_t");
-
-  struct CandExt3 {
-    Affine int2_aff{}, int2_m1_aff{};
-    StateRef pair01_c2{}, pair12{}, v_a0a1a2{};
-    IdxT r_a1 = 0;
-    uint32_t a2 = 0, rcs_a2 = 0, exact_ov_a0a1a2 = 0;
-  };
 
   struct CandidateIndex {
     std::vector<uint32_t> words, offsets;
@@ -10296,7 +10289,6 @@ template <typename IdxT> struct PerturbTurboBase {
     std::vector<uint8_t> w_in_B;
     std::vector<uint32_t> exact_ov_a0, exact_ov_a0a1, exact_ov_a0a1a2;
     std::vector<CandHot> hot;
-    std::vector<CandExt3> ext3;
     std::vector<double> em_int1_bref;
     std::vector<uint64_t> rw_bloom;
     struct OvEntry {
@@ -10842,10 +10834,6 @@ template <typename IdxT> struct PerturbTurboBase {
     const size_t n_cands = splits.size;
     splits.hot.resize(n_cands);
     splits.rw_bloom.assign(n_cands, UINT64_MAX);
-    std::vector<uint32_t> ext3_map(n_cands, UINT32_MAX);
-    uint32_t n_ext3 = 0;
-    for (size_t c = 0; c < n_cands; ++c) if (splits.root[c] && splits.length(c) >= 3u) ext3_map[c] = n_ext3++;
-    splits.ext3.resize(n_ext3);
     splits.em_int1_bref.assign(n_cands, 1.0);
     const uint64_t av_full = active_vocab_cnt;
     parallel_for(n_cands, n_threads, [&](size_t lo, size_t hi, int) {
@@ -10883,35 +10871,6 @@ template <typename IdxT> struct PerturbTurboBase {
           ch.int1_aff = make_int_aff(ch.r_a0, 1u, pair01_v, ch.rw_cs, ch.exact_ov_a0a1, w_in_b, nav, &splits.em_int1_bref[c]);
           fl |= CandHot::kInt1Valid | (nav ? CandHot::kInt1NeedsAv0 : 0);
         }
-        if (len_b >= 3u) {
-          const uint32_t ei = ext3_map[c], a2 = seq[2], ov012 = splits.exact_ov_a0a1a2[c];
-          ch.ext3_idx = ei;
-          StateRef p01_c2 = pair01_v;
-          if (p01_c2.kind == StateRef::Node3) p01_c2.a = m.clamp_len_flat(p01_c2.a, 2u);
-          const StateRef v3 = p01_c2 ? full.next_ref(p01_c2, a2) : StateRef{}, suf2 = splits.suffix_dst[off + 1u];
-          CandExt3 ext{{}, {}, p01_c2, splits.pair_dst[off + 2u], v3, m.root_trans[ch.a1], a2, m.root_cs[a2], ov012};
-          if (!p01_c2) {
-            if (ch.rw_cs) {
-              Row r{}; r.add(ch.rw_cs);
-              ext.int2_aff = r.layer(ch.rw_cs, m.discounts.at(3u, Discounts::rbin(ch.rw_cs)));
-            }
-            fl |= CandHot::kInt2Valid;
-          } else if (!(p01_c2.kind == StateRef::Node3 && suf2.kind == StateRef::Node3 && p01_c2.a == suf2.a) &&
-                     p01_c2.kind == StateRef::Node3 && (!v3 || v3.kind == StateRef::Node3)) {
-            bool nav = false;
-            ext.int2_aff = make_int_aff(p01_c2.a, 2u, v3, ch.rw_cs, ov012, w_in_b, nav);
-            fl |= CandHot::kInt2Valid | (nav ? CandHot::kInt2NeedsAv0 : 0);
-          }
-          if (ch.a1 != ch.a0 && ch.a1 != ch.a_last && ext.r_a1 && size_t(ext.r_a1) < n_states &&
-              (!ext.pair12 || ext.pair12.kind == StateRef::Node3) && (!v3 || v3.kind == StateRef::Node3)) {
-            Row r = full.node_cont_n3(ext.r_a1, 1u, nullptr).row;
-            const uint32_t cnt = ext.pair12 ? uint32_t(full.cstar_ref(1, ext.pair12, nullptr)) : 0u, merged = cnt + 1u - uint32_t(v3.valid());
-            r.merge_replace(cnt, 0u, merged);
-            if (r.total) ext.int2_m1_aff = r.layer(merged, m.discounts.at(2u, Discounts::rbin(r.total)));
-            fl |= CandHot::kInt2M1Valid;
-          }
-          splits.ext3[ei] = ext;
-        }
         ch.flags = fl;
         ch.rw_node = rw;
         ch.ov_bloom = splits.ov_bloom.empty() ? 0ULL : splits.ov_bloom[c];
@@ -10932,7 +10891,7 @@ template <typename IdxT> struct PerturbTurboBase {
 
   static constexpr uint32_t kCacheHorizon = 8u;
 
-  // ---- [6.5] BatchStepKernel, Left-Split Wavefront & Right-Bridge Scoring ----
+  // ---- [6.5] BatchStepKernel, Right-Bridge Scoring ----
   struct AncCache {
     struct Hop {
       IdxT node = 0;
@@ -11004,54 +10963,6 @@ template <typename IdxT> struct PerturbTurboBase {
             on_item(i, ed, nd);
           });
       }
-    }
-    template <bool UseR1, uint32_t BatchN, typename IsR1Fn, typename R1UFn, typename VFn, typename TokFn, typename DepFn, typename NeedCntFn, typename OnItemFn>
-    [[gnu::always_inline]] inline void step_r1_or_ftc(
-        uint32_t n, [[maybe_unused]] IsR1Fn&& is_r1, [[maybe_unused]] R1UFn&& r1_u_fn,
-        VFn&& v_fn, TokFn&& tok_fn, DepFn&& dep_fn, NeedCntFn&& need_cnt_fn, OnItemFn&& on_item) const {
-      IdxT raw[BatchN], nr_v[BatchN];
-      uint32_t lc[BatchN], nr_tok[BatchN];
-      uint8_t nr_nlc[BatchN];
-      if constexpr (UseR1) {
-        IdxT r1_v[BatchN], od[BatchN];
-        uint32_t r1_k[BatchN], r1_u[BatchN], r1_y[BatchN], nr_k[BatchN], ocs[BatchN], n_r1 = 0u, n_nr = 0u;
-        for (uint32_t k = 0u; k < n; ++k) {
-          raw[k] = IdxT(0);
-          lc[k] = 0u;
-          if (is_r1(k)) {
-            r1_k[n_r1] = k;
-            r1_u[n_r1] = r1_u_fn(k);
-            r1_v[n_r1] = v_fn(k);
-            r1_y[n_r1++] = tok_fn(k);
-          }
-          else {
-            nr_k[n_nr] = k;
-            nr_v[n_nr] = v_fn(k);
-            nr_tok[n_nr] = tok_fn(k);
-            nr_nlc[n_nr++] = uint8_t(need_cnt_fn(k));
-          }
-        }
-        if (n_r1) {
-          eng.batch_r1_fwd(r1_u, r1_v, r1_y, n_r1, od, ocs);
-          for (uint32_t i = 0u; i < n_r1; ++i) {
-            const uint32_t k = r1_k[i];
-            raw[k] = od[i];
-            lc[k] = cs1_to_lc(dep_fn(k), ocs[i]);
-          }
-        }
-        if (n_nr) {
-          eng.batch_trans_ftc(ftc, nr_v, nr_tok, nr_nlc, n_nr, od, ocs);
-          for (uint32_t i = 0u; i < n_nr; ++i) { raw[nr_k[i]] = od[i]; lc[nr_k[i]] = ocs[i]; }
-        }
-      } else {
-        for (uint32_t k = 0u; k < n; ++k) {
-          nr_v[k] = v_fn(k);
-          nr_tok[k] = tok_fn(k);
-          nr_nlc[k] = uint8_t(need_cnt_fn(k));
-        }
-        eng.batch_trans_ftc(ftc, nr_v, nr_tok, nr_nlc, n, raw, lc);
-      }
-      resolve_raw(n, raw, lc, dep_fn, need_cnt_fn, [](uint32_t) {}, on_item);
     }
     template <bool Mixed,
               typename VPFn, typename QFn, typename ExtraPfFn, typename OnContFn, typename OnItemFn>
@@ -11145,55 +11056,6 @@ template <typename IdxT> struct PerturbTurboBase {
           });
       }
     }
-    template <uint32_t Cap,
-              typename RefFn, typename DepFn, typename TokFn, typename NeedFn, typename KnownNaFn, typename OnContFn, typename OnEdgeFn>
-    [[gnu::always_inline]] inline void step_mixed(
-        uint32_t n, RefFn&& ref_fn, DepFn&& dep_fn, TokFn&& tok_fn, NeedFn&& need_fn, KnownNaFn&& known_na_fn, OnContFn&& on_cont, OnEdgeFn&& on_edge) const {
-      uint16_t leaf_q[Cap], p2_q[Cap], n3_q[Cap];
-      uint32_t n_leaf = 0u, n_p2 = 0u, n_n3 = 0u;
-      for (uint32_t q = 0u; q < n; ++q) {
-        const auto k = ref_fn(q).kind;
-        if (k == StateRef::Leaf) leaf_q[n_leaf++] = uint16_t(q);
-        else if (k == StateRef::Pair2) p2_q[n_p2++] = uint16_t(q);
-        else n3_q[n_n3++] = uint16_t(q);
-      }
-      if (n_leaf) {
-        for_prefetched<PF>(n_leaf,
-          [&](uint32_t i) __attribute__((always_inline)) { const size_t p1 = size_t(ref_fn(leaf_q[i]).a) + 1; if (p1 < eng.m.corpus_len) eng.prefetch_corpus(p1); },
-          [&](uint32_t i) __attribute__((always_inline)) {
-            const uint32_t q = leaf_q[i];
-            const size_t p1 = size_t(ref_fn(q).a) + 1;
-            const uint32_t nxt = (p1 < eng.m.corpus_len) ? eng.m.corpus_at(p1) : eng.m.V;
-            on_cont(q, (nxt < eng.m.V) ? ContInfo{Row{1u, {1u, 0u, 0u}}, 1u} : ContInfo{}, uint8_t(0));
-            if (need_fn(q) && nxt == tok_fn(q) && stats.live_leaf(p1))
-              on_edge(q, Edge{StateRef::make_leaf(p1), uint32_t(p1 != size_t(dep_fn(q)))}, nullptr, uint8_t(0));
-          });
-      }
-      if (n_p2) {
-        for_prefetched<PF>(n_p2,
-          [&](uint32_t i) __attribute__((always_inline)) { const uint32_t q = p2_q[i]; eng.prefetch_lp2_ref(ref_fn(q), dep_fn(q)); },
-          [&](uint32_t i) __attribute__((always_inline)) {
-            const uint32_t q = p2_q[i];
-            const StateRef r = ref_fn(q);
-            const uint32_t d = dep_fn(q);
-            on_cont(q, stats.node_cont(r, d), uint8_t(0));
-            if (need_fn(q)) on_edge(q, stats.edge(r, d, tok_fn(q)), nullptr, uint8_t(0));
-          });
-      }
-      if (n_n3) {
-        step_n3<true>(n_n3,
-          [&](uint32_t i) __attribute__((always_inline)) { return ref_fn(n3_q[i]).a; },
-          [&](uint32_t i) __attribute__((always_inline)) -> N3Query {
-            const uint32_t q = n3_q[i];
-            return {ref_fn(q).a, dep_fn(q), tok_fn(q), need_fn(q), known_na_fn(q)};
-          },
-          [](uint32_t) __attribute__((always_inline)) {},
-          [&](uint32_t i, const ContInfo& ci, uint8_t flg) __attribute__((always_inline)) { on_cont(n3_q[i], ci, flg); },
-          [&](uint32_t i, const ContInfo&, const Edge& ed, const ExclNode*, const ExclNode* nd, uint8_t flg) __attribute__((always_inline)) {
-            on_edge(n3_q[i], ed, nd, flg);
-          });
-      }
-    }
   };
 
   inline int exact_ov_at(
@@ -11261,14 +11123,6 @@ template <typename IdxT> struct PerturbTurboBase {
     }
   }
 
-  struct LeftSplitJob {
-    uint32_t cid, dci, prev_w, w_rcs, a0, a1, a2, cs_off, ct_l, ct_l2;
-    size_t ct_leaf_pos;
-    double pred_p, pred_backoff, orig_base, bits;
-    uint16_t cn;
-    uint8_t alive, ct_in_leaf;
-  };
-
   struct CurStep {
     IdxT v = 0;
     uint32_t k = 0, floor = 0, deg = 0, cw = 0, par_cs = 0;
@@ -11281,23 +11135,6 @@ template <typename IdxT> struct PerturbTurboBase {
     CurStep s[16]{};
     uint32_t n = 0;
   };
-
-  template <uint32_t BatchN = 64u> struct LeftBatchScratch {
-    static constexpr uint32_t kBatch = BatchN, kCsCap = kBatch * 16u;
-    LeftSplitJob jobs[kBatch];
-    CurStep cs_pool[kCsCap];
-    uint32_t n_jobs = 0, n_cs = 0;
-    double cost_out[kBatch];
-    Edge fst_bot[kBatch];
-    const ExclNode* bot_nd[kBatch];
-    Edge fst_arr[kBatch][16];
-    const ExclNode* fst_nd[kBatch][16];
-    inline void clear() { n_jobs = 0; n_cs = 0; }
-  };
-
-  using Left2BatchScratch = LeftBatchScratch<64u>;
-
-  using Left3BatchScratch = LeftBatchScratch<32u>;
 
   struct BridgeArgs {
     const StateRef& wc_ref;
@@ -12719,7 +12556,6 @@ template <typename IdxT> struct PerturbTurboBase {
       });
     }
     free_vec(splits.hot);
-    free_vec(splits.ext3);
     free_vec(splits.em_int1_bref);
     free_vec(splits.rw_bloom);
     free_vec(splits.first);
@@ -13918,7 +13754,6 @@ template <typename IdxT> struct PerturbTurboEngine : PerturbTurboBase<IdxT> {
   using ExclNode = typename Base::ExclNode;
   using ExclTable = typename Base::ExclTable;
   using CandHot = typename Base::CandHot;
-  using CandExt3 = typename Base::CandExt3;
   using CandidateIndex = typename Base::CandidateIndex;
   using GenRuleMeta = typename Base::GenRuleMeta;
   using GenIndex = typename Base::GenIndex;
@@ -13926,17 +13761,12 @@ template <typename IdxT> struct PerturbTurboEngine : PerturbTurboBase<IdxT> {
   using BridgeMemo = typename Base::BridgeMemo;
   using AncCache = typename Base::AncCache;
   using N3Query = typename Base::N3Query;
-  using LeftSplitJob = typename Base::LeftSplitJob;
-  using CurStep = typename Base::CurStep;
   using CurStepCache = typename Base::CurStepCache;
-  using Left2BatchScratch = typename Base::Left2BatchScratch;
-  using Left3BatchScratch = typename Base::Left3BatchScratch;
   using SparseEdgeMap = typename Base::SparseEdgeMap;
   using LooCtx = typename Base::LooCtx;
   using WorkerOut = typename Base::WorkerOut;
   template <bool LOO> using FastStats = typename Base::template FastStats<LOO>;
   template <uint32_t PF = 10u, uint32_t kChunk = 256u> using BatchStepKernel = typename Base::template BatchStepKernel<PF, kChunk>;
-  template <uint32_t BatchN = 64u> using LeftBatchScratch = typename Base::template LeftBatchScratch<BatchN>;
   using Base::kDeleteHorizon, Base::kCacheHorizon, Base::kMaxB, Base::bref_unif, Base::bref_cont,
         Base::rem_cstar, Base::continuation_base_v, Base::empirical_base_v,
         Base::m, Base::em_cfg_, Base::n_states, Base::E_out, Base::active_vocab_cnt,
@@ -14312,9 +14142,10 @@ template <typename IdxT> struct PerturbTurboEngine : PerturbTurboBase<IdxT> {
     return {chain.apply(base_out), chain.keep, b_ref_tot};
   }
 
-  template <bool LOO = true> Prediction del_score_step(
+  template <bool LOO = true, bool Short = false> Prediction del_score_step(
       const FastStats<LOO>& stats, const Cursor& st, uint32_t pos, const CandidateIndex& splits, uint32_t cid, uint32_t j, bool alive, uint32_t source_cs,
-      AncCache& anc, FoldTotals totals, uint32_t prev_w = UINT32_MAX, FastTransCache<IdxT>* ftc = nullptr) const {
+      AncCache& anc, FoldTotals totals, uint32_t prev_w = UINT32_MAX, FastTransCache<IdxT>* ftc = nullptr,
+      const CurStepCache* cc = nullptr, Prediction pred = {}, double orig_base = 0.0) const {
     const CandHot& ch = splits.hot[cid];
     const uint32_t* seq = splits.sequence(cid);
     const uint32_t w = ch.w, piece = seq[j], len_b = ch.len_b, rw_cs = ch.rw_cs;
@@ -14408,6 +14239,7 @@ template <typename IdxT> struct PerturbTurboEngine : PerturbTurboBase<IdxT> {
           count += source_cs - ov;
         } else if (j && !pair_alive) ++count;
       }
+      if constexpr (Short) return total ? kUnigramEps / double(m.V) + ((1.0 - kUnigramEps) / double(total)) * double(count) : 1.0 / double(m.V);
       return m.continuation_base(count, total);
     };
     if (st.in_leaf && k > st.l2) {
@@ -14419,7 +14251,7 @@ template <typename IdxT> struct PerturbTurboEngine : PerturbTurboBase<IdxT> {
       }
       k = st.l2;
     }
-    if (st.in_p2 && k > st.l3) {
+    if (!Short && st.in_p2 && k > st.l3) {
       const uint32_t floor = st.l3;
       const size_t pa = st.p2_a, pb = st.p2_b;
       const bool longest = (pa < size_t(k) || pb < size_t(k) || m.corpus_at(pa - size_t(k)) != m.corpus_at(pb - size_t(k)));
@@ -14447,7 +14279,45 @@ template <typename IdxT> struct PerturbTurboEngine : PerturbTurboBase<IdxT> {
     const ExclNode* pair_corr = nullptr;
     const bool pair_alive = j && stats.alive_ref(pair, &pair_corr);
     uint32_t index = 0;
-    while (k && cur) {
+    if constexpr (Short) {
+      if (redirect) {
+        for (uint32_t i = cc->n; i; --i) {
+          const auto& cs = cc->s[i - 1u];
+          Edge e;
+          if (!cs.floor && prev_w < m.V && (cs.k == 1u || cs.v == m.root_trans[prev_w])) {
+            uint32_t lc = 255u;
+            const auto raw = m.ea_trans_r1_cs1(prev_w, cs.v, piece, lc);
+            e = stats.resolve_raw_edge(raw, cs.k, cs.longest, cs1_to_lc(cs.k, lc));
+          } else e = stats.edge(StateRef::make_node3(cs.v), cs.k, piece, cs.longest, ftc);
+          if (!e.dst) {
+            if (i == cc->n) return {(pred.p - pred.backoff * orig_base) + pred.backoff * compute_base(false), pred.backoff, pred.b_ref};
+            break;
+          }
+          anc.path[i - 1u].first = e.dst;
+          anc.path[i - 1u].count = e.count;
+        }
+      }
+      for (uint32_t i = 0; i < cc->n; ++i) {
+        const auto& cs = cc->s[i];
+        const auto& h = anc.path[i];
+        const uint32_t hi = cs.k - uint32_t(cs.longest);
+        if (redirect) {
+          if (cs.longest) {
+            const int ex = cs.cw && h.count ? exact_ov_at(splits, ch, cid, cs.v, cs.k, cs.floor, cs.cw, h.count, cs.src_dst, h.first, prev_w, piece) : -1;
+            const uint32_t ov = ex >= 0 ? std::min({cs.cw, h.count, uint32_t(ex)}) : est_cap(h.count, cs.cw, h.first ? cs.par_cs : 0u);
+            Row row = cs.row;
+            append_merged_row(row, chain, cs.cw, h.count, cs.cw, ov, cs.k + 1u);
+          }
+          interval(cs.deg - uint32_t(cs.deg > 1 && cs.hit_w && h.first), cs.hit_w || h.first, cs.floor + 1u, hi);
+        } else {
+          auto dst = h.first;
+          if (j > 1 && dst) dst = stats.next_ref(dst, seq[1], nullptr, ftc);
+          if (!dst && !cs.hit_w) continue;
+          if (cs.longest) append_row(dst, cs.k + j, cs.cw, cs.par_cs, pair_alive ? -1 : 0);
+          if (hi > cs.floor) walk_j_interval(stats, chain, dst, hi, cs.floor, j, piece, pair_alive, cs.hit_w, ftc);
+        }
+      }
+    } else while (k && cur) {
       IdxT link = 0;
       uint32_t cur_len = 0;
       m.node_link_and_len(size_t(cur), link, cur_len);
@@ -14525,316 +14395,6 @@ template <typename IdxT> struct PerturbTurboEngine : PerturbTurboBase<IdxT> {
   }
   [[gnu::always_inline]] static inline double finalize_prob_bits(double prod, double bits, uint8_t ok) {
     return ok ? fast_token_bits(prod) : (prod < 1.0 ? bits + fast_token_bits(prod) : bits);
-  }
-
-  template <uint32_t LenB, uint32_t BatchN = 64u> void del_score_short_batch(
-      const FastStats<true>& stats, const CandidateIndex& splits, FoldTotals totals,
-      FastTransCache<IdxT>& ftc, LeftBatchScratch<BatchN>& sc) const {
-    static_assert(LenB == 2u || LenB == 3u, "del_score_short_batch only supports LenB == 2 or 3");
-    const uint32_t n = sc.n_jobs;
-    if (!n) return;
-    constexpr uint32_t PF = (LenB == 2u) ? 12u : 10u, kCap = LeftBatchScratch<BatchN>::kCsCap;
-    const double base_uniform = kUnigramEps / double(m.V), inv_V = 1.0 / double(m.V);
-    auto loo_rcs = [&](uint32_t tok, uint32_t full_rcs) __attribute__((always_inline)) -> uint32_t {
-      if (stats.ex->lost_c1) if (const uint32_t v = stats.ex->get_uni_cs_loo(tok)) return v - 1u;
-      return full_rcs;
-    };
-    auto piece_of = [](const LeftSplitJob& jb, uint32_t j) __attribute__((always_inline)) -> uint32_t {
-      return j == 1u ? jb.a1 : jb.a2;
-    };
-    auto compute_base_scale = [&](const CandHot& ch, bool alive, uint64_t& tot_c_base) __attribute__((always_inline)) -> double {
-      tot_c_base = base_tot_for_cand(ch, alive, totals.continuations);
-      return tot_c_base ? ((1.0 - kUnigramEps) / double(tot_c_base)) : 0.0;
-    };
-    auto base_for_j0_of = [&](const CandHot& ch, bool alive, uint32_t source_cs, uint64_t tot_c_base, double base_scale) __attribute__((always_inline)) -> double {
-      uint32_t count = loo_rcs(ch.a0, ch.rcs_a0);
-      if (!(ch.flags & CandHot::kWInB) && alive) {
-        const uint32_t ov = ch.rw_cs ? std::min({count, source_cs, scale_ov(ch.exact_ov_a0, source_cs, ch.rw_cs)})
-                                     : est_cap(count, source_cs, stats.active_vocab());
-        count += source_cs - ov;
-      }
-      return tot_c_base ? (base_uniform + base_scale * double(count)) : inv_V;
-    };
-    auto finish_internal_row = [&](const CandHot& ch, uint32_t j, uint32_t piece, bool alive, uint32_t source_cs,
-                                   uint64_t tot_c_base, double base_scale, Affine& chain, bool pair_alive, const ExclNode* pair_corr) __attribute__((always_inline)) -> double {
-      const bool w_in_b = (ch.flags & CandHot::kWInB) != 0;
-      if (j == 1u) {
-        const ExclNode* nd_ra0 = (ch.r_a0 && size_t(ch.r_a0) < n_states) ? stats.find_excl(ch.r_a0) : nullptr;
-        Affine fast_lay{};
-        if (try_get_int1_fast(stats, ch, source_cs, pair_corr, nd_ra0, fast_lay)) {
-          chain.append(fast_lay.direct, fast_lay.keep);
-        } else {
-          const uint32_t cnt = pair_alive ? uint32_t(stats.cstar_ref(1, ch.pair01_ref(), pair_corr)) : 0u;
-          const uint32_t ov = (cnt && source_cs) ? ((!w_in_b && ch.rw_cs) ? std::min({cnt, source_cs, scale_ov(ch.exact_ov_a0a1, source_cs, ch.rw_cs)})
-                                                                          : est_cap(cnt, source_cs, stats.active_vocab())) : 0u;
-          Row r = ch.r_a0 ? (size_t(ch.r_a0) < n_states ? stats.node_cont_n3(ch.r_a0, 1u, nd_ra0).row : stats.node_cont(ref_of(ch.r_a0), 1u).row) : Row{};
-          append_merged_row(r, chain, 0u, cnt, source_cs, ov, 2u);
-        }
-        uint32_t count = loo_rcs(piece, ch.rcs_a1);
-        if (!w_in_b && alive && !pair_alive) ++count;
-        const double q0 = tot_c_base ? (base_uniform + base_scale * double(count)) : inv_V;
-        return chain.apply(q0);
-      } else {
-        const CandExt3& ext = splits.ext3[ch.ext3_idx];
-        for (uint32_t m_dep = 2u; m_dep >= 1u; --m_dep) {
-          const uint32_t inc = (m_dep == 2u) ? source_cs : uint32_t(alive);
-          if (m_dep == 2u && (ch.flags & CandHot::kInt2Valid) && source_cs == ch.rw_cs &&
-              (!(ch.flags & CandHot::kInt2NeedsAv0) || stats.ex->lost_vocab == 0) &&
-              (!ext.pair01_c2 || !stats.find_excl(ext.pair01_c2.a)) && (!ext.v_a0a1a2 || !stats.find_excl(ext.v_a0a1a2.a))) {
-            Affine lay = ext.int2_aff;
-            chain.append(lay.direct, lay.keep);
-            continue;
-          }
-          if (m_dep == 1u && alive && (ch.flags & CandHot::kInt2M1Valid) && !pair_corr && !stats.find_excl(ext.r_a1) &&
-              (!ext.v_a0a1a2 || !stats.find_excl(ext.v_a0a1a2.a))) {
-            Affine lay = ext.int2_m1_aff;
-            chain.append(lay.direct, lay.keep);
-            continue;
-          }
-          const StateRef node = (m_dep == 1u) ? stats.live_dst(ext.r_a1) : stats.live_ref(ext.pair01_c2);
-          Row r = node ? stats.node_cont(node, m_dep).row : Row{};
-          const uint32_t cnt = !node ? 0u : ((m_dep == 1u) ? (pair_alive ? uint32_t(stats.cstar_ref(1, ext.pair12, pair_corr)) : 0u)
-                                                           : stats.edge(node, 2u, piece, true, &ftc).count);
-          uint32_t ov = 0u;
-          if (m_dep == 1u) ov = uint32_t(node && inc && ext.v_a0a1a2 && stats.alive_ref(ext.v_a0a1a2));
-          else if (cnt && inc) ov = (!w_in_b && ch.rw_cs) ? std::min({cnt, inc, scale_ov(ext.exact_ov_a0a1a2, inc, ch.rw_cs)}) : est_cap(cnt, inc, stats.active_vocab());
-          append_merged_row(r, chain, 0u, cnt, inc, ov, m_dep + 1u);
-        }
-        uint32_t count = loo_rcs(piece, ext.rcs_a2);
-        if (!w_in_b && alive && !pair_alive) ++count;
-        const double q0 = tot_c_base ? (base_uniform + base_scale * double(count)) : inv_V;
-        return chain.apply(q0);
-      }
-    };
-    auto append_src_only = [&](Affine& ch, const CurStep& cs, uint32_t j) __attribute__((always_inline)) {
-      const uint32_t hi = cs.k - uint32_t(cs.longest);
-      if (cs.longest && cs.cw) { Row r{}; r.add(cs.cw); r.append_to(ch, cs.cw, m.discounts.at(cs.k + j + 1u, Discounts::rbin(cs.cw))); }
-      if (hi > cs.floor) ch.append_interval(m.discounts.product(cs.floor + j + 1u, hi + j, 0), 1u, true);
-    };
-    BatchStepKernel<PF> ker{*this, stats, ftc};
-
-    // ---- Stage 1: Batch bot_hop (prev_w -> a0) ----
-    uint32_t pathA[BatchN], pathB[BatchN], nA = 0u, nB = 0u;
-    auto bot_cs = [&](uint32_t k) __attribute__((always_inline)) -> const CurStep& {
-      const LeftSplitJob& jb = sc.jobs[k];
-      return sc.cs_pool[jb.cs_off + jb.cn - 1u];
-    };
-    ker.template step_r1_or_ftc<true, BatchN>(n,
-      [&](uint32_t k) { const auto& b = bot_cs(k); return b.floor == 0u && sc.jobs[k].prev_w < m.V && (b.k == 1u || b.v == m.root_trans[sc.jobs[k].prev_w]); },
-      [&](uint32_t k) { return sc.jobs[k].prev_w; }, [&](uint32_t k) { return bot_cs(k).v; }, [&](uint32_t k) { return sc.jobs[k].a0; },
-      [&](uint32_t k) { return bot_cs(k).k; }, [&](uint32_t k) { return bot_cs(k).longest != 0u; },
-      [&](uint32_t k, const Edge& eb, const ExclNode* bnd) { sc.fst_bot[k] = eb; sc.bot_nd[k] = bnd; (eb.dst ? pathB[nB++] : pathA[nA++]) = k; });
-    auto pf_job_hot = [&](uint32_t k) __attribute__((always_inline)) {
-      const LeftSplitJob& jb = sc.jobs[k];
-      prefetch_cand_hot(splits, jb.cid);
-      if (jb.ct_in_leaf && jb.ct_l > jb.ct_l2 && jb.ct_leaf_pos + 1 < m.corpus_len) prefetch_corpus(jb.ct_leaf_pos + 1);
-    };
-
-    // ---- Stage 2: Path A — Fast path when bot_hop misses (a0 absent after prev_w) ----
-    if (nA) {
-      for_prefetched<PF>(nA, [&](uint32_t ai) { pf_job_hot(pathA[ai]); }, [&](uint32_t ai) {
-        const uint32_t k = pathA[ai];
-        const LeftSplitJob& jb = sc.jobs[k];
-        const CandHot& ch = splits.hot[jb.cid];
-        const bool alive = (jb.alive != 0u);
-        uint64_t tot_c_base = 0;
-        const double base_scale = compute_base_scale(ch, alive, tot_c_base);
-        double prod = 1.0, bits = 0.0;
-        uint8_t ok = 1u;
-        acc_prob_bits(prod, bits, ok, (jb.pred_p - jb.pred_backoff * jb.orig_base) + jb.pred_backoff * base_for_j0_of(ch, alive, jb.w_rcs, tot_c_base, base_scale));
-        const bool leaf_hit = jb.ct_in_leaf && jb.ct_l > jb.ct_l2 && stats.live_leaf(jb.ct_leaf_pos) &&
-                              jb.ct_leaf_pos + 1 < m.corpus_len && m.corpus_at(jb.ct_leaf_pos + 1) == ch.w;
-        const CurStep* cs_arr = sc.cs_pool + jb.cs_off;
-        for (uint32_t j = 1u; j < LenB; ++j) {
-          Affine chain_j;
-          if (leaf_hit) chain_j.append_interval(m.discounts.product(jb.ct_l2 + 1u + j, jb.ct_l + j, 0), 1u, true);
-          for (uint32_t ii = 0u; ii < jb.cn; ++ii) if (cs_arr[ii].hit_w) append_src_only(chain_j, cs_arr[ii], j);
-          const StateRef pair = (j == 1u) ? ch.pair01_ref() : splits.ext3[ch.ext3_idx].pair12;
-          const ExclNode* pc = nullptr;
-          const bool pa = pair && stats.alive_ref(pair, &pc);
-          acc_prob_bits(prod, bits, ok, finish_internal_row(ch, j, piece_of(jb, j), alive, jb.w_rcs, tot_c_base, base_scale, chain_j, pa, pc));
-        }
-        sc.cost_out[k] = finalize_prob_bits(prod, bits, ok);
-      });
-    }
-    if (!nB) return;
-
-    // ---- Stage 3: Path B — Wavefront climb cur_cache for a0 ----
-    uint32_t active_b[BatchN], n_act = 0u;
-    for (uint32_t bi = 0u; bi < nB; ++bi) {
-      const uint32_t k = pathB[bi], cn = sc.jobs[k].cn;
-      sc.fst_arr[bi][cn - 1u] = sc.fst_bot[k];
-      sc.fst_nd[bi][cn - 1u] = sc.bot_nd[k];
-      for (uint32_t ii = 0u; ii + 1u < cn; ++ii) { sc.fst_arr[bi][ii] = {}; sc.fst_nd[bi][ii] = nullptr; }
-      if (cn >= 2u) active_b[n_act++] = bi;
-    }
-    for (uint32_t step = 1u; n_act > 0u; ++step) {
-      uint32_t next_act = 0u;
-      auto act_cs = [&](uint32_t ai) __attribute__((always_inline)) -> const CurStep& {
-        const LeftSplitJob& jb = sc.jobs[pathB[active_b[ai]]];
-        return sc.cs_pool[jb.cs_off + jb.cn - 1u - step];
-      };
-      ker.template step_r1_or_ftc<false, BatchN>(n_act, [](uint32_t) { return false; }, [](uint32_t) { return 0u; },
-        [&](uint32_t ai) { return act_cs(ai).v; }, [&](uint32_t ai) { return sc.jobs[pathB[active_b[ai]]].a0; },
-        [&](uint32_t ai) { return act_cs(ai).k; }, [&](uint32_t ai) { return act_cs(ai).longest != 0u; },
-        [&](uint32_t ai, const Edge& ed, const ExclNode* nd) {
-          const uint32_t bi = active_b[ai], ii = sc.jobs[pathB[bi]].cn - 1u - step;
-          sc.fst_arr[bi][ii] = ed; sc.fst_nd[bi][ii] = nd;
-          if (ed.dst && ii > 0u) active_b[next_act++] = bi;
-        });
-      n_act = next_act;
-    }
-
-    // ---- Stage 4a: Path B j == 0 -> p0 ----
-    double p_prod[BatchN], bits_acc[BatchN], bscale_arr[BatchN];
-    uint64_t tot_c_arr[BatchN];
-    uint32_t leaf_tok_arr[BatchN];
-    uint8_t prod_ok[BatchN], leaf_live_arr[BatchN], pa_arr[BatchN];
-    const ExclNode* pc_arr[BatchN];
-    for_prefetched<PF>(nB, [&](uint32_t bi) { pf_job_hot(pathB[bi]); }, [&](uint32_t bi) {
-      const LeftSplitJob& jb = sc.jobs[pathB[bi]];
-      const CandHot& ch = splits.hot[jb.cid];
-      const bool alive = (jb.alive != 0u);
-      bscale_arr[bi] = compute_base_scale(ch, alive, tot_c_arr[bi]);
-      Affine chain0;
-      uint32_t leaf_tok = m.V;
-      bool leaf_live = false;
-      if (jb.ct_in_leaf && jb.ct_l > jb.ct_l2 && stats.live_leaf(jb.ct_leaf_pos) && jb.ct_leaf_pos + 1 < m.corpus_len) {
-        leaf_tok = m.corpus_at(jb.ct_leaf_pos + 1);
-        leaf_live = true;
-        if (leaf_tok < m.V) chain0.append_interval(m.discounts.product(jb.ct_l2 + 1u, jb.ct_l, 0), 1u, leaf_tok == ch.w || leaf_tok == ch.a0);
-      }
-      leaf_tok_arr[bi] = leaf_tok;
-      leaf_live_arr[bi] = uint8_t(leaf_live);
-      const CurStep* cs_arr = sc.cs_pool + jb.cs_off;
-      for (uint32_t ii = 0u; ii < jb.cn; ++ii) {
-        const auto& cs = cs_arr[ii];
-        const auto& fst_e = sc.fst_arr[bi][ii];
-        const uint32_t hi = cs.k - uint32_t(cs.longest);
-        if (cs.longest) {
-          const uint32_t incoming = cs.cw, count = fst_e.count;
-          uint32_t ov = 0u;
-          if (count && incoming) {
-            const int ov_ex = (!(ch.flags & CandHot::kWInB) && (ch.flags & CandHot::kHasOv))
-                ? exact_ov_at(splits, ch, jb.cid, cs.v, cs.k, cs.floor, incoming, count, cs.src_dst, fst_e.dst, jb.prev_w, ch.a0) : -1;
-            ov = (ov_ex >= 0) ? std::min({count, incoming, uint32_t(ov_ex)}) : est_cap(count, incoming, fst_e.dst ? cs.par_cs : 0u);
-          }
-          Row r = cs.row;
-          append_merged_row(r, chain0, incoming, count, incoming, ov, cs.k + 1u);
-        }
-        if (hi > cs.floor) {
-          uint32_t deg = cs.deg;
-          if (fst_e.dst && cs.hit_w && deg > 1) --deg;
-          if (deg) chain0.append_interval(m.discounts.product(cs.floor + 1u, hi, Discounts::rbin(deg)), deg, fst_e.dst.valid() || cs.hit_w);
-        }
-      }
-      p_prod[bi] = 1.0; bits_acc[bi] = 0.0; prod_ok[bi] = 1u;
-      acc_prob_bits(p_prod[bi], bits_acc[bi], prod_ok[bi], chain0.apply(base_for_j0_of(ch, alive, jb.w_rcs, tot_c_arr[bi], bscale_arr[bi])));
-      const ExclNode* pc1 = nullptr;
-      const StateRef p01 = ch.pair01_ref();
-      pa_arr[bi] = uint8_t(p01 && stats.alive_ref(p01, &pc1));
-      pc_arr[bi] = pc1;
-    });
-
-    // ---- Stage 4b: Unified wavefront for j = 1 .. LenB - 1 ----
-    constexpr uint32_t kPB = (LenB == 2u) ? 1u : BatchN, kPS = (LenB == 2u) ? 1u : 16u;
-    [[maybe_unused]] StateRef dst_next[kPB][kPS];
-    [[maybe_unused]] const ExclNode* nd_next[kPB][kPS];
-    for (uint32_t j = 1u; j < LenB; ++j) {
-      const bool has_next = (LenB == 3u) && (j == 1u);
-      auto cur_dst_at = [&](uint32_t bi, uint32_t ii) __attribute__((always_inline)) {
-        return (LenB == 2u || j == 1u) ? sc.fst_arr[bi][ii].dst : dst_next[bi][ii];
-      };
-      auto cur_nd_at = [&](uint32_t bi, uint32_t ii) __attribute__((always_inline)) {
-        return (LenB == 2u || j == 1u) ? sc.fst_nd[bi][ii] : nd_next[bi][ii];
-      };
-      auto set_nxt = [&]([[maybe_unused]] uint32_t bi, [[maybe_unused]] uint32_t ii,
-                         [[maybe_unused]] const StateRef& d, [[maybe_unused]] const ExclNode* nd) __attribute__((always_inline)) {
-        if constexpr (LenB == 3u) { dst_next[bi][ii] = d; nd_next[bi][ii] = nd; }
-      };
-      struct QItem { uint8_t bi, ii; uint32_t depth; StateRef ref; };
-      QItem qs[kCap];
-      Row res_row[kCap];
-      uint32_t res_cnt[kCap], n_q = 0u;
-      uint16_t slot_of[BatchN][16];
-      for (uint32_t bi = 0u; bi < nB; ++bi) {
-        const LeftSplitJob& jb = sc.jobs[pathB[bi]];
-        if (j == 2u) {
-          const StateRef pair = splits.ext3[splits.hot[jb.cid].ext3_idx].pair12;
-          const ExclNode* pc = nullptr;
-          pa_arr[bi] = uint8_t(pair && stats.alive_ref(pair, &pc));
-          pc_arr[bi] = pc;
-        }
-        const CurStep* cs_arr = sc.cs_pool + jb.cs_off;
-        const uint32_t piece = piece_of(jb, j);
-        for (uint32_t ii = 0u; ii < jb.cn; ++ii) {
-          if (has_next) set_nxt(bi, ii, {}, nullptr);
-          const StateRef rd = cur_dst_at(bi, ii);
-          if (!rd) continue;
-          if (!cs_arr[ii].longest) {
-            if (has_next && pa_arr[bi]) {
-              const ExclNode* nnd = nullptr;
-              const StateRef nd_r = stats.next_ref(rd, piece, &nnd, &ftc);
-              set_nxt(bi, ii, nd_r, nnd);
-            }
-            continue;
-          }
-          slot_of[bi][ii] = uint16_t(n_q);
-          qs[n_q++] = {uint8_t(bi), uint8_t(ii), cs_arr[ii].k + j, rd};
-        }
-      }
-      if (n_q) {
-        ker.template step_mixed<kCap>(n_q,
-          [&](uint32_t q) { return qs[q].ref; }, [&](uint32_t q) { return qs[q].depth; },
-          [&](uint32_t q) { return piece_of(sc.jobs[pathB[qs[q].bi]], j); }, [&](uint32_t q) { return pa_arr[qs[q].bi] != 0u; },
-          [&](uint32_t q) { return cur_nd_at(qs[q].bi, qs[q].ii); },
-          [&](uint32_t q, const ContInfo& ci, uint8_t flg) {
-            res_row[q] = ci.row; res_cnt[q] = 0u;
-            if (has_next && flg && pa_arr[qs[q].bi]) {
-              const uint8_t bi = qs[q].bi, ii = qs[q].ii;
-              const ExclNode* nnd = nullptr;
-              const StateRef nd_r = stats.next_ref(qs[q].ref, piece_of(sc.jobs[pathB[bi]], j), &nnd, &ftc);
-              set_nxt(bi, ii, nd_r, nnd);
-            }
-          },
-          [&](uint32_t q, const Edge& ed, const ExclNode* nd, uint8_t flg) { res_cnt[q] = ed.count; if (has_next && !flg) set_nxt(qs[q].bi, qs[q].ii, ed.dst, nd); });
-      }
-      for_prefetched<PF>(nB, [&](uint32_t bi) { prefetch_cand_hot(splits, sc.jobs[pathB[bi]].cid); }, [&](uint32_t bi) {
-        const LeftSplitJob& jb = sc.jobs[pathB[bi]];
-        const CandHot& ch = splits.hot[jb.cid];
-        const uint32_t piece = piece_of(jb, j);
-        const bool palive = (pa_arr[bi] != 0u);
-        Affine chain;
-        if (leaf_live_arr[bi]) {
-          const uint32_t leaf_tok = leaf_tok_arr[bi];
-          const bool src = (leaf_tok == ch.w);
-          const size_t st_j = jb.ct_leaf_pos + 1u + size_t(j);
-          const bool matched = (leaf_tok == ch.a0 && st_j < m.corpus_len) && (j == 1u || m.corpus_at(jb.ct_leaf_pos + 2u) == ch.a1);
-          const uint32_t nxt = matched ? m.corpus_at(st_j) : m.V;
-          if (src || nxt < m.V) {
-            const uint32_t d_l = 1u + uint32_t(src && nxt < m.V && nxt != piece);
-            chain.append_interval(m.discounts.product(jb.ct_l2 + 1u + j, jb.ct_l + j, Discounts::rbin(d_l)), d_l, src || nxt == piece);
-          }
-        }
-        const CurStep* cs_arr = sc.cs_pool + jb.cs_off;
-        for (uint32_t ii = 0u; ii < jb.cn; ++ii) {
-          const auto& cs = cs_arr[ii];
-          const StateRef rd = cur_dst_at(bi, ii);
-          if (!rd) { if (cs.hit_w) append_src_only(chain, cs, j); continue; }
-          const uint32_t hk = cs.k, hi = hk - uint32_t(cs.longest);
-          if (cs.longest) {
-            const uint16_t sl = slot_of[bi][ii];
-            Row r = res_row[sl];
-            const uint32_t count = res_cnt[sl];
-            const uint32_t ov = (count && cs.cw) ? est_cap(count, cs.cw, cs.par_cs) : 0u;
-            append_merged_row(r, chain, 0u, count, cs.cw, ov, hk + j + 1u);
-          }
-          if (hi > cs.floor) walk_j_interval(stats, chain, rd, hi, cs.floor, j, piece, palive, cs.hit_w, &ftc);
-        }
-        acc_prob_bits(p_prod[bi], bits_acc[bi], prod_ok[bi], finish_internal_row(ch, j, piece, jb.alive != 0u, jb.w_rcs, tot_c_arr[bi], bscale_arr[bi], chain, palive, pc_arr[bi]));
-        if (!has_next) sc.cost_out[pathB[bi]] = finalize_prob_bits(p_prod[bi], bits_acc[bi], prod_ok[bi]);
-      });
-    }
   }
 
   template <bool LOO> Affine del_score_restored(
@@ -16396,14 +15956,14 @@ template <typename IdxT> struct PerturbTurboEngine : PerturbTurboBase<IdxT> {
       auto& rg_mc_carry = rg_sc.rg_mc_carry;
       auto &doc_cands = rg_sc.doc_cands;
       FlatMap<uint32_t, 1024> doc_cid_map;
-      Left2BatchScratch left2_sc;
-      Left3BatchScratch left3_sc;
-      auto drain_left = [&](auto& sc, auto len_tag, FoldTotals cur_totals) {
-        if (!sc.n_jobs) return;
-        del_score_short_batch<decltype(len_tag)::value>(stats, splits, cur_totals, ftc, sc);
-        for (uint32_t k = 0u; k < sc.n_jobs; ++k) doc_cands[sc.jobs[k].dci].gain += sc.jobs[k].bits - sc.cost_out[k];
-        sc.clear();
-      };
+      struct Pending {
+        uint32_t n = 0, idx[64];
+        double gain[64];
+        void drain(decltype(doc_cands)& ds) {
+          for (uint32_t i = 0; i < n; ++i) ds[idx[i]].gain += gain[i];
+          n = 0;
+        }
+      } pending[2];
       AdjointWriter writer(*this, ctx, wk);
       auto process_doc = [&](const typename CM::BatchDocSpan& span, typename CM::RepView reps) {
         const uint32_t d = ctx.doc_order[span.idx], L = span.len;
@@ -16521,15 +16081,6 @@ template <typename IdxT> struct PerturbTurboEngine : PerturbTurboBase<IdxT> {
               uint32_t rw_vi = UINT32_MAX;
               const bool alive = live_ref_vi<true>(stats, ex, ref_of(splits.hot[cid_first].rw_node), &rw_vi).valid();
               const bool left_base_ok = (i > 0 && !ct_before.in_p2 && cur_cache.n > 0 && cur_cache.n < 16u && cur_cache.s[0].v == ct_before.v3 && cur_cache.s[0].k == ct_before.l2);
-              auto enqueue_left = [&](auto& sc, auto len_tag, uint32_t cid, uint32_t dci, const CandHot& ch_c, uint32_t a2_val) __attribute__((always_inline)) {
-                using ScT = std::decay_t<decltype(sc)>;
-                if (sc.n_jobs >= ScT::kBatch || sc.n_cs + cur_cache.n > ScT::kCsCap) drain_left(sc, len_tag, totals);
-                const uint32_t cs_off = sc.n_cs;
-                std::memcpy(sc.cs_pool + cs_off, cur_cache.s, size_t(cur_cache.n) * sizeof(CurStep));
-                sc.n_cs += cur_cache.n;
-                sc.jobs[sc.n_jobs++] = { cid, dci, prev_w, w_rcs, ch_c.a0, ch_c.a1, a2_val, cs_off, ct_before.l, ct_before.l2,
-                  ct_before.leaf_pos, pred.p, pred.backoff, base_p, bits, uint16_t(cur_cache.n), uint8_t(alive), uint8_t(ct_before.in_leaf) };
-              };
               for (uint32_t ch_l = head; ch_l; ch_l = splits.next[ch_l]) {
                 const uint32_t cid = ch_l - 1u;
                 const CandHot& ch_c = splits.hot[cid];
@@ -16577,23 +16128,30 @@ template <typename IdxT> struct PerturbTurboEngine : PerturbTurboBase<IdxT> {
                   }
                 }
                 const bool left_batch_ok = left_base_ok && ch_c.a0 != w && prev_w != ch_c.a0 && prev_w != ch_c.a1 && ch_c.a0 != ch_c.a1;
-                const uint32_t a2_ok = (len_b == 3u && left_batch_ok && ch_c.ext3_idx != UINT32_MAX) ? splits.ext3[ch_c.ext3_idx].a2 : UINT32_MAX;
-                if (len_b == 2u && left_batch_ok) enqueue_left(left2_sc, std::integral_constant<uint32_t, 2u>{}, cid, dci, ch_c, 0u);
-                else if (a2_ok != UINT32_MAX && prev_w != a2_ok && ch_c.a0 != a2_ok && ch_c.a1 != a2_ok)
-                  enqueue_left(left3_sc, std::integral_constant<uint32_t, 3u>{}, cid, dci, ch_c, a2_ok);
-                else {
-                  double cost = 0.0, p_prod = 1.0;
+                const uint32_t a2 = len_b == 3u ? splits.sequence(cid)[2] : UINT32_MAX;
+                if (left_batch_ok && (len_b == 2u || (len_b == 3u && prev_w != a2 && ch_c.a0 != a2 && ch_c.a1 != a2))) {
+                  auto& q = pending[len_b - 2u];
+                  if (q.n == (len_b == 2u ? 64u : 32u)) q.drain(doc_cands);
+                  double prod = 1.0, cost = 0.0;
+                  uint8_t ok = 1u;
                   AncCache anc;
-                  for (uint32_t j = 0; j < len_b; ++j) {
-                    const double pj = del_score_step<true>(stats, ct_before, i, splits, cid, j, alive, w_rcs, anc, totals, prev_w, &ftc).p;
-                    if (pj > 1e-100 && pj < 1.0) {
-                      p_prod *= pj;
-                      if (p_prod < 1e-150) { cost += fast_token_bits(p_prod); p_prod = 1.0; }
-                    } else cost += fast_token_bits(pj);
-                  }
-                  if (p_prod < 1.0) cost += fast_token_bits(p_prod);
-                  doc_cands[dci].gain += bits - cost;
+                  for (uint32_t j = 0; j < len_b; ++j)
+                    acc_prob_bits(prod, cost, ok, del_score_step<true, true>(stats, ct_before, i, splits, cid, j, alive, w_rcs, anc, totals, prev_w, &ftc, &cur_cache, pred, base_p).p);
+                  q.idx[q.n] = dci;
+                  q.gain[q.n++] = bits - finalize_prob_bits(prod, cost, ok);
+                  continue;
                 }
+                double cost = 0.0, p_prod = 1.0;
+                AncCache anc;
+                for (uint32_t j = 0; j < len_b; ++j) {
+                  const double pj = del_score_step<true>(stats, ct_before, i, splits, cid, j, alive, w_rcs, anc, totals, prev_w, &ftc).p;
+                  if (pj > 1e-100 && pj < 1.0) {
+                    p_prod *= pj;
+                    if (p_prod < 1e-150) { cost += fast_token_bits(p_prod); p_prod = 1.0; }
+                  } else cost += fast_token_bits(pj);
+                }
+                if (p_prod < 1.0) cost += fast_token_bits(p_prod);
+                doc_cands[dci].gain += bits - cost;
               }
             }
             if (__builtin_expect(has_gen, 0)) {
@@ -16626,8 +16184,7 @@ template <typename IdxT> struct PerturbTurboEngine : PerturbTurboBase<IdxT> {
             run_rg_microblock(splits, ex, stats, ftc, memo, rg_sc, blk_beg, blk_end);
           }
         }
-        drain_left(left2_sc, std::integral_constant<uint32_t, 2u>{}, totals);
-        drain_left(left3_sc, std::integral_constant<uint32_t, 3u>{}, totals);
+        for (auto& q : pending) q.drain(doc_cands);
         ctx.R1_Z[d] = doc_r1;
         ctx.R2_Z[d] = doc_r2;
         ctx.G_Nraw[d] = doc_G_Nraw;
