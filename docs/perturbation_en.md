@@ -658,7 +658,7 @@ with AnyGram().fit(docs) as lm:
         print('misses:', np.count_nonzero((fast >= 0) & (refit < 0)))
 ```
 
-Consider the last rule, the merge `[0, 1] → [2]`. With caching off, the fast estimate, full fixed-gate rescore, and refit give about `+30.162`, `−2.106`, and `−2.121` bits, respectively. The sign has already flipped at the fixed-gate rescore. Recalibration adds only about `−0.015` bits, so the fixed-gate approximation accounts for most of this miss.
+Consider the last rule, the merge `[0, 1] → [2]`. With caching off, the fast estimate, full fixed-gate rescore, and refit give about `+30.307`, `−2.000`, and `−2.018` bits, respectively. The sign has already flipped at the fixed-gate rescore. Recalibration adds only about `−0.017` bits, so the fixed-gate approximation accounts for most of this miss.
 
 Select a rule when $`\Delta\lt0`$. A negative estimate with a nonnegative refit is a **false selection**; the reverse is a **miss**. Verifying negative estimates can remove false selections. To assess misses, also verify a sample of rejected rules. When source frequencies vary widely, stratify the sample by frequency and evaluate each sampled rule on the full corpus.
 

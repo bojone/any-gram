@@ -326,7 +326,7 @@ In order, a file contains **an 832-byte fixed header, a section directory, and d
 | `96..767` | `double[84]` | `discounts[84]` | Calibrated 84 normalized base gate coordinates (672 B; `base_params` returns `g[j] * (1 + j % 3)`) |
 | `768..775` | `uint64_t` | `checksum` | File checksum built from `xxHash64` blocks (see §5.4) |
 | `776..783` | `uint64_t` | `n_sections` | Number of `SectionEntry` records (`1..256`) |
-| `784..791` | `uint64_t` | `reserved64[0]` | Layout tag `kSchemaTag`: `0x4634303880000001 \| (84 << 20) \| (324 << 8)`. The high 32 bits encode `F408`. The checksum covers this field. |
+| `784..791` | `uint64_t` | `reserved64[0]` | Layout tag `kSchemaTag`: `0x4634303880000002 \| (84 << 20) \| (324 << 8)`. The high 32 bits encode `F408`. The checksum covers this field. |
 | `792..831` | `uint64_t[5]` | `reserved64[1..5]` | Reserved tail (40 B, zero-filled) |
 
 The loader validates magic `ANYGRAM2`, `version == 1`, `reserved64[0] == kSchemaTag`, and the joint consistency of `idx_bytes`, `flat_bytes`, and `node_layout`. Valid layout triples are `(4, 24, 0)` and `(8, 32, 1)`.
@@ -391,7 +391,7 @@ from any_gram import AnyGram
 def align64(n):
     return (n + 63) // 64 * 64
 
-EXPECTED_SCHEMA_TAG = (0x46343038 << 32) | 0x80000001 | (84 << 20) | (324 << 8)
+EXPECTED_SCHEMA_TAG = (0x46343038 << 32) | 0x80000002 | (84 << 20) | (324 << 8)
 
 with TemporaryDirectory() as folder:
     path = Path(folder) / "example.agm"
@@ -508,8 +508,8 @@ During fitting, the [position-to-state table and two-occurrence bitmap in §2.4]
 
 | Corpus | Position index (bytes) | Estimated index size | Peak fit `VmHWM` | Steady-state `VmRSS` |
 | :--- | :--- | ---: | ---: | ---: |
-| `96M` | `3M + Q` | 92.88 | 730.80 | 442.07 |
-| `300M` | `3M + 2Q` | 295.15 | 2,103.48 | 946.93 |
-| `900M` | `4M + Q` | 1,141.43 | 6,538.88 | 2,807.63 |
+| `96M` | `3M + Q` | 92.88 | 735.05 | 441.39 |
+| `300M` | `3M + 2Q` | 295.15 | 2,134.33 | 975.47 |
+| `900M` | `4M + Q` | 1,141.43 | 6,536.26 | 2,806.91 |
 
 The `96M` position index fits within the 256 MiB budget and can remain resident after `fit()`. For `300M` and `900M`, estimates exceed 256 MiB but stay within 2,048 MiB, so `fit()` releases `transient_rep` after one-pass calibration. The position index is omitted from `.agm` files. Peak fitting memory also includes input and temporary workspaces. After loading, resident memory depends on the file pages accessed and query workspaces allocated.

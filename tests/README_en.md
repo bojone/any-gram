@@ -15,7 +15,7 @@ python3 -B -m unittest discover -s tests -v
 python3 -B tests/check_docs.py
 ```
 
-The [unit tests](test_any_gram.py) comprise 69 cases in eight classes. All test data are generated locally. A successful run ends with `Ran 69 tests` and `OK`. The script accepts a class name or `ClassName.method_name`, as in this example for the unigram perturbation case in §3.1:
+The [unit tests](test_any_gram.py) comprise 70 cases in eight classes. All test data are generated locally. A successful run ends with `Ran 70 tests` and `OK`. The script accepts a class name or `ClassName.method_name`, as in this example for the unigram perturbation case in §3.1:
 
 ```bash
 python3 -B tests/test_any_gram.py TestPerturbation.test_order1_closed_form_analytical_exactness
@@ -27,14 +27,14 @@ The [documentation checker](check_docs.py) uses only the Python standard library
 
 | Coverage | Test class | Cases |
 | :--- | :--- | ---: |
-| Totals, per-token costs, BPB, perplexity, and document order | `TestScoring` | 10 |
+| Totals, per-token costs, BPB, perplexity, and document order | `TestScoring` | 11 |
 | Next-token probabilities or sampling | `TestNtpGen` | 2 |
 | Cost differences after replacement (including order-1 cache, general rules, and frequent-row parity) | `TestPerturbation` | 21 |
 | Cache section, parameter isolation, migration, and damaged files | `TestPersistence` | 8 |
 | Argument checks, input format, or edits | `TestCoreAPI` | 10 |
 | Sharing a model, threads, or child processes | `TestConcurrency` | 3 |
 | Compilation cache or C interface | `TestBindingAndCABI` | 3 |
-| Boundary and numerical LOO/cache regression checks | `TestNumericalStability` | 11 |
+| Boundary and numerical LOO/cache regression checks | `TestNumericalStability` | 12 |
 
 The **two modes** are the base model (`cache=False`) and the prefix cache (`cache=True`). Unless otherwise specified, tests compare `loo=-1` (full counts) and `loo=1` (full coverage). See the [guide](../docs/guide_en.md#22-document-level-leave-one-out-scoring) for intermediate thresholds.
 
@@ -44,6 +44,7 @@ Boundary checks cover the following invariants:
 - **Tiny probabilities:** long miss chains still contribute gate credit; high-temperature sampling distinguishes very small probabilities in log space.
 - **Replacement:** empty training folds use a uniform base, adjacent matches share one boundary, and the cost of a pure-prior position outside the replay window changes logarithmically with vocabulary size.
 - **Interface and persistence:** document iterators may reuse a buffer, models reject copying, and concurrent native saves with different index widths leave a verifiable file.
+- **Initial gate learning:** `test_meta_init_one_step_and_pullback` verifies the seed, vocabulary and output digests and task ranges in the [recipe](../tools/README_en.md#reproducing-the-built-in-table). It compares all 408 calibrated gates and three held-out losses with the public API and checks directional derivatives for all three groups by central differences.
 
 ## 2. Scoring and generation
 

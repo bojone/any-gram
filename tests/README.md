@@ -15,7 +15,7 @@ python3 -B -m unittest discover -s tests -v
 python3 -B tests/check_docs.py
 ```
 
-[单元测试](test_any_gram.py)包含 8 个测试类、69 个用例，数据均在本地生成。全部通过时输出 `Ran 69 tests` 和 `OK`。脚本接受类名或 `类名.方法名`，例如单独运行 §3.1 的一阶微扰用例：
+[单元测试](test_any_gram.py)包含 8 个测试类、70 个用例，数据均在本地生成。全部通过时输出 `Ran 70 tests` 和 `OK`。脚本接受类名或 `类名.方法名`，例如单独运行 §3.1 的一阶微扰用例：
 
 ```bash
 python3 -B tests/test_any_gram.py TestPerturbation.test_order1_closed_form_analytical_exactness
@@ -27,14 +27,14 @@ python3 -B tests/test_any_gram.py TestPerturbation.test_order1_closed_form_analy
 
 | 验证项目 | 测试类 | 用例数 |
 | :--- | :--- | ---: |
-| 总分、逐词分数、BPB、困惑度、文档重排 | `TestScoring` | 10 |
+| 总分、逐词分数、BPB、困惑度、文档重排 | `TestScoring` | 11 |
 | 下一词概率或采样 | `TestNtpGen` | 2 |
 | 替换前后的代价差（含一阶缓存、通用替换与高频行一致性） | `TestPerturbation` | 21 |
 | 缓存区段、参数隔离、格式迁移与文件损坏 | `TestPersistence` | 8 |
 | 参数校验、输入格式与编辑 | `TestCoreAPI` | 10 |
 | 共享模型、线程或子进程 | `TestConcurrency` | 3 |
 | 编译缓存和 C 接口 | `TestBindingAndCABI` | 3 |
-| 数值边界与留一/缓存回归检查 | `TestNumericalStability` | 11 |
+| 数值边界与留一/缓存回归检查 | `TestNumericalStability` | 12 |
 
 下文的**两种模式**指基座（`cache=False`）和启用前缀缓存（`cache=True`）。如无特别说明，测试对比 `loo=-1`（完整训练统计）与 `loo=1`（完全覆盖），中间阈值的含义见[使用指南](../docs/guide.md#22-文档级留一评测)。
 
@@ -44,6 +44,7 @@ python3 -B tests/test_any_gram.py TestPerturbation.test_order1_closed_form_analy
 - **极小概率**：长串未命中仍给回退门控贡献归因；高温采样在对数域区分极小概率。
 - **替换**：空训练折使用均匀基底；相邻匹配的公共边只计一次；扩词表后，窗口外纯先验位置的代价随词表大小按对数变化。
 - **接口与存盘**：迭代器可重复使用同一数组，原生句柄拒绝浅拷贝和深拷贝；两种位宽同时保存到同一路径后可校验加载。
+- **初值学习**：`test_meta_init_one_step_and_pullback` 核对[复现配方](../tools/README.md#复现内置初值)中的起始表、词表、输出表摘要和任务区间，再将 408 个校准后门控及三项留出损失与公开接口对照，分别用中心差分核对三组参数的方向导数。
 
 ## 2. 打分与生成
 

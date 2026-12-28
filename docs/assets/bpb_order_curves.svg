@@ -55,36 +55,36 @@
   <text class="" x="355.50" y="284.00" text-anchor="middle">8</text>
   <text class="" x="403.25" y="284.00" text-anchor="middle">16</text>
   <text class="" x="451.00" y="284.00" text-anchor="middle">∞</text>
-  <polyline class="l0" fill="none" stroke-width="2.3" stroke-linejoin="round" points="69.00,121.85 116.75,180.03 164.50,198.83 212.25,204.62 260.00,206.77 307.75,207.49 355.50,207.98 403.25,208.26 451.00,208.36"/>
+  <polyline class="l0" fill="none" stroke-width="2.3" stroke-linejoin="round" points="69.00,121.85 116.75,180.04 164.50,198.92 212.25,204.69 260.00,206.83 307.75,207.55 355.50,208.02 403.25,208.29 451.00,208.40"/>
   <circle class="p0" cx="69.00" cy="121.85" r="4.25"/>
-  <circle class="p0" cx="116.75" cy="180.03" r="4.25"/>
-  <circle class="p0" cx="164.50" cy="198.83" r="4.25"/>
-  <circle class="p0" cx="212.25" cy="204.62" r="4.25"/>
-  <circle class="p0" cx="260.00" cy="206.77" r="4.25"/>
-  <circle class="p0" cx="307.75" cy="207.49" r="4.25"/>
-  <circle class="p0" cx="355.50" cy="207.98" r="4.25"/>
-  <circle class="p0" cx="403.25" cy="208.26" r="4.25"/>
-  <circle class="p0" cx="451.00" cy="208.36" r="4.25"/>
-  <polyline class="l1" fill="none" stroke-width="2.3" stroke-linejoin="round" points="69.00,121.90 116.75,182.70 164.50,205.08 212.25,212.90 260.00,216.22 307.75,217.58 355.50,218.59 403.25,219.26 451.00,219.57"/>
+  <circle class="p0" cx="116.75" cy="180.04" r="4.25"/>
+  <circle class="p0" cx="164.50" cy="198.92" r="4.25"/>
+  <circle class="p0" cx="212.25" cy="204.69" r="4.25"/>
+  <circle class="p0" cx="260.00" cy="206.83" r="4.25"/>
+  <circle class="p0" cx="307.75" cy="207.55" r="4.25"/>
+  <circle class="p0" cx="355.50" cy="208.02" r="4.25"/>
+  <circle class="p0" cx="403.25" cy="208.29" r="4.25"/>
+  <circle class="p0" cx="451.00" cy="208.40" r="4.25"/>
+  <polyline class="l1" fill="none" stroke-width="2.3" stroke-linejoin="round" points="69.00,121.90 116.75,182.71 164.50,205.14 212.25,212.96 260.00,216.27 307.75,217.63 355.50,218.64 403.25,219.29 451.00,219.60"/>
   <rect class="p1" x="65.00" y="117.90" width="8.00" height="8.00" rx="1.5"/>
-  <rect class="p1" x="112.75" y="178.70" width="8.00" height="8.00" rx="1.5"/>
-  <rect class="p1" x="160.50" y="201.08" width="8.00" height="8.00" rx="1.5"/>
-  <rect class="p1" x="208.25" y="208.90" width="8.00" height="8.00" rx="1.5"/>
-  <rect class="p1" x="256.00" y="212.22" width="8.00" height="8.00" rx="1.5"/>
-  <rect class="p1" x="303.75" y="213.58" width="8.00" height="8.00" rx="1.5"/>
-  <rect class="p1" x="351.50" y="214.59" width="8.00" height="8.00" rx="1.5"/>
-  <rect class="p1" x="399.25" y="215.26" width="8.00" height="8.00" rx="1.5"/>
-  <rect class="p1" x="447.00" y="215.57" width="8.00" height="8.00" rx="1.5"/>
-  <polyline class="l2" fill="none" stroke-width="2.3" stroke-linejoin="round" points="69.00,122.07 116.75,184.54 164.50,210.30 212.25,220.46 260.00,225.30 307.75,227.49 355.50,229.33 403.25,230.62 451.00,231.21"/>
+  <rect class="p1" x="112.75" y="178.71" width="8.00" height="8.00" rx="1.5"/>
+  <rect class="p1" x="160.50" y="201.14" width="8.00" height="8.00" rx="1.5"/>
+  <rect class="p1" x="208.25" y="208.96" width="8.00" height="8.00" rx="1.5"/>
+  <rect class="p1" x="256.00" y="212.27" width="8.00" height="8.00" rx="1.5"/>
+  <rect class="p1" x="303.75" y="213.63" width="8.00" height="8.00" rx="1.5"/>
+  <rect class="p1" x="351.50" y="214.64" width="8.00" height="8.00" rx="1.5"/>
+  <rect class="p1" x="399.25" y="215.29" width="8.00" height="8.00" rx="1.5"/>
+  <rect class="p1" x="447.00" y="215.60" width="8.00" height="8.00" rx="1.5"/>
+  <polyline class="l2" fill="none" stroke-width="2.3" stroke-linejoin="round" points="69.00,122.07 116.75,184.55 164.50,210.33 212.25,220.49 260.00,225.33 307.75,227.53 355.50,229.38 403.25,230.64 451.00,231.22"/>
   <path class="p2" d="M69.00 117.07l5 9h-10Z"/>
-  <path class="p2" d="M116.75 179.54l5 9h-10Z"/>
-  <path class="p2" d="M164.50 205.30l5 9h-10Z"/>
-  <path class="p2" d="M212.25 215.46l5 9h-10Z"/>
-  <path class="p2" d="M260.00 220.30l5 9h-10Z"/>
-  <path class="p2" d="M307.75 222.49l5 9h-10Z"/>
-  <path class="p2" d="M355.50 224.33l5 9h-10Z"/>
-  <path class="p2" d="M403.25 225.62l5 9h-10Z"/>
-  <path class="p2" d="M451.00 226.21l5 9h-10Z"/>
+  <path class="p2" d="M116.75 179.55l5 9h-10Z"/>
+  <path class="p2" d="M164.50 205.33l5 9h-10Z"/>
+  <path class="p2" d="M212.25 215.49l5 9h-10Z"/>
+  <path class="p2" d="M260.00 220.33l5 9h-10Z"/>
+  <path class="p2" d="M307.75 222.53l5 9h-10Z"/>
+  <path class="p2" d="M355.50 224.38l5 9h-10Z"/>
+  <path class="p2" d="M403.25 225.64l5 9h-10Z"/>
+  <path class="p2" d="M451.00 226.22l5 9h-10Z"/>
   <text class="note" x="27.00" y="330.00" text-anchor="start">Gap to ∞  ·  1,000 × (BPB at order n − BPB at ∞)</text>
   <line class="grid" x1="69.00" y1="482.00" x2="451.00" y2="482.00" stroke-width="1"/>
   <text class="note" x="57.00" y="487.00" text-anchor="end">0</text>
@@ -102,26 +102,26 @@
   <text class="" x="298.20" y="506.00" text-anchor="middle">8</text>
   <text class="" x="374.60" y="506.00" text-anchor="middle">16</text>
   <text class="" x="451.00" y="506.00" text-anchor="middle">∞</text>
-  <polyline class="l0" fill="none" stroke-width="2.3" stroke-linejoin="round" points="69.00,442.58 145.40,465.20 221.80,472.79 298.20,477.97 374.60,480.90 451.00,482.00"/>
-  <circle class="p0" cx="69.00" cy="442.58" r="4.25"/>
-  <circle class="p0" cx="145.40" cy="465.20" r="4.25"/>
-  <circle class="p0" cx="221.80" cy="472.79" r="4.25"/>
-  <circle class="p0" cx="298.20" cy="477.97" r="4.25"/>
-  <circle class="p0" cx="374.60" cy="480.90" r="4.25"/>
+  <polyline class="l0" fill="none" stroke-width="2.3" stroke-linejoin="round" points="69.00,443.02 145.40,465.49 221.80,473.04 298.20,478.08 374.60,480.91 451.00,482.00"/>
+  <circle class="p0" cx="69.00" cy="443.02" r="4.25"/>
+  <circle class="p0" cx="145.40" cy="465.49" r="4.25"/>
+  <circle class="p0" cx="221.80" cy="473.04" r="4.25"/>
+  <circle class="p0" cx="298.20" cy="478.08" r="4.25"/>
+  <circle class="p0" cx="374.60" cy="480.91" r="4.25"/>
   <circle class="p0" cx="451.00" cy="482.00" r="4.25"/>
-  <polyline class="l1" fill="none" stroke-width="2.3" stroke-linejoin="round" points="69.00,411.83 145.40,446.73 221.80,461.01 298.20,471.71 374.60,478.69 451.00,482.00"/>
-  <rect class="p1" x="65.00" y="407.83" width="8.00" height="8.00" rx="1.5"/>
-  <rect class="p1" x="141.40" y="442.73" width="8.00" height="8.00" rx="1.5"/>
-  <rect class="p1" x="217.80" y="457.01" width="8.00" height="8.00" rx="1.5"/>
-  <rect class="p1" x="294.20" y="467.71" width="8.00" height="8.00" rx="1.5"/>
-  <rect class="p1" x="370.60" y="474.69" width="8.00" height="8.00" rx="1.5"/>
+  <polyline class="l1" fill="none" stroke-width="2.3" stroke-linejoin="round" points="69.00,412.19 145.40,447.02 221.80,461.34 298.20,471.95 374.60,478.74 451.00,482.00"/>
+  <rect class="p1" x="65.00" y="408.19" width="8.00" height="8.00" rx="1.5"/>
+  <rect class="p1" x="141.40" y="443.02" width="8.00" height="8.00" rx="1.5"/>
+  <rect class="p1" x="217.80" y="457.34" width="8.00" height="8.00" rx="1.5"/>
+  <rect class="p1" x="294.20" y="467.95" width="8.00" height="8.00" rx="1.5"/>
+  <rect class="p1" x="370.60" y="474.74" width="8.00" height="8.00" rx="1.5"/>
   <rect class="p1" x="447.00" y="478.00" width="8.00" height="8.00" rx="1.5"/>
-  <polyline class="l2" fill="none" stroke-width="2.3" stroke-linejoin="round" points="69.00,368.86 145.40,419.80 221.80,442.92 298.20,462.30 374.60,475.81 451.00,482.00"/>
-  <path class="p2" d="M69.00 363.86l5 9h-10Z"/>
-  <path class="p2" d="M145.40 414.80l5 9h-10Z"/>
-  <path class="p2" d="M221.80 437.92l5 9h-10Z"/>
-  <path class="p2" d="M298.20 457.30l5 9h-10Z"/>
-  <path class="p2" d="M374.60 470.81l5 9h-10Z"/>
+  <polyline class="l2" fill="none" stroke-width="2.3" stroke-linejoin="round" points="69.00,369.03 145.40,419.96 221.80,443.15 298.20,462.57 374.60,475.85 451.00,482.00"/>
+  <path class="p2" d="M69.00 364.03l5 9h-10Z"/>
+  <path class="p2" d="M145.40 414.96l5 9h-10Z"/>
+  <path class="p2" d="M221.80 438.15l5 9h-10Z"/>
+  <path class="p2" d="M298.20 457.57l5 9h-10Z"/>
+  <path class="p2" d="M374.60 470.85l5 9h-10Z"/>
   <path class="p2" d="M451.00 477.00l5 9h-10Z"/>
   <text class="strong" x="499.00" y="86.00" text-anchor="start">Base + Cache</text>
   <text class="note" x="923.00" y="86.00" text-anchor="end">BPB</text>
@@ -146,35 +146,35 @@
   <text class="" x="827.50" y="284.00" text-anchor="middle">8</text>
   <text class="" x="875.25" y="284.00" text-anchor="middle">16</text>
   <text class="" x="923.00" y="284.00" text-anchor="middle">∞</text>
-  <polyline class="l0" fill="none" stroke-width="2.3" stroke-linejoin="round" points="541.00,154.44 588.75,208.97 636.50,228.43 684.25,233.43 732.00,235.11 779.75,235.92 827.50,236.36 875.25,236.77 923.00,236.95"/>
-  <circle class="p0" cx="541.00" cy="154.44" r="4.25"/>
-  <circle class="p0" cx="588.75" cy="208.97" r="4.25"/>
-  <circle class="p0" cx="636.50" cy="228.43" r="4.25"/>
-  <circle class="p0" cx="684.25" cy="233.43" r="4.25"/>
-  <circle class="p0" cx="732.00" cy="235.11" r="4.25"/>
-  <circle class="p0" cx="779.75" cy="235.92" r="4.25"/>
-  <circle class="p0" cx="827.50" cy="236.36" r="4.25"/>
-  <circle class="p0" cx="875.25" cy="236.77" r="4.25"/>
-  <circle class="p0" cx="923.00" cy="236.95" r="4.25"/>
-  <polyline class="l1" fill="none" stroke-width="2.3" stroke-linejoin="round" points="541.00,154.52 588.75,209.55 636.50,231.24 684.25,237.54 732.00,239.96 779.75,241.18 827.50,242.01 875.25,242.76 923.00,243.17"/>
-  <rect class="p1" x="537.00" y="150.52" width="8.00" height="8.00" rx="1.5"/>
-  <rect class="p1" x="584.75" y="205.55" width="8.00" height="8.00" rx="1.5"/>
-  <rect class="p1" x="632.50" y="227.24" width="8.00" height="8.00" rx="1.5"/>
-  <rect class="p1" x="680.25" y="233.54" width="8.00" height="8.00" rx="1.5"/>
-  <rect class="p1" x="728.00" y="235.96" width="8.00" height="8.00" rx="1.5"/>
-  <rect class="p1" x="775.75" y="237.18" width="8.00" height="8.00" rx="1.5"/>
-  <rect class="p1" x="823.50" y="238.01" width="8.00" height="8.00" rx="1.5"/>
-  <rect class="p1" x="871.25" y="238.76" width="8.00" height="8.00" rx="1.5"/>
-  <rect class="p1" x="919.00" y="239.17" width="8.00" height="8.00" rx="1.5"/>
-  <polyline class="l2" fill="none" stroke-width="2.3" stroke-linejoin="round" points="541.00,154.55 588.75,209.21 636.50,233.56 684.25,241.36 732.00,244.76 779.75,246.51 827.50,247.90 875.25,249.20 923.00,249.91"/>
-  <path class="p2" d="M541.00 149.55l5 9h-10Z"/>
-  <path class="p2" d="M588.75 204.21l5 9h-10Z"/>
-  <path class="p2" d="M636.50 228.56l5 9h-10Z"/>
-  <path class="p2" d="M684.25 236.36l5 9h-10Z"/>
-  <path class="p2" d="M732.00 239.76l5 9h-10Z"/>
-  <path class="p2" d="M779.75 241.51l5 9h-10Z"/>
-  <path class="p2" d="M827.50 242.90l5 9h-10Z"/>
-  <path class="p2" d="M875.25 244.20l5 9h-10Z"/>
+  <polyline class="l0" fill="none" stroke-width="2.3" stroke-linejoin="round" points="541.00,154.46 588.75,209.28 636.50,228.55 684.25,233.46 732.00,235.14 779.75,235.94 827.50,236.38 875.25,236.78 923.00,236.96"/>
+  <circle class="p0" cx="541.00" cy="154.46" r="4.25"/>
+  <circle class="p0" cx="588.75" cy="209.28" r="4.25"/>
+  <circle class="p0" cx="636.50" cy="228.55" r="4.25"/>
+  <circle class="p0" cx="684.25" cy="233.46" r="4.25"/>
+  <circle class="p0" cx="732.00" cy="235.14" r="4.25"/>
+  <circle class="p0" cx="779.75" cy="235.94" r="4.25"/>
+  <circle class="p0" cx="827.50" cy="236.38" r="4.25"/>
+  <circle class="p0" cx="875.25" cy="236.78" r="4.25"/>
+  <circle class="p0" cx="923.00" cy="236.96" r="4.25"/>
+  <polyline class="l1" fill="none" stroke-width="2.3" stroke-linejoin="round" points="541.00,154.54 588.75,209.88 636.50,231.36 684.25,237.57 732.00,239.99 779.75,241.20 827.50,242.03 875.25,242.77 923.00,243.18"/>
+  <rect class="p1" x="537.00" y="150.54" width="8.00" height="8.00" rx="1.5"/>
+  <rect class="p1" x="584.75" y="205.88" width="8.00" height="8.00" rx="1.5"/>
+  <rect class="p1" x="632.50" y="227.36" width="8.00" height="8.00" rx="1.5"/>
+  <rect class="p1" x="680.25" y="233.57" width="8.00" height="8.00" rx="1.5"/>
+  <rect class="p1" x="728.00" y="235.99" width="8.00" height="8.00" rx="1.5"/>
+  <rect class="p1" x="775.75" y="237.20" width="8.00" height="8.00" rx="1.5"/>
+  <rect class="p1" x="823.50" y="238.03" width="8.00" height="8.00" rx="1.5"/>
+  <rect class="p1" x="871.25" y="238.77" width="8.00" height="8.00" rx="1.5"/>
+  <rect class="p1" x="919.00" y="239.18" width="8.00" height="8.00" rx="1.5"/>
+  <polyline class="l2" fill="none" stroke-width="2.3" stroke-linejoin="round" points="541.00,154.56 588.75,209.59 636.50,233.68 684.25,241.40 732.00,244.77 779.75,246.52 827.50,247.92 875.25,249.21 923.00,249.91"/>
+  <path class="p2" d="M541.00 149.56l5 9h-10Z"/>
+  <path class="p2" d="M588.75 204.59l5 9h-10Z"/>
+  <path class="p2" d="M636.50 228.68l5 9h-10Z"/>
+  <path class="p2" d="M684.25 236.40l5 9h-10Z"/>
+  <path class="p2" d="M732.00 239.77l5 9h-10Z"/>
+  <path class="p2" d="M779.75 241.52l5 9h-10Z"/>
+  <path class="p2" d="M827.50 242.92l5 9h-10Z"/>
+  <path class="p2" d="M875.25 244.21l5 9h-10Z"/>
   <path class="p2" d="M923.00 244.91l5 9h-10Z"/>
   <text class="note" x="499.00" y="330.00" text-anchor="start">Gap to ∞  ·  1,000 × (BPB at order n − BPB at ∞)</text>
   <line class="grid" x1="541.00" y1="482.00" x2="923.00" y2="482.00" stroke-width="1"/>
@@ -193,25 +193,25 @@
   <text class="" x="770.20" y="506.00" text-anchor="middle">8</text>
   <text class="" x="846.60" y="506.00" text-anchor="middle">16</text>
   <text class="" x="923.00" y="506.00" text-anchor="middle">∞</text>
-  <polyline class="l0" fill="none" stroke-width="2.3" stroke-linejoin="round" points="541.00,444.93 617.40,462.60 693.80,471.12 770.20,475.84 846.60,480.08 923.00,482.00"/>
-  <circle class="p0" cx="541.00" cy="444.93" r="4.25"/>
-  <circle class="p0" cx="617.40" cy="462.60" r="4.25"/>
-  <circle class="p0" cx="693.80" cy="471.12" r="4.25"/>
-  <circle class="p0" cx="770.20" cy="475.84" r="4.25"/>
-  <circle class="p0" cx="846.60" cy="480.08" r="4.25"/>
+  <polyline class="l0" fill="none" stroke-width="2.3" stroke-linejoin="round" points="541.00,445.14 617.40,462.80 693.80,471.19 770.20,475.91 846.60,480.11 923.00,482.00"/>
+  <circle class="p0" cx="541.00" cy="445.14" r="4.25"/>
+  <circle class="p0" cx="617.40" cy="462.80" r="4.25"/>
+  <circle class="p0" cx="693.80" cy="471.19" r="4.25"/>
+  <circle class="p0" cx="770.20" cy="475.91" r="4.25"/>
+  <circle class="p0" cx="846.60" cy="480.11" r="4.25"/>
   <circle class="p0" cx="923.00" cy="482.00" r="4.25"/>
-  <polyline class="l1" fill="none" stroke-width="2.3" stroke-linejoin="round" points="541.00,422.71 617.40,448.21 693.80,461.07 770.20,469.81 846.60,477.64 923.00,482.00"/>
-  <rect class="p1" x="537.00" y="418.71" width="8.00" height="8.00" rx="1.5"/>
-  <rect class="p1" x="613.40" y="444.21" width="8.00" height="8.00" rx="1.5"/>
-  <rect class="p1" x="689.80" y="457.07" width="8.00" height="8.00" rx="1.5"/>
-  <rect class="p1" x="766.20" y="465.81" width="8.00" height="8.00" rx="1.5"/>
-  <rect class="p1" x="842.60" y="473.64" width="8.00" height="8.00" rx="1.5"/>
+  <polyline class="l1" fill="none" stroke-width="2.3" stroke-linejoin="round" points="541.00,422.97 617.40,448.41 693.80,461.15 770.20,469.93 846.60,477.69 923.00,482.00"/>
+  <rect class="p1" x="537.00" y="418.97" width="8.00" height="8.00" rx="1.5"/>
+  <rect class="p1" x="613.40" y="444.41" width="8.00" height="8.00" rx="1.5"/>
+  <rect class="p1" x="689.80" y="457.15" width="8.00" height="8.00" rx="1.5"/>
+  <rect class="p1" x="766.20" y="465.93" width="8.00" height="8.00" rx="1.5"/>
+  <rect class="p1" x="842.60" y="473.69" width="8.00" height="8.00" rx="1.5"/>
   <rect class="p1" x="919.00" y="478.00" width="8.00" height="8.00" rx="1.5"/>
-  <polyline class="l2" fill="none" stroke-width="2.3" stroke-linejoin="round" points="541.00,392.08 617.40,427.80 693.80,446.27 770.20,460.93 846.60,474.55 923.00,482.00"/>
-  <path class="p2" d="M541.00 387.08l5 9h-10Z"/>
-  <path class="p2" d="M617.40 422.80l5 9h-10Z"/>
-  <path class="p2" d="M693.80 441.27l5 9h-10Z"/>
-  <path class="p2" d="M770.20 455.93l5 9h-10Z"/>
-  <path class="p2" d="M846.60 469.55l5 9h-10Z"/>
+  <polyline class="l2" fill="none" stroke-width="2.3" stroke-linejoin="round" points="541.00,392.36 617.40,427.94 693.80,446.26 770.20,461.04 846.60,474.60 923.00,482.00"/>
+  <path class="p2" d="M541.00 387.36l5 9h-10Z"/>
+  <path class="p2" d="M617.40 422.94l5 9h-10Z"/>
+  <path class="p2" d="M693.80 441.26l5 9h-10Z"/>
+  <path class="p2" d="M770.20 456.04l5 9h-10Z"/>
+  <path class="p2" d="M846.60 469.60l5 9h-10Z"/>
   <path class="p2" d="M923.00 477.00l5 9h-10Z"/>
 </svg>

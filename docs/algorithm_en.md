@@ -238,6 +238,8 @@ $$
 c_j = \mathrm{clip}_{[\varepsilon_j,\thinspace 1 - \varepsilon_j]}\left(\frac{q_j + 0.5}{65536}\right).
 $$
 
+The prior center is learned offline across corpora. Each task calibrates once on its training documents and scores separate documents at several orders, with and without the cache. The [meta-learning tool](../tools/README_en.md#differentiating-through-one-calibration-step) differentiates through this update. See [Reproducing the built-in table](../tools/README_en.md#reproducing-the-built-in-table) for the tasks, starting point and verification. `fit()` on a new corpus starts from the same fixed table for all inputs.
+
 When predicting training document $`d`$, keep the vocabulary fixed and compute the base raw and continuation counts on all other documents (§5). The cache uses only the prefix $`w_{d,0:t}`$ already read in this document. Write $`P_n^{(-d)}`$ for the resulting order-$`n`$ distribution. Two disjoint sets of gates have separate leave-one-out objectives:
 
 | Order $`n`$ | Global indices $`J_n`$ | Parameters and role |
@@ -414,7 +416,7 @@ with AnyGram().fit(docs) as lm:
     d1, d2, _ = lm.base_params[0, 0]
     p = (1 - d1 + (d1 + d2) * q) / 3
     assert np.isclose(p, lm.ntp([7], order='inf')[8])
-    print(f'{p:.6f}')  # 0.195805
+    print(f'{p:.6f}')  # 0.216217
 ```
 
 ## 3. Linear-space index & telescoping interval jumps
@@ -706,7 +708,7 @@ with AnyGram().fit(docs) as lm:
     p = (1 - d1 + (d1 + d3) * q) / 4
     costs = lm.bits([docs[3]], order=2, loo=1, token_wise=True)[0]
     assert np.isclose(-np.log2(p), costs[-1])
-    print(f'{p:.6f}  {costs[-1]:.6f}')  # 0.160992  2.634941
+    print(f'{p:.6f}  {costs[-1]:.6f}')  # 0.180558  2.469467
 ```
 
 **Document starts and duplicates.** Once a prefix of $`e`$ uniquely identifies a training document by its beginning, every longer prefix does too. `leaf_from` records the last index of the first such prefix. If none exists, the boundary can be treated as the document length. A duplicate or a longer document starting with all of $`e`$ can supply the same start-of-document neighbor. `loo=1` excludes one copy for a whole-document match. Identifying that match also requires checking the end boundary.
@@ -870,7 +872,7 @@ with AnyGram().fit(docs) as lm:
     p_uni = pi0 * p_glob + (1 - pi0) * q0_loc
     p_final = pi_suf * p_uni + (1 - pi_suf) * 1.0
     assert abs(p_final - lm.ntp(prefix, cache=True)[8]) < 1e-12
-    print(f'{p_glob:.7f}  {p_final:.7f}')  # 0.1958054  0.3920070
+    print(f'{p_glob:.7f}  {p_final:.7f}')  # 0.2162172  0.3932882
 ```
 
 ### 6.3 Joint calibration of cache gates

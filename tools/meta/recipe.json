@@ -1,0 +1,64 @@
+{
+  "seed_sha256": "f87700e23cefb42ef45455defeaa79672c6c5db2180df83a76e4f121e303cd8b",
+  "result_sha256": "b0fc112c4d6df736dcafbf34667b9c105868118f05bb2a285efd7c88d9cbbc44",
+  "steps": 8,
+  "rate": 0.035,
+  "threads": 32,
+  "sources": {
+    "zh": {
+      "dataset": "wikimedia/wikipedia",
+      "revision": "b04c8d1ceb2f5cd4588862100d08de323dccfbaa",
+      "range": [125039, 271900],
+      "files": {
+        "20231101.zh/train-00002-of-00006.parquet": "ec8f6c0dd1418b8fcd454278fb4f2bc7cd0ce8312f29c80b672533942601338f",
+        "20231101.zh/train-00001-of-00006.parquet": "038b08e5aae38b5a1671794cee3fa0d4952c0d00fa0890a903d2de3f3fe5f703"
+      }
+    },
+    "en": {
+      "dataset": "wikimedia/wikipedia",
+      "revision": "b04c8d1ceb2f5cd4588862100d08de323dccfbaa",
+      "range": [47974, 148455],
+      "files": {
+        "20231101.en/train-00028-of-00041.parquet": "10589a39188af404fa458da252df7dcf22c6f6395a1501d9243ef56ce4c3c148"
+      }
+    },
+    "code": {
+      "dataset": "codeparrot/codeparrot-clean",
+      "revision": "35a59fb025bc0a102f7d96eac09d145b896d487b",
+      "range": [10925, 31033],
+      "files": {
+        "file-000000000001.json.gz": "3726a0239b5cb7d0ef3ea36886c533d0becc7404217763015559edb546d53c94"
+      }
+    }
+  },
+  "tokenizers": {
+    "bp16": "ed663bed6536d6c4b25a6a1e6127bec2a0b6039eb2f0718418a8551b58c04187",
+    "bp30": "9fa7114c7433d6cde186a6c34fb67e88d73885ff2199e414f774398e5cf5c7f3"
+  },
+  "tasks": {
+    "train/bp16_code.npz": ["bp16", null, null, [905, 1125, 1173], "c5a0834d597d04572f329d61359d9f29fbe73832efe6865795a527bff26fcf4e"],
+    "train/bp16_en.npz": ["bp16", null, [2020, 4143, 4377], null, "7393e88cd24260ae306513893d63c9d4f1340d19f54e9288435ea331ef6de371"],
+    "train/bp16_mix.npz": ["bp16", [6401, 7402, 7491], [4377, 4906, 4999], [1173, 1317, 1342], "2edf66a7a12c82d000026af5ee53069fbf50104fd2e11e912401a522672a1669"],
+    "train/bp16_zh.npz": ["bp16", [5417, 6174, 6401], null, null, "c316f439518a1f0c354ba860d52fbb6b59ce701ce2185a6ec6f41b8695c584b5"],
+    "train/bp30_code.npz": ["bp30", null, null, [273, 677, 743], "9e6d6658e9d779d0cbead201e98fd671587e940443ef78fe02b8a9c5eb53a77a"],
+    "train/bp30_en.npz": ["bp30", null, [1014, 1253, 1299], null, "4a0eb9a0e5494688bdeac0cb93e4d2fa6ad95708ae3116cc05c6c72894574b24"],
+    "train/bp30_mix.npz": ["bp30", [3815, 5231, 5417], [1299, 1913, 2020], [743, 892, 905], "6e2eee1023875c952249cf6ca466ded53dac5a4130c8dd3d5fc287c05f38f065"],
+    "train/bp30_zh.npz": ["bp30", [1107, 3594, 3815], null, null, "361ea05c66bd8feae18311e381e9fea1937bc7b1c93aed702b54ecb76e26c016"],
+    "train/byte_code.npz": ["byte", null, null, [0, 116, 156], "d209030fe3a550bcb9f41a0f18842091a1daf91e749ded6e23ae180af8b873b7"],
+    "train/byte_en.npz": ["byte", null, [0, 448, 514], null, "f4303e32dab3073f8621966e4940edf44851794d8f1a1a069fb8ce181b5f2b9a"],
+    "train/byte_mix.npz": ["byte", [240, 1059, 1107], [514, 984, 1014], [156, 261, 273], "3e602a57230956e78d2c8ac467dd9cedf3240608ccdf579bb542c60ac7fbc72e"],
+    "train/byte_zh.npz": ["byte", [0, 163, 240], null, null, "11c0228edbfd7e23d41e92a1cb64c796622e23dde36e7a808e1d66eedc5e1ef6"],
+    "train/large_bp16_mix.npz": ["bp16", [26469, 35436, 36556], [16485, 21832, 22465], [4181, 5423, 5535], "93993733251d939b8e132733ce2af56834060e0ecba091e78b81006cb900fad6"],
+    "train/large_bp30_mix.npz": ["bp30", [16499, 25504, 26469], [11724, 16021, 16485], [2783, 4049, 4181], "6bb73b98ff9a47567745dc82a6d8acb08f43bfafb35d1093a1211c421c6ab67a"],
+    "train/large_byte_mix.npz": ["byte", [13462, 16236, 16499], [9522, 11509, 11724], [2309, 2726, 2783], "f1bd59cfd3d5ba981964a4539965c5e1d9b0d5e20dbe402546b3a3e596485ba1"],
+    "dev/bp16_en.npz": ["bp16", null, [6062, 7478, 7664], null, "af8fd7f9c5717133ad5922bda528645fbd99d86908ceee129381393c22a509ba"],
+    "dev/bp16_mix.npz": ["bp16", [10127, 11322, 11487], [7664, 8388, 8432], [1897, 2015, 2028], "463f1c4127e47b34b136cfd3f7eb21ac1c8c536c6c8ce89304df6fb15a60c407"],
+    "dev/bp30_code.npz": ["bp30", null, null, [1401, 1681, 1726], "a317c80e73010e3539c80e51dc7080d7cb73cc3bfa70da4bddbd2042d54c755c"],
+    "dev/bp30_mix.npz": ["bp30", [8928, 10031, 10127], [5371, 6000, 6062], [1726, 1869, 1897], "1a6dff8107fcdef93a9f0597f91cf9641c4aabb0a6ddc3904a76e12c2f6ab8ff"],
+    "dev/byte_mix.npz": ["byte", [8288, 8847, 8928], [4999, 5340, 5371], [1342, 1389, 1401], "e59f7fcd8e610199a3fdc684ba4efe404a6e01aa8e70a3270b864c16597b5422"],
+    "dev/byte_zh.npz": ["byte", [7491, 8235, 8288], null, null, "18e9b216e459d04cb56d8bde4156710eea2e4d1eda90492dfd72b0a4de09f8f7"],
+    "dev/large_bp16_mix.npz": ["bp16", [36556, 41056, 41585], [22465, 25334, 25647], [5535, 6060, 6117], "fed46ecce042ce9ab83589e846e6222a656f68b27094fbac7be7bc1e5f360b5d"],
+    "dev/large_bp30_mix.npz": ["bp30", [41585, 45901, 46392], [25647, 27911, 28115], [6117, 6722, 6774], "b48c685c9c5d5060e14324622d37cd6c0ba8b4dd8c21fe7d10dd30c1262afa14"],
+    "dev/large_byte_mix.npz": ["byte", [46392, 47686, 47861], [28115, 29170, 29268], [6774, 6988, 7016], "0b571102481658dad7619bc66dc8d460a49944d452ac7018c6aa76d651a6a7be"]
+  }
+}

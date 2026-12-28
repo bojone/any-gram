@@ -56,11 +56,11 @@ with AnyGram().fit(train, vocab_size=256) as lm:
 
 ```text
 order    base  +cache
-    1  1.9479  1.9450
-    2  1.6292  1.3508
-    3  1.5192  1.2153
-    6  1.4265  1.1849
-  inf  1.4265  1.1849
+    1  1.9479  1.9381
+    2  1.6540  1.3818
+    3  1.4579  1.1775
+    6  1.3799  1.1420
+  inf  1.3799  1.1420
 ```
 
 `byte_lens` gives the original byte counts before tokenization. See the [user guide](docs/guide_en.md) for input formats, BytePiece integration, and API signatures.
@@ -83,6 +83,8 @@ The **hierarchical gated model** uses interpolated Modified Kneser–Ney counts 
 
 **One-pass stationary calibration** uses document-level leave-one-out log-likelihoods with centered Beta priors ($`\kappa=2`$). After building the suffix index, `fit()` gathers statistics for two objectives in a single corpus pass. The unbounded-order objective jointly calibrates 84 base and 313 higher-order cache gates. The unigram objective calibrates the other 11 gates independently. Starting at the prior modes, each group takes one projected fixed-point step derived from its stationarity equations. At query time, `order` selects the order and `cache` controls document-prefix caching.
 
+**Initial gates** are meta-learned across corpora to minimize held-out cost after one calibration step. The source stores 408 unsigned 16-bit values. See [Reproducing the built-in table](tools/README_en.md#reproducing-the-built-in-table) for the public dataset shards, recipe and verification, and [Learning a new table](tools/README_en.md#learning-a-new-table) for model extensions.
+
 The index exploits the duality between suffix trees and suffix automata, representing substrings by explicit states, position pairs, or single positions according to frequency, with compact fixed-width edge packing and field-range-based index widening. Scoring composes consecutive backoff layers into a single affine transformation. See [Algorithm](docs/algorithm_en.md) and [Implementation](docs/implementation_en.md).
 
 ## Performance
@@ -91,9 +93,9 @@ All three training sets use the same BytePiece vocabulary (29,814 tokens) and th
 
 | Training size | Training tokens | `fit()` | Full file | Base BPB | BPB with prefix cache |
 | :--- | ---: | ---: | ---: | ---: | ---: |
-| 96 MB | 31,118,957 | 1.69 s | 312.92 MB | 1.84931 | 1.37913 |
-| 300 MB | 95,054,347 | 5.56 s | 940.49 MB | 1.66497 | 1.27682 |
-| 900 MB | 289,712,857 | 18.12 s | 2,892.13 MB | 1.47359 | 1.16603 |
+| 96 MB | 31,118,957 | 1.75 s | 312.92 MB | 1.84874 | 1.37890 |
+| 300 MB | 95,054,347 | 5.98 s | 940.49 MB | 1.66455 | 1.27664 |
+| 900 MB | 289,712,857 | 19.49 s | 2,892.13 MB | 1.47333 | 1.16594 |
 
 [Evaluation and benchmarks](docs/benchmarks_en.md) · [Engine comparison](docs/distinction_en.md)
 

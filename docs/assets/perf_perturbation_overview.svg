@@ -55,17 +55,17 @@
   <rect class="p1" x="173.00" y="356.00" width="217.00" height="14.00" rx="1.5"/>
   <text class="p1" x="470.00" y="368.00" text-anchor="end">119.73</text>
   <text class="strong" x="523.00" y="155.00" text-anchor="start">Fixed gates</text>
-  <rect class="p0" x="523.00" y="172.00" width="132.29" height="18.00" rx="1.5"/>
-  <text class="p0" x="795.00" y="187.00" text-anchor="end">0.184</text>
-  <text class="p0" x="932.00" y="187.00" text-anchor="end">43 / 48</text>
+  <rect class="p0" x="523.00" y="172.00" width="125.57" height="18.00" rx="1.5"/>
+  <text class="p0" x="795.00" y="187.00" text-anchor="end">0.172</text>
+  <text class="p0" x="932.00" y="187.00" text-anchor="end">44 / 48</text>
   <rect class="p1" x="523.00" y="202.00" width="202.00" height="18.00" rx="1.5"/>
-  <text class="p1" x="795.00" y="217.00" text-anchor="end">0.282</text>
-  <text class="p1" x="932.00" y="217.00" text-anchor="end">43 / 48</text>
+  <text class="p1" x="795.00" y="217.00" text-anchor="end">0.276</text>
+  <text class="p1" x="932.00" y="217.00" text-anchor="end">42 / 48</text>
   <text class="strong" x="523.00" y="275.00" text-anchor="start">Refitted gates</text>
-  <rect class="p0" x="523.00" y="292.00" width="166.26" height="18.00" rx="1.5"/>
-  <text class="p0" x="795.00" y="307.00" text-anchor="end">0.232</text>
+  <rect class="p0" x="523.00" y="292.00" width="156.20" height="18.00" rx="1.5"/>
+  <text class="p0" x="795.00" y="307.00" text-anchor="end">0.214</text>
   <text class="p0" x="932.00" y="307.00" text-anchor="end">44 / 48</text>
-  <rect class="p1" x="523.00" y="322.00" width="198.92" height="18.00" rx="1.5"/>
-  <text class="p1" x="795.00" y="337.00" text-anchor="end">0.277</text>
-  <text class="p1" x="932.00" y="337.00" text-anchor="end">43 / 48</text>
+  <rect class="p1" x="523.00" y="322.00" width="196.63" height="18.00" rx="1.5"/>
+  <text class="p1" x="795.00" y="337.00" text-anchor="end">0.269</text>
+  <text class="p1" x="932.00" y="337.00" text-anchor="end">42 / 48</text>
 </svg>

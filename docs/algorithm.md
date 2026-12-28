@@ -238,6 +238,8 @@ $$
 c_j = \mathrm{clip}_{[\varepsilon_j,\thinspace 1 - \varepsilon_j]}\left(\frac{q_j + 0.5}{65536}\right).
 $$
 
+先验中心由多组语料离线学习得到。每个任务在训练文档上校准一步，再用独立文档衡量不同阶数和缓存设置下的预测代价。[元学习工具](../tools/README.md#通过单步校准求导)通过这一步校准反向求导。固定任务、搜索起点及输出校验见[复现内置初值](../tools/README.md#复现内置初值)。对新语料调用 `fit()` 时，统一从固化后的初值表出发。
+
 预测训练文档 $`d`$ 时，固定词表，用其余各篇计算基座的原始频次和续接计数（§5）。缓存只使用本篇已读前缀 $`w_{d,0:t}`$。记这样得到的 $`n`$ 阶预测分布为 $`P_n^{(-d)}`$。两组参数各有一个留一目标：
 
 | 阶数 $`n`$ | 全局下标集 $`J_n`$ | 参数及其作用 |
@@ -414,7 +416,7 @@ with AnyGram().fit(docs) as lm:
     d1, d2, _ = lm.base_params[0, 0]
     p = (1 - d1 + (d1 + d2) * q) / 3
     assert np.isclose(p, lm.ntp([7], order='inf')[8])
-    print(f'{p:.6f}')  # 0.195805
+    print(f'{p:.6f}')  # 0.216217
 ```
 
 ## 3. 线性空间索引与区间望远镜跳跃
@@ -706,7 +708,7 @@ with AnyGram().fit(docs) as lm:
     p = (1 - d1 + (d1 + d3) * q) / 4
     costs = lm.bits([docs[3]], order=2, loo=1, token_wise=True)[0]
     assert np.isclose(-np.log2(p), costs[-1])
-    print(f'{p:.6f}  {costs[-1]:.6f}')  # 0.160992  2.634941
+    print(f'{p:.6f}  {costs[-1]:.6f}')  # 0.180558  2.469467
 ```
 
 **文首匹配和重复文档。** 对文档 $`e`$，若某个前缀已在所有训练文档的开头中唯一，那么它的任意更长前缀也唯一。`leaf_from` 记录这样的首个前缀的末尾下标；若没有，可把边界看作篇长。这时其他文档仍会提供相同的文首左邻，可能是相同副本，也可能是以整篇 $`e`$ 开头的更长文档。`loo=1` 对完整匹配只扣一份副本。用来定位整篇文档的匹配还要检查文末边界。
@@ -870,7 +872,7 @@ with AnyGram().fit(docs) as lm:
     p_uni = pi0 * p_glob + (1 - pi0) * q0_loc
     p_final = pi_suf * p_uni + (1 - pi_suf) * 1.0
     assert abs(p_final - lm.ntp(prefix, cache=True)[8]) < 1e-12
-    print(f'{p_glob:.7f}  {p_final:.7f}')  # 0.1958054  0.3920070
+    print(f'{p_glob:.7f}  {p_final:.7f}')  # 0.2162172  0.3932882
 ```
 
 ### 6.3 缓存门控的联合校准

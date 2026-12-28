@@ -11,7 +11,10 @@ from collections import Counter
 from contextlib import contextmanager
 import ctypes as c
 import errno
+import gzip
+import hashlib
 import importlib.util
+import json
 import inspect
 import math
 import multiprocessing as mp
@@ -2218,6 +2221,52 @@ class TestBindingAndCABI(unittest.TestCase):
 
 
 class TestNumericalStability(unittest.TestCase):
+    def test_meta_init_one_step_and_pullback(self):
+        spec = importlib.util.spec_from_file_location('meta_init', ROOT / 'tools' / 'meta_init.py')
+        meta = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(meta)
+        engine = meta.Engine.build()
+        assets = ROOT / 'tools' / 'meta'
+        recipe = json.loads((assets / 'recipe.json').read_text(encoding='utf-8'))
+        seed = np.load(assets / 'seed.npy', allow_pickle=False)
+        self.assertEqual(seed.shape, engine.table.shape)
+        for name, table in (('seed', seed), ('result', engine.table)):
+            digest = hashlib.sha256(table.astype('<u2').tobytes()).hexdigest()
+            self.assertEqual(digest, recipe[name + '_sha256'])
+        for name, expected in recipe['tokenizers'].items():
+            data = gzip.decompress((assets / f'{name}.tsv.gz').read_bytes())
+            self.assertEqual(hashlib.sha256(data).hexdigest(), expected)
+        for domain in range(1, 4):
+            spans = sorted(row[domain] for row in recipe['tasks'].values() if row[domain])
+            end = 0
+            for a, b, c in spans:
+                self.assertTrue(end <= a < b < c)
+                end = c
+        h = list(range(3, 103))
+        docs = [[], [1], h + [1], h + [2], h[3:] + [2], [0, 1] * 42, [0, 1, 0, 2] * 26]
+        valid = [h + [2], [0, 1, 2, 0] * 20, [2] * 90]
+        orders = [2, 3, 4, 5, 6, 7, 'inf']
+        with tempfile.TemporaryDirectory() as td, AnyGram(1).fit(docs) as lm:
+            path = Path(td) / 'task.npz'
+            x, lens = _pack(docs)
+            y, sizes = _pack(valid)
+            np.savez(path, train=x, lengths=lens, valid=y, valid_lengths=sizes, vocab_size=lm.vocab_size)
+            task = meta.Task(engine, path, 1)
+            self.addCleanup(task.close)
+            p = engine.start
+            losses, grad, fitted = task.evaluate(p, True)
+            expected = np.r_[(lm.base_params / np.arange(1, 4)).ravel(), lm.cache_params]
+            np.testing.assert_allclose(fitted, expected, atol=1e-12, rtol=0)
+            costs = [lm.bits(valid, order=orders, cache=c).mean() for c in (False, True)]
+            costs.append(lm.bits(valid, order=1, cache=True))
+            np.testing.assert_allclose(losses, np.array(costs) / len(y), atol=1e-11, rtol=0)
+            for lo, hi in ((0, 84), (84, 397), (397, 408)):
+                direction = np.zeros_like(p)
+                direction[lo:hi] = np.cos(np.arange(lo, hi)) * p[lo:hi] * (1 - p[lo:hi])
+                step = 1e-5
+                a, b = (task.evaluate(p + sign * step * direction, False)[0] for sign in (-1, 1))
+                self.assertAlmostEqual((b - a).sum() / (2 * step), grad @ direction, delta=1e-7)
+
     def test_tiny_loo_miss_keeps_base_and_cache_credit(self):
         with AnyGram(n_threads=1).fit([[0]], vocab_size=2) as lm:
             pi0 = lm.cache_params[23]
@@ -2407,9 +2456,16 @@ class TestNumericalStability(unittest.TestCase):
             short = prefix[:512]
             log_p = math.log(lm.ntp(short)[1])
             log_keep = math.log(lm.base_params[-1, 0, 1] / 2)
-            expected = math.exp(log_p + (1500 - len(short)) * log_keep)
-            self.assertAlmostEqual(lm.ntp(prefix[:1500])[1] / expected, 1.0, places=8)
-            self.assertEqual(lm.ntp(prefix)[1], np.nextafter(0.0, 1.0))
+            normal = len(short) + int((math.log(np.finfo(float).tiny) - log_p) / log_keep)
+            self.assertLess(len(short), normal)
+            self.assertLess(normal, len(prefix))
+            expected = math.exp(log_p + (normal - len(short)) * log_keep)
+            self.assertAlmostEqual(lm.ntp(prefix[:normal])[1] / expected, 1.0, places=8)
+            floor = np.nextafter(0.0, 1.0)
+            for n in (normal + 1, 1500, len(prefix)):
+                expected = max(floor, math.exp(log_p + (n - len(short)) * log_keep))
+                self.assertAlmostEqual(lm.ntp(prefix[:n])[1] / expected, 1.0, places=8)
+            self.assertEqual(lm.ntp(prefix)[1], floor)
 
             def draws(ctx, temp):
                 return [lm.gen(ctx, max_tokens=1, temperature=temp, seed=s)[0] for s in range(32)]

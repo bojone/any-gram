@@ -64,8 +64,8 @@ with AnyGram().fit(train, vocab_size=4) as lm:
 ```
 
 ```text
-8.2981 bits, 0.5532 BPB, 3.1593 PPL
-[0.5418 0.5538 0.5532 0.5532]
+8.2964 bits, 0.5531 BPB, 3.1586 PPL
+[0.5418 0.5537 0.5531 0.5531]
 ```
 
 `costs[d][t]` is the prediction cost of token `t` in document `d`, counting from zero. Write $`L`$ for the total cost in bits, $`B`$ for the original byte count, and $`N`$ for the number of tokens. For nonempty text:
@@ -105,7 +105,7 @@ train = [[0, 1, 2], [2, 0], [1, 2], [0, 1, 0, 2]]
 with AnyGram().fit(train, vocab_size=4) as lm:
     assert np.isclose(lm.train_bits(), lm.bits(train, loo=1))
     assert np.isclose(lm.train_bits(loo=-1), lm.bits(train))
-    print(f'{lm.train_bits():.4f}  {lm.bits(train):.4f}')  # 17.8633  16.1182
+    print(f'{lm.train_bits():.4f}  {lm.bits(train):.4f}')  # 17.8334  15.9560
 ```
 
 ```python
@@ -137,8 +137,8 @@ with AnyGram(n_threads=2).fit(train, vocab_size=4) as lm:
 ```
 
 ```text
-cache=False: 0.553205
-cache=True: 0.555534
+cache=False: 0.553093
+cache=True: 0.556232
 ```
 
 On these two short test documents, enabling the prefix cache slightly increases BPB. See [Benchmarks](benchmarks_en.md) for comparisons across corpora and tokenizations.
@@ -253,18 +253,18 @@ with AnyGram().fit(train, vocab_size=4) as lm:
 
 ```text
 cache  rule      fast    refit
-False  split  -0.0033  -0.0988
-False  merge  -0.0379  +0.3932
-False  shift  -0.1442  -0.1799
-False  grow   -0.1300  -0.2008
-True   split  -0.0142  -0.1193
-True   merge  -0.0385  +0.3937
-True   shift  -0.1403  -0.1634
-True   grow   -0.1390  -0.2079
-grow 2 5 12 1.3859 -> 1.1780
+False  split  +0.0191  -0.0917
+False  merge  -0.0150  +0.4125
+False  shift  -0.1240  -0.1624
+False  grow   -0.1335  -0.2052
+True   split  +0.0036  -0.1172
+True   merge  -0.0157  +0.4136
+True   shift  -0.1206  -0.1471
+True   grow   -0.1418  -0.2116
+grow 2 5 12 1.3613 -> 1.1497
 ```
 
-With either cache setting, `fast` ranks `shift` first, while `refit` favors `grow`. Both rules compete for the same two occurrences of `ab | a`, so their deltas cannot be added. Applying `grow` replaces both with ID 4. The vocabulary grows from 4 to 5 and the token count drops from 14 to 12 for the same 19 bytes. With caching enabled, BPB drops by 0.2079.
+With either cache setting, both `fast` and `refit` rank `grow` first. The rules `shift` and `grow` compete for the same two occurrences of `ab | a`, so their deltas cannot be added. Applying `grow` replaces both with ID 4. The vocabulary grows from 4 to 5 and the token count drops from 14 to 12 for the same 19 bytes. With caching enabled, BPB drops by 0.2116.
 
 ### 4.2 Candidate screening and verification
 

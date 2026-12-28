@@ -64,8 +64,8 @@ with AnyGram().fit(train, vocab_size=4) as lm:
 ```
 
 ```text
-8.2981 bits, 0.5532 BPB, 3.1593 PPL
-[0.5418 0.5538 0.5532 0.5532]
+8.2964 bits, 0.5531 BPB, 3.1586 PPL
+[0.5418 0.5537 0.5531 0.5531]
 ```
 
 `costs[d][t]` 是第 `d` 篇文档第 `t` 个 token 的预测代价，两个下标均从 0 开始。设所有位置的代价之和为 $`L`$ 比特，原文共 $`B`$ 字节，分词后共 $`N`$ 个 token。对非空文本：
@@ -105,7 +105,7 @@ train = [[0, 1, 2], [2, 0], [1, 2], [0, 1, 0, 2]]
 with AnyGram().fit(train, vocab_size=4) as lm:
     assert np.isclose(lm.train_bits(), lm.bits(train, loo=1))
     assert np.isclose(lm.train_bits(loo=-1), lm.bits(train))
-    print(f'{lm.train_bits():.4f}  {lm.bits(train):.4f}')  # 17.8633  16.1182
+    print(f'{lm.train_bits():.4f}  {lm.bits(train):.4f}')  # 17.8334  15.9560
 ```
 
 ```python
@@ -137,8 +137,8 @@ with AnyGram(n_threads=2).fit(train, vocab_size=4) as lm:
 ```
 
 ```text
-cache=False: 0.553205
-cache=True: 0.555534
+cache=False: 0.553093
+cache=True: 0.556232
 ```
 
 本例的两篇测试文档都很短，启用前缀缓存后 BPB 略有上升。不同语料和分词方案的实测结果见[性能基准](benchmarks.md)。
@@ -253,18 +253,18 @@ with AnyGram().fit(train, vocab_size=4) as lm:
 
 ```text
 cache  rule      fast    refit
-False  split  -0.0033  -0.0988
-False  merge  -0.0379  +0.3932
-False  shift  -0.1442  -0.1799
-False  grow   -0.1300  -0.2008
-True   split  -0.0142  -0.1193
-True   merge  -0.0385  +0.3937
-True   shift  -0.1403  -0.1634
-True   grow   -0.1390  -0.2079
-grow 2 5 12 1.3859 -> 1.1780
+False  split  +0.0191  -0.0917
+False  merge  -0.0150  +0.4125
+False  shift  -0.1240  -0.1624
+False  grow   -0.1335  -0.2052
+True   split  +0.0036  -0.1172
+True   merge  -0.0157  +0.4136
+True   shift  -0.1206  -0.1471
+True   grow   -0.1418  -0.2116
+grow 2 5 12 1.3613 -> 1.1497
 ```
 
-两种缓存设置下，快速估计（`fast`）均把 `shift` 排在首位，重拟合（`refit`）后 `grow` 最优。两条规则竞争相同的两处 `ab | a`，各自的增量不能相加。执行 `grow` 后，两处都换成 ID 4，词表从 4 扩到 5，token 数从 14 降到 12，原文仍为 19 字节。启用缓存时 BPB 降低 0.2079。
+两种缓存设置下，快速估计（`fast`）和重拟合（`refit`）均把 `grow` 排在首位。`shift` 和 `grow` 竞争相同的两处 `ab | a`，各自的增量不能相加。执行 `grow` 后，两处都换成 ID 4，词表从 4 扩到 5，token 数从 14 降到 12，原文仍为 19 字节。启用缓存时 BPB 降低 0.2116。
 
 ### 4.2 候选规则的筛选与复核
 
