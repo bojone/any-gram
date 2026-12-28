@@ -310,6 +310,8 @@ For any $`p\to q`$ rule, let the match start at $`e`$, the prediction position b
 
 For nonempty proper suffixes of the destination, the base replays only lengths $`1\le j\le\min(q-1,32)`$. The incoming row contributes one vote per surviving successor. Suffixes shared by both sides retain their original rows. When both rows being merged have more than 16 in-vocabulary successors in the full corpus, the engine keeps the target counts and estimates the overlap among the other successors.
 
+**Shared prefixes.** Let $`L`$ be the length of the common prefix of the source and destination. When scoring destination position $`j\lt L`$, neither the prefix $`v_{0:j}`$ nor its left context changes, so no match count is injected. When $`j=L\lt p`$, the context $`v_{0:j}`$ equals the source prefix, whose existing row already contains the dying $`u_j`$ edge; the merge removes that edge, adds back its surviving part, and uses zero overlap. When $`L=q\lt p`$ (the destination is a proper prefix of the source), the right-side merge likewise removes the dying $`u_q`$ edge.
+
 **Depth alignment for splits.** With $`p=1,q=k`$, the split branch shifts the source row directly to the full destination depth and inserts bridge rows only at intermediate depths:
 
 | Depth | Local computation |
@@ -355,7 +357,7 @@ Loss changes outside the window can be aggregated by row and edge. In §1.3, for
 
 **Full suffix-chain replay.** To recover each layer's input probability, `CaptureBuf` records the affine transformations along the suffix chain. Replay starts from the continuation base and evaluates $`p_{\mathrm{out}}=a+g p_{\mathrm{in}}`$ from short to long contexts. Sparse mode records attribution frames only for relevant rows and edges while retaining all intervening transformations. Both buffers grow on demand and each worker reuses them across positions.
 
-**Count changes for general replacements.** Tally bigram and trigram frequency changes from the neighbors and internal transitions of each non-overlapping match. Assign the edge shared by adjacent matches to the right side of the earlier block. Combine changes by actual token IDs before checking for zero crossings: a bigram $`(x,y)`$ appearing or disappearing changes $`c^\ast(y)`$, and a trigram $`(z,x,y)`$ appearing or disappearing changes $`c^\ast(xy)`$. The general branch computes its own unigram changes and shares the calculation for rows, edges, and newly observed successors with the split branch. The four sources of edits and three aggregation steps below are specific to splits.
+**Count changes for general replacements.** Tally bigram and trigram frequency changes from the neighbors and internal transitions of each non-overlapping match, together with depth-2 context changes (the last two block tokens before the right neighbor, the first two block tokens before the third, and the last block token plus right neighbor before the next token). Assign the edge shared by adjacent matches to the right side of the earlier block. Combine changes by actual context before checking for zero crossings: a bigram $`(x,y)`$ appearing or disappearing changes $`c^\ast(y)`$, a trigram $`(z,x,y)`$ changes $`c^\ast(xy)`$, and a four-token context $`(w,z,x,y)`$ changes $`c^\ast(zxy)`$. The general branch computes its own unigram changes and shares the calculation for rows, edges, and newly observed successors with the split branch. The four sources of edits and three aggregation steps below are specific to splits.
 
 ![In-vocabulary splits: pool sensitivities on the original sequence, then use four kinds of count changes to estimate the loss outside local replay.](assets/perturbation_emit_settle_en.svg)
 
@@ -448,6 +450,8 @@ where $`\pi_{\mathrm{suf}}`$ is indexed by depth band, $`b_{\mathrm{ref}}`$ bin,
 Several splits can create new suffixes spanning multiple blocks. This is where suffix replay can differ from rebuilding, even with exact prefix unigram counts.
 
 For general replacements, let $`h`$ count earlier completed matches, set $`s=q-p`$, and replace $`m_x-\mathbf{1}[x=w]`$ in the frequency formula by the net multiplicity $`a_x`$ from §4.1. For suffix replay, `GenMatchHistory` indexes all earlier matches of each rule in the document using a compressed reverse trie. Querying before insertion gives counts and the latest position for the original left context. All depths of a `QueryPath` segment match the same set of historical positions. Restricting that set to occurrences of a rule preserves this equality. The engine records one result per segment and shifts its depth interval by the inserted length during replay. Replay remains approximate because it uses the original match positions.
+
+When source and destination share a prefix of length $`L`$, no match count is injected for $`j\lt L`$. For $`j\le L`$ with $`j\lt p`$, the context count is adjusted by the difference in how often that suffix occurs inside the destination and the source, the distinct successor count drops the dying $`u_j`$, and the recency comparison aligns the match start by $`+j`$. `GenIndex` precomputes these count differences once per rule with a segmented Z-algorithm, so replay reads them in constant time indexed by end position and length.
 
 ### 5.3 Replay of both chains in the right-side window
 

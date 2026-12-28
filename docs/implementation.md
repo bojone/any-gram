@@ -64,8 +64,8 @@ with TemporaryDirectory() as folder:
 | `[3]` | 84 参数 4 分档折扣索引与基座辅助函数：`Discounts` |
 | `[4]` | 在线文档前缀缓存：`PatriciaTrie`、`TrieCursor` 及 Turbo 微扰桥接辅助结构 |
 | `[4b]` | `namespace gated`：408 个门控的参数布局、`kSchemaTag`、通用 16 位先验 `kInitU16`、`eval_token`、`eval_ord1_cache` 与投影不动点更新 `update` |
-| `[5]` | `ModelBase` 与 `CompactModel<IdxT>`：`[5.1]` 紧凑布局、`[5.2]` 一阶反向位图、`[5.3]` 节点与边访问器、`[5.4]` `ExclTable`/`Cursor`、`[5.5]` LOO 遍历与 `raw_buckets`、`[5.6]` 打分辅助函数、`[5.7]` 采样与前缀游标、`[5.8]` 门控校准与打分、`[5.9]` 预测与生成、`[5.10]` 语料改写、存取与热冷重排、`[5.11]` `build_model` |
-| `[6]` | 批量微扰：`[6.1]` `Unigram`、行与边的累加槽、`TaggedSink`、`FastWriteCache`；`[6.2]` 至 `[6.7]` `PerturbTurboBase<IdxT>` 的共享状态、查边、桥接与全局结算；`[6.8]` `PerturbTurboEngine<IdxT>` 的逐词计算与局部扫描；`[6.9]` 缓存扫描、`BigramDeltaEngine`、`dispatch_unigram_cache_gains` 与 `AG_PART` 显式实例化切分 |
+| `[5]` | `ModelBase` 与 `CompactModel<IdxT>`：`[5.1]` 紧凑布局、`[5.2]` 一阶边区间、分位桶与反向位图、`[5.3]` 节点与边访问器、`[5.4]` `ExclTable`/`Cursor`、`[5.5]` LOO 遍历与 `raw_buckets`、`[5.6]` 打分辅助函数、`[5.7]` 采样与前缀游标、`[5.8]` 门控校准与打分、`[5.9]` 预测与生成、`[5.10]` 语料改写、存取与热冷重排、`[5.11]` `build_model` |
+| `[6]` | 批量微扰：`[6.1]` `Unigram`、行与边的累加槽、`TaggedSink`、`FastWriteCache`；`[6.2]` 至 `[6.7]` `PerturbTurboBase<IdxT>` 的共享状态、查边、桥接与全局结算；`[6.8]` `PerturbTurboEngine<IdxT>` 的逐词计算与局部扫描；`[6.9]` 基座与缓存的统一流式扫描（`scan_corpus_impl`）、`BigramDeltaEngine`、`dispatch_unigram_cache_gains` 与 `AG_PART` 显式实例化切分 |
 | `[7]` | `Session` 状态机（`std::variant<FittedState, PendingWords>`）、`build_index`、`load_model_dispatch`、拟合流程与 `extern "C"` 接口 |
 
 ## 2. 索引结构与内存布局
@@ -280,7 +280,7 @@ $$
 
 | 加速器 | 所在区段 | 作用机制 |
 | :--- | :--- | :--- |
-| `EdgeAccel` | `[5.2]` | 记录一阶行的非 SEP 边区间，并为高频后继维护前驱位图，在查找前排除大部分未命中。 |
+| `EdgeAccel` | `[5.2]` | 记录一阶行的非 SEP 边区间，为高出度一阶行维护分位桶目录以缩小二分范围，并为高频后继维护前驱位图，在查找前排除大部分未命中。 |
 | `BridgeBank`、`BridgeMemo` | `[6.4]` | 多线程共享常用的回退桥接结果；线程私有的备忘表减少重复求交。 |
 | `FastWriteCache` + `TaggedSink` | `[6.1]` | 先在线程内按双精度合并写入（默认 8,192 槽、每批 256 项），再分条带上锁经 `TaggedSink` 刷入低频紧缩槽或高频 FP64 热表。 |
 
