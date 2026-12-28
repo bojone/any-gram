@@ -160,7 +160,7 @@ _CHECKED_SIGS = {
     'ag_cache_params': [Handle, Handle],
     'ag_replace': [Handle, Handle, Size, Handle, Size, c.POINTER(Size)],
     'ag_delta_bits': [Handle, Handle, Handle, Size, Index, Real, c.c_bool, c.c_bool, Handle],
-    'ag_save': [Handle, c.c_char_p, c.c_int32],
+    'ag_save': [Handle, c.c_char_p],
     'ag_load': [c.c_char_p, Index, c.c_bool, c.POINTER(Handle), c.POINTER(Index), c.POINTER(Size)],
 }
 

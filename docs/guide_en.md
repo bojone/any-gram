@@ -14,7 +14,7 @@
 | `delta_bits()`, `delta_bpb()` | Evaluate each replacement independently | Array of changes in bits or BPB |
 | `replace(old, new)` | Edit the training corpus | Number of non-overlapping matches |
 | `ntp()`, `gen()` | Predict the next token or generate a continuation | Probability vector or list of new IDs |
-| `save()`, `AnyGram.load()`, `free()` | Persist models and manage resources | `load()` returns a model instance |
+| `save(path)`, `AnyGram.load()`, `free()` | Persist models and manage resources | `load()` returns a model instance |
 
 ## 1. Installation and setup
 
@@ -333,15 +333,7 @@ with AnyGram().fit([[0, 1, 2], [1, 0, 2]]) as lm:
 
 ## 6. Saving and loading
 
-`save(path, cache=None)` writes a single `ANYGRAM2` binary file (`.agm`) containing the base index, base gates, and training corpus. The `cache` argument controls whether to include the document-prefix cache gates:
-
-| `cache` | Save behavior |
-| :--- | :--- |
-| `None` (default) | Include the cache parameters if present in memory. A freshly fitted model saves the full file by default. |
-| `True` | Always include the cache parameters, recalibrating them first if needed. |
-| `False` | Save only the base model. Cache parameters already in memory remain available. |
-
-After loading a base-only file, a query with `cache=True` rebuilds the missing cache parameters from the stored corpus only when it uses a nonempty document prefix. `ntp([])`, `gen([], max_tokens=1)`, and scoring batches with at most one token per document all skip reconstruction. Reading `cache_params` or calling `save(path, cache=True)` also rebuilds missing parameters. Parallel summation order can affect the last few digits. Each query computes document-local statistics from its own prefix. Store the tokenizer and original byte counts separately.
+`save(path)` writes the training corpus, suffix index and all 408 calibrated gates to one `ANYGRAM2` file (`.agm`). Once loaded, the same model supports base queries (`cache=False`) and document-prefix caching (`cache=True`). Each document starts accumulating local statistics from an empty prefix. Store the tokenizer and original byte counts separately.
 
 ```python
 from pathlib import Path
@@ -353,32 +345,28 @@ from any_gram import AnyGram
 train = [[0, 1, 2], [2, 0], [1, 2], [0, 1, 0, 2]]
 test = [[0, 1], [0, 2, 1]]
 with TemporaryDirectory() as folder:
-    full = Path(folder) / 'full.agm'
-    base = Path(folder) / 'base.agm'
+    path = Path(folder) / 'model.agm'
     with AnyGram().fit(train, vocab_size=4) as lm:
-        lm.save(full)
-        lm.save(base, cache=False)
-        expected = lm.bits(test, cache=True)
-    with AnyGram.load(full, n_threads=2, verify=True) as restored:
-        assert np.isclose(restored.bits(test, cache=True), expected)
-    with AnyGram.load(base) as restored:
-        assert np.isclose(restored.bits(test, cache=True), expected)
-        restored.save(Path(folder) / 'rebuilt.agm', cache=True)
+        lm.save(path)
+        expected = [lm.bits(test, cache=c) for c in (False, True)]
+    with AnyGram.load(path, n_threads=2, verify=True) as restored:
+        actual = [restored.bits(test, cache=c) for c in (False, True)]
+        np.testing.assert_allclose(actual, expected)
 ```
 
-- `save()` writes a temporary file under the destination directory, then atomically replaces the target. `load()` uses a read-only `mmap` on `ANYGRAM2` files and checks the header and index structure by default. `verify=True` additionally scans the file, verifies an xxHash64-based checksum, and performs extra checks for storage or transfer damage. Establish file provenance separately.
+- `save()` writes a temporary file under the destination directory, then atomically replaces the target. `load()` uses a read-only `mmap` on `ANYGRAM2` files and checks the header, index structure and parameter bounds by default. `verify=True` additionally scans the file, verifies an xxHash64-based checksum, and performs extra checks for storage or transfer damage. Establish file provenance separately.
 - **Migrating 0.1.3 models**: In 0.2.0, `load()` reads only `ANYGRAM2` files. The [converter](../tools/README_en.md) recovers the training documents and vocabulary size from an `ANYGRAM1` file, retrains with `fit()`, and saves the result as `ANYGRAM2`. Run the following command from the project root with a new output path. Legacy unigram-only files store only token frequencies and require retraining from the original tokenized corpus.
 
   ```bash
   python tools/convert_v1.py old.agm new.agm
   ```
 
-- `replace()` on a loaded instance edits its own corpus. Use `save()` to persist the changes. Immediately after an effective edit, `save(path)` rebuilds the index and recalibrates the base and cache gates. Pass `cache=False` to save only the base model.
+- `replace()` on a loaded instance edits its own corpus. Use `save()` to persist the changes. Immediately after an effective edit, `save(path)` rebuilds the index and recalibrates the base and cache gates.
 - Leaving a `with` block calls `free()` to release the model handle and mappings. Fit or load a model before scoring again. Each instance owns its native handle exclusively. Both `copy.copy()` and `copy.deepcopy()` raise `TypeError`. Use `save()` and `AnyGram.load()` for an independent instance. A lock serializes native calls on a single Python instance. In a multiprocess service each worker can `load()` the model separately so the OS can share read-only file pages. Allocate `n_threads` per process based on the total available cores.
 
 ### Memory and storage requirements
 
-The full file adds 324 `float64` cache parameters (2,592 bytes) to the base file. Including 64-byte alignment and the section table, the difference is either 2,624 or 2,688 bytes regardless of corpus size. If you plan to use the prefix cache, save the full model to avoid scanning the training corpus on first use after loading.
+The parameter section occupies `408 × 8 = 3,264` bytes: 84 normalized base gates and 324 cache gates. The training corpus and index account for most of the storage in large models.
 
 Peak memory during `fit()` includes the input arrays, internal corpus, suffix index, and calibration workspace. Vocabulary size, repeated patterns, document lengths, and parallelism all affect memory use. See [Benchmarks](benchmarks_en.md) for peak memory and file sizes across corpora and [Implementation](implementation_en.md) for the section layout and memory allocation.
 
@@ -402,7 +390,7 @@ ntp(prefix=(), order='inf', cache=False)
 gen(prefix=(), max_tokens=64, order='inf', temperature=1.0,
     eos_token=None, seed=None, cache=False) -> list[int]
 
-save(path, cache=None) -> None
+save(path) -> None
 AnyGram.load(path, n_threads=1, *, verify=False) -> AnyGram
 free() -> None
 ```
@@ -414,7 +402,7 @@ free() -> None
 - For finite `order`, pass an integer from `1` through `2**31 - 1`. For unbounded order, pass `'inf'`, `'infinity'`, positive floating-point infinity, or `None`. `bits`, `bpb`, `train_bits`, and `train_bpb` return a `float` for a single order or a 1D `float64` array in the requested order for a nonempty sequence.
 - `bits(..., token_wise=True)` accepts one order and returns a list of 1D `float64` arrays, one per document. `ppl`, `delta_*`, `ntp`, and `gen` also require a single order. `delta_*` returns a `float64` array with one value per rule. `ntp` returns a `float64` array of length `vocab_size`.
 - `byte_lens` must contain finite nonnegative values with a positive sum whenever tokens are present. An empty test set has zero total bits and PPL 1 by convention.
-- `loo` is a [numeric threshold](#22-document-level-leave-one-out-scoring). `cache`, `token_wise`, `exact`, and `verify` accept `bool` or `np.bool_`. The `cache` argument of `save()` also accepts `None`.
+- `loo` is a [numeric threshold](#22-document-level-leave-one-out-scoring). `cache`, `token_wise`, `exact`, and `verify` accept `bool` or `np.bool_`.
 
 ### Read-only properties
 
@@ -425,4 +413,4 @@ free() -> None
 | `base_params` | `float64[7, 4, 3]` | 84 base discount gates |
 | `cache_params` | `float64[324]` | 324 prefix-cache gates (313 higher-order gates and 11 `order=1` gates) |
 
-Array properties return copies. After loading a base-only file, reading `cache_params` reconstructs the cache parameters on demand. See [Algorithm](algorithm_en.md) for the meaning of each dimension.
+Array properties return copies. See [Algorithm](algorithm_en.md) for the meaning of each dimension.

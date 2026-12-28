@@ -29,17 +29,10 @@ Options:
 | Option | Default | Description |
 | :--- | :--- | :--- |
 | `--threads N` | `32` | Number of worker threads used for refitting and saving |
-| `--no-cache` | off | Pass `cache=False` to `save()` to omit the document-prefix cache parameters |
-
-By default the converter saves the base model and the document-prefix cache parameters. To save only the base model, run:
-
-```bash
-python tools/convert_v1.py old.agm new_base.agm --threads 16 --no-cache
-```
 
 ### Python usage
 
-`convert(source, target, n_threads=32, cache=None)` passes `cache` to `save()`. If the cache parameters are omitted, the loaded model recalibrates them from the stored corpus when first needed.
+`convert(source, target, n_threads=32)` calls `save(path)` to store the training corpus, index and all 408 calibrated gates.
 
 ```python
 from tools.convert_v1 import convert
@@ -50,7 +43,7 @@ convert('old.agm', 'new.agm', n_threads=16)
 ### Compatibility
 
 - Legacy 0.1.3 unigram-only files (`order=1`) store only token counts and do not contain the document token stream. The script rejects them with an error; refit directly from the original tokenized corpus with `AnyGram.fit()`.
-- The converted `ANYGRAM2` file is equivalent to one produced by `fit()` and `save()` in 0.2.0 with the same corpus, vocabulary size, and save options.
+- The converted `ANYGRAM2` file is equivalent to one produced by `fit()` and `save()` in 0.2.0 with the same corpus and vocabulary size.
 - See [Guide §6](../docs/guide_en.md#6-saving-and-loading) and [Implementation §5](../docs/implementation_en.md#5-model-file-format).
 
 ## Reproducing the built-in table
@@ -141,4 +134,4 @@ python tools/meta_init.py replay/train replay/dev neutral.npy --neutral --thread
 python tools/meta_init.py replay/train replay/dev warm.npy --start mapped.npy --threads 32
 ```
 
-4. **Ship the recipe with the table.** When adopting `kInitU16`, record the actual starting point, input digests, learning rate, steps, thread count and selected table digest. For neutral initialization, replay with exactly `0.5`. Update `kSchemaTag` so lazy cache calibration uses the same prior. Replay the new recipe, compare every value to the built-in table and run the full tests.
+4. **Ship the recipe with the table.** When adopting `kInitU16`, record the actual starting point, input digests, learning rate, steps, thread count and selected table digest. For neutral initialization, replay with exactly `0.5`. Update `kSchemaTag` if the parameter layout or interpretation changes. Replay the new recipe, compare every value to the built-in table and run the full tests.

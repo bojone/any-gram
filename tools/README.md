@@ -29,17 +29,10 @@ python tools/convert_v1.py old.agm new.agm
 | 参数 | 默认值 | 说明 |
 | :--- | :--- | :--- |
 | `--threads N` | `32` | 重训与保存使用的线程数 |
-| `--no-cache` | 关 | 存盘时传入 `cache=False`，省略文档前缀缓存参数段 |
-
-默认保存基座和文档前缀缓存参数。若只保存基座，可执行：
-
-```bash
-python tools/convert_v1.py old.agm new_base.agm --threads 16 --no-cache
-```
 
 ### Python 调用
 
-`convert(source, target, n_threads=32, cache=None)` 将 `cache` 传给 `save()`。省略缓存参数段后，加载模型并首次需要这些参数时，程序会根据文件中的训练语料重新校准。
+`convert(source, target, n_threads=32)` 调用 `save(path)` 保存训练语料、索引和全部 408 个校准后的门控。
 
 ```python
 from tools.convert_v1 import convert
@@ -50,7 +43,7 @@ convert('old.agm', 'new.agm', n_threads=16)
 ### 兼容性
 
 - 0.1.3 中 `order=1` 的一阶专用文件仅保存了词频，不包含文档 token 流，无法通过本脚本转换；脚本会直接报错，请从原始分词结果重新调用 `AnyGram.fit()`。
-- 转换结果与在 0.2.0 中使用相同语料、词表大小和保存选项直接调用 `fit()` 和 `save()` 生成的 `ANYGRAM2` 文件等价。
+- 转换结果与在 0.2.0 中使用相同语料和词表大小直接调用 `fit()` 和 `save()` 生成的 `ANYGRAM2` 文件等价。
 - 详见[使用指南 §6](../docs/guide.md#6-保存与加载)与[代码实现 §5](../docs/implementation.md#5-模型文件格式)。
 
 ## 复现内置初值
@@ -141,4 +134,4 @@ python tools/meta_init.py replay/train replay/dev neutral.npy --neutral --thread
 python tools/meta_init.py replay/train replay/dev warm.npy --start mapped.npy --threads 32
 ```
 
-4. **随表保存配方。** 合入 `kInitU16` 时，保存实际起点、输入摘要、学习率、步数、线程数和选中表的摘要。若从中性值开始，复现入口也应使用精确的 `0.5`。更新 `kSchemaTag`，保证按需补齐缓存时使用相同的先验。最后用新配方重跑，逐项核对内置表并执行完整测试。
+4. **随表保存配方。** 合入 `kInitU16` 时，保存实际起点、输入摘要、学习率、步数、线程数和选中表的摘要。若从中性值开始，复现入口也应使用精确的 `0.5`。若参数布局或含义改变，须更新 `kSchemaTag`。最后用新配方重跑，逐项核对内置表并执行完整测试。

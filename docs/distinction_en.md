@@ -114,8 +114,8 @@ Each training size has its own held-out set. Compare engines within a row and vo
 ![900 MB, 100k: Chinese, English and code BPB and single-file sizes for two KenLM-6 layouts, the any-gram base at order six and infinity, and the unbounded model with caching](assets/engine_comparison.svg)
 
 - **Cache gains vary by domain.** On `900 MB · 100k`, enabling the cache reduced unbounded-order code BPB from 1.2945 to 0.7515, a 41.94% reduction. Chinese and English BPB fell by about 17% and 13%, respectively.
-- **Vocabulary affects storage.** At `900 MB · 100k`, the any-gram base file occupied 1.684 GB, less than the 2.362 GB KenLM `trie-q8` file. Switching to a 16k vocabulary lengthened the training stream from 167 million to 239 million tokens. The base file then occupied 2.397 GB, exceeding the 2.148 GB `trie-q8` file. One GB here is a billion bytes.
-- **Persistence and queries.** Both base orders share the file written by `save(path, cache=False)`. Across the six experiments, `save(path, cache=True)` added 2,624 or 2,688 bytes, covering 324 `float64` cache parameters and file layout overhead. Runtime statistics reset at document boundaries.
+- **Vocabulary affects storage.** At `900 MB · 100k`, the any-gram model file occupied 1.684 GB, less than the 2.362 GB KenLM `trie-q8` file. Switching to a 16k vocabulary lengthened the training stream from 167 million to 239 million tokens. The model file then occupied 2.397 GB, exceeding the 2.148 GB `trie-q8` file. One GB here is a billion bytes.
+- **Persistence and queries.** `save(path)` stores the training corpus, suffix index and all 408 gates. The order-six base, unbounded base and unbounded prefix-cache queries share one file. Document-local statistics reset at each boundary.
 
 ### 4.3 Data and recalculation
 
@@ -127,7 +127,7 @@ Each training size has its own held-out set. Compare engines within a row and vo
 - **any-gram 0.2.0**: Fit once per row and score from an empty prefix with `bits(..., loo=-1)`. Only the final score column uses `cache=True`.
 - **Scoring scope**: Both engines charge only source tokens, with no extra prediction of `</s>`. Each experiment has 12 to 54 held-out positions with IDs absent from training (`unseen_positions`). KenLM maps them to `<unk>`; any-gram smooths individual IDs in the declared vocabulary.
 
-The [measurements CSV](assets/engine_comparison.csv) has 30 rows, each identifying a training size, vocabulary, engine, layout, and order. `file_bytes` is the size of one model file. Each domain has a total prediction cost in `*_bits` and a UTF-8 byte count before tokenization in `*_bytes`. Run this code from the project root to recompute the table with weighting by source bytes:
+The [data CSV](assets/engine_comparison.csv) has 30 rows. `layout` identifies the KenLM file layout or any-gram query mode. `file_bytes` reports measured KenLM sizes and any-gram sizes calculated from the [file layout](implementation_en.md#5-model-file-format). All three any-gram modes share one size per corpus and vocabulary. Each domain has a measured prediction cost in `*_bits` and a UTF-8 byte count before tokenization in `*_bytes`. Run this code from the project root to recompute the table with weighting by source bytes:
 
 ```python
 import csv

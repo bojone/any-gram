@@ -88,7 +88,7 @@ Both branches can run in one batch. The unbounded and unigram-cache fast paths e
 | `order=1, cache=True` | Splits on a nonempty corpus use the 11-gate unigram cache (`dispatch_unigram_cache_gains`). The right side may include the source. |
 | `order=2` | For in-vocabulary rules and a stream of length $`\le 2^{25}`$ including separators, `BigramDeltaEngine` shares the original bigram statistics to compute exact fixed-gate deltas without building a suffix array. Longer streams use the index rebuild in the next row. |
 | Finite `order >= 3` | For each in-vocabulary rule, rewrite the corpus, rebuild the index with `build_index`, and rescore in full with the original gates. |
-| `order='inf'` | `PerturbTurboEngine<IdxT>` shares one scoring pass across the batch. An active cache supports both negative and nonnegative `loo`. Otherwise `loo >= 0` is required and in-vocabulary splits must exclude the source from the right side. |
+| `order='inf'` | `PerturbTurboEngine<IdxT>` shares one scoring pass across the batch. An active cache supports both negative and nonnegative `loo`. Otherwise `loo >= 0` is required and in-vocabulary splits must exclude the source from the right side. Splits flagged by the overlap check in §4.4 receive a separate index rebuild and a full scoring pass at the original gates. |
 | Other cases | Rewrite and recalibrate per rule (`fit_joint`). This includes new IDs at finite `order >= 2` and batches ineligible for the unigram-cache or unbounded-order fast path. |
 
 All finite orders support both `loo < 0` and `loo >= 0`. With `exact=True`, every case except uncached unigrams uses per-rule recalibration. Before the shared unbounded scoring pass, each rule whose source can overlap itself and occurs more than once requires an extra pass to count non-overlapping matches by document (§4.2).
@@ -354,6 +354,8 @@ The first difference involves only successors lost from $`B`$. The second looks 
 
 Loss changes outside the window can be aggregated by row and edge. In §1.3, for example, count changes alone affect the second document. To avoid scanning all documents for each rule, the algorithm first accumulates position sensitivities on the corresponding rows and edges. Each rule then accesses only the statistics it can affect.
 
+**Full suffix-chain replay.** To recover each layer's input probability, `CaptureBuf` records the affine transformations along the suffix chain. Replay starts from the continuation base and evaluates $`p_{\mathrm{out}}=a+g p_{\mathrm{in}}`$ from short to long contexts. Sparse mode records attribution frames only for relevant rows and edges while retaining all intervening transformations. Both buffers grow on demand and each worker reuses them across positions.
+
 **Count changes for general replacements.** Tally bigram and trigram frequency changes from the neighbors and internal transitions of each non-overlapping match. Assign the edge shared by adjacent matches to the right side of the earlier block. Combine changes by actual token IDs before checking for zero crossings: a bigram $`(x,y)`$ appearing or disappearing changes $`c^\ast(y)`$, and a trigram $`(z,x,y)`$ appearing or disappearing changes $`c^\ast(xy)`$. The general branch computes its own unigram changes and shares the calculation for rows, edges, and newly observed successors with the split branch. The four sources of edits and three aggregation steps below are specific to splits.
 
 ![In-vocabulary splits: pool sensitivities on the original sequence, then use four kinds of count changes to estimate the loss outside local replay.](assets/perturbation_emit_settle_en.svg)
@@ -385,6 +387,18 @@ For six positions each gaining 10%, this recovers $`-6\log_2(1.1)`$. Unequal cha
 2. Combine count changes with pooled sensitivities. `settle_base_delta` handles empirical and continuation unigrams, `settle_row_edge_and_zero_birth` handles row and edge changes including newly positive counts, and `settle_layer_birth` handles newly active contexts.
 
 **Correction for local coverage.** For some rows and edges, `row_locs` or `loc_occ` records local coverage. For $`n\gt0`$ occurrences of which $`l`$ were handled locally, `keep_frac` scales the pooled quantity by $`\max(0,1-l/n)`$. Suppose two positions have sensitivities 1 and 3 and the first has already been handled. Proportional scaling leaves 2, whereas subtracting the first position explicitly leaves 3. The proportional correction can therefore introduce approximation error of its own.
+
+**Cross-row overlap.** Several modified rows can affect a single position. In a periodic string, for example, the same history can end in `a`, `aa`, and `aaa`. If several rows switch discount bins, the new backoff weight for a longer context changes the contribution of every shorter context. Adding independent row estimates computed at the old weights can count the same gain repeatedly.
+
+For a set $`S`$ of rows entering split settlement, let $`r_{iv}`$ be the sum of the direct and backoff shares at position $`i`$ for row $`v`$, before the local coverage correction. Suppose the rows affect at most $`N`$ positions and at most one row has a nonzero share at each position. By Cauchy–Schwarz,
+
+$$
+\left(\sum_i\sum_{v\in S}r_{iv}\right)^2\le N\sum_i\sum_{v\in S}r_{iv}^2.
+$$
+
+`RowReach` reuses the first and second moments to check two sets of rows. For all rows in the calculation, $`N`$ is the original token count. For rows predicted to change discount bins, a tighter bound follows from the last token of each context: sum the original frequencies of the source, its predecessors, the split pieces, and relevant tokens along the rightward search, capped at the corpus token count. Duplicates only loosen the bound. A violation establishes overlap; the converse need not hold.
+
+If either check detects overlap or the split estimate is nonfinite, the engine rebuilds the index for that candidate and scores the edited corpus at the original gates, yielding $`\Delta_{\mathrm{fix}}`$. Each flagged candidate costs one index build and scoring pass. The original corpus score can be reused. Recalibration can still reverse the sign through $`\Delta_{\mathrm{refit}}-\Delta_{\mathrm{fix}}`$ (§8).
 
 **Sparse storage.** On the unbounded fast path, let $`K`$ count distinct effective rules. With at least 4,096 explicit states (`n_states`) and $`24K\lt V`$, the implementation premarks the rows and edges that need sensitivity buffers and allocates double-precision sparse arrays directly. Otherwise it uses dense storage.
 
@@ -569,7 +583,9 @@ For each document:
 Combine worker statistics
 For each effective rule:
     Collect count changes and estimate the global loss change
-    Combine local and global terms; return after minus before in input order
+    Combine local and global terms; flag splits requiring full scoring
+Rebuild the index for each flagged split and rescore at the original gates
+Return after minus before in input order
 ```
 
 ### 6.2 Source code index

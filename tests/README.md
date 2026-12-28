@@ -15,7 +15,7 @@ python3 -B -m unittest discover -s tests -v
 python3 -B tests/check_docs.py
 ```
 
-[单元测试](test_any_gram.py)包含 8 个测试类、70 个用例，数据均在本地生成。全部通过时输出 `Ran 70 tests` 和 `OK`。脚本接受类名或 `类名.方法名`，例如单独运行 §3.1 的一阶微扰用例：
+[单元测试](test_any_gram.py)包含 8 个测试类、72 个用例，数据均在本地生成。全部通过时输出 `Ran 72 tests` 和 `OK`。脚本接受类名或 `类名.方法名`，例如单独运行 §3.1 的一阶微扰用例：
 
 ```bash
 python3 -B tests/test_any_gram.py TestPerturbation.test_order1_closed_form_analytical_exactness
@@ -29,8 +29,8 @@ python3 -B tests/test_any_gram.py TestPerturbation.test_order1_closed_form_analy
 | :--- | :--- | ---: |
 | 总分、逐词分数、BPB、困惑度、文档重排 | `TestScoring` | 11 |
 | 下一词概率或采样 | `TestNtpGen` | 2 |
-| 替换前后的代价差（含一阶缓存、通用替换与高频行一致性） | `TestPerturbation` | 21 |
-| 缓存区段、参数隔离、格式迁移与文件损坏 | `TestPersistence` | 8 |
+| 替换前后的代价差（含一阶缓存、通用替换与高频行一致性） | `TestPerturbation` | 23 |
+| 参数区段、参数隔离、格式迁移与文件损坏 | `TestPersistence` | 8 |
 | 参数校验、输入格式与编辑 | `TestCoreAPI` | 10 |
 | 共享模型、线程或子进程 | `TestConcurrency` | 3 |
 | 编译缓存和 C 接口 | `TestBindingAndCABI` | 3 |
@@ -170,6 +170,14 @@ $$
 
 在 160 篇各含 768 个词的文档中，每隔三个位置放入同一个词，让少数行累积大量更新。用 1 个和 4 个线程分别加载同一份模型，比较 512 条拆分的无穷阶快速增量。绝对容差为 $`10^{-3}`$ 比特，相对容差为 $`3\times 10^{-5}`$。
 
+**`test_long_chain_adjoint_capture`**
+
+用长重复串检查快速微扰的归因记录。在 151 词重复段上核对完整逐层回放的参照值，再用 96 和 301 词重复段比较稀疏与稠密批次，覆盖两种索引位宽和三种快速打分路径。绝对容差为 $`10^{-6}`$ 比特。
+
+**`test_split_overlapping_row_feedback`**
+
+比较单符号长串、中间打断的三词周期串和混入 10 万个无关词的长串。对改写后的语料另建索引，装入原模型的 408 个门控，独立计算完整比特差。混批中触发重叠检查的拆分及其重复项须与该参照相符，其他规则须与分开评估的结果相符，两种缓存模式的绝对容差均为 $`10^{-8}`$ 比特。
+
 **`test_sparse_dense_frequent_row_parity`**
 
 在词表大小为 4,096 的 500 篇 1,024 词文档中周期性植入高频词。取 12 条拆分规则作为稀疏批次（$`12\times 24\lt V`$），再追加 168 条规则形成稠密批次（$`180\times 24\ge V`$）。分别用 1 个和 4 个线程运行 `(loo, cache)` 为 `(1, False)`、`(1, True)` 和 `(-1, True)` 的三组测试。比较前 12 条规则的稀疏与稠密结果、单线程与多线程结果，相对容差为 $`10^{-6}`$，绝对容差为 $`10^{-4}`$ 比特。
@@ -208,23 +216,19 @@ $$
 
 ### 4.1 保存与加载的一致性
 
-**`test_joint_training_and_optional_cache`**
+**`test_joint_training_and_save_after_replace`**
 
-`ANYGRAM2` 的文件头为 832 字节，格式版本为 `1`，参数模式标记为 `F408`。测试从偏移 832 逐条读取 24 字节的区段目录项，并核对偏移 15 处标志字节的第 4 位（`0x10`）与唯一可选区段 `0x80000200` 是否一致。
-
-- `fit()` 校准 408 个参数：84 个基座参数与 324 个缓存参数。默认保存包含缓存区段。对于只有篇首的查询（空篇或单词文档、`ntp([])`、`gen([], max_tokens=1)`），启用缓存与基座结果相同。
-- `save(path, cache=False)` 省略缓存区段。重载后执行基座查询及没有可用前缀的缓存查询，再默认保存，文件仍只含基座。以 `cache=True` 查询 6、7 阶后再保存，文件恢复缓存区段，且 `train_bits()` 与 `bits(docs, loo=1)` 的差值四舍五入到小数点后 10 位为零。
-- 对只有空篇和单词文档的语料，调用 `replace()` 增加篇长后，默认保存仍应包含缓存区段。
+对空篇、单词文档、`ntp([])` 和 `gen([], max_tokens=1)`，启用缓存与基座结果相同。重载后用 `cache=True` 查询 6、7 阶，要求 `train_bits()` 与 `bits(docs, loo=1)` 的差值四舍五入到小数点后 10 位为零。原路径再次保存，逐字节核对文件。对空篇和单词文档组成的语料，加载后用 `replace()` 增加篇长并直接保存，比较重载结果与重新拟合的模型。
 
 **`test_save_load_roundtrip`**
 
-调用默认 `save(path)` 后，分别按 `verify=False` 和 `verify=True` 加载。要求词表大小和训练 token 数相同，缓存参数逐项相等，两种模式的评测总分差小于 $`10^{-11}`$ 比特，训练留一总分差小于 $`10^{-10}`$ 比特。
+调用 `save(path)` 后，分别按 `verify=False` 和 `verify=True` 加载。要求词表大小和训练 token 数相同，408 个参数逐项相等，两种模式的评测总分差小于 $`10^{-11}`$ 比特，训练留一总分差小于 $`10^{-10}`$ 比特。
 
-`save(path, cache=None)` 保留当前缓存状态。另存 `cache=False` 的文件只省略磁盘上的缓存。加载该文件后以 `cache=True` 强制重建并保存，重载后的缓存参数与完整原模型的最大绝对差须在 $`2\times 10^{-14}`$ 以内。`TestNtpGen` 另检查一个前缀存读前后的概率向量，最大绝对差不得超过 $`10^{-15}`$；用种子 77 生成的 16 个词须逐项相同。
+两种模式下逐项比较 `ntp()` 和固定种子的 `gen()`。`delta_bits()` 覆盖一阶、二阶和无穷阶；无穷阶并行快速估算的绝对容差为 $`10^{-5}`$ 比特，其他比较（包括无穷阶逐条重训）为 $`10^{-10}`$ 比特。
 
-**`test_cache_section_and_recalibration`**
+**`test_parameter_section_and_recalibration`**
 
-直接读取文件头中的 84 个归一化门控，按计数档乘以 1、2、3 后与 `base_params` 逐项比较。缓存区段包含 324 个双精度数：前 313 个与基座合计 397 个，服务高阶模型；末尾 11 个供独立的一阶缓存使用。分别将两组缓存参数置为 0.25，验证只有对应阶数的打分发生变化。
+直接读取参数区段开头的 84 个归一化门控，按计数档乘以 1、2、3 后与 `base_params` 逐项比较。其余 324 个双精度数是缓存门控：前 313 个与基座合计 397 个，服务高阶模型；末尾 11 个供独立的一阶缓存使用。分别将两组缓存参数置为 0.25，验证只有对应阶数的打分发生变化。
 
 在词表大小为 220 的语料上，比较两种模式的 `train_bits()`、`bits(docs, loo=1)` 与逐词代价之和。重载后核对参数及前 8 篇文档的总分。合并一个实际出现的二元组后，检查缓存参数已重新校准、两种模式的总分有限且为正。
 
@@ -232,7 +236,7 @@ $$
 
 **`test_corrupted_agm_files_raise_value_error`**
 
-用空文件、短文件、错误魔数（非 `ANYGRAM2`）、异常版本号（非 `1`）、两种截断、词表大小为 0、状态数为 0 以及模式标签清零等 9 个样例，检查默认加载是否抛出 `ValueError`。
+用空文件、短文件、错误魔数（非 `ANYGRAM2`）、异常版本号（非 `2`）、两种截断、词表大小为 0、状态数为 0 以及模式标签清零等 9 个样例，检查默认加载是否抛出 `ValueError`。
 
 **`test_verify_blocks_downgrade_and_section_table_tampering`**
 
@@ -241,7 +245,7 @@ $$
 | 改动 | 测试中的预期结果 |
 | :--- | :--- |
 | 清除校验和标志 | 默认加载成功，`verify=True` 拒绝 |
-| 改为格式版本 0、2、3 或 5 并清除校验和标志 | 两种加载方式均拒绝 |
+| 改为格式版本 0、1、3 或 5 并清除校验和标志 | 两种加载方式均拒绝 |
 | 在文件中部翻转一位 | `verify=True` 拒绝 |
 | 将头部的一阶平滑标记改成 0.5 | 两种加载方式均提示重新拟合 |
 | 构造后缀链接自环、篡改边表/布局标志、交换段偏移、段重叠、标签重复、未对齐或段数异常 | 默认加载拒绝 |
@@ -251,9 +255,9 @@ $$
 
 0.2.0 的加载器拒绝直接打开 0.1.3 的 `ANYGRAM1` 文件。测试验证[转换工具](../tools/convert_v1.py)对 2/4 字节 token 流、64 位布局、空文档、并发创建与悬空符号链接的覆盖保护和损坏文件的处理。对转换结果与直接 `fit()` 的模型，逐项比较基座和缓存参数、两种模式的评测分数、训练留一分数与下一词分布。一阶专用旧文件仅含词频，转换工具应拒绝转换。
 
-**`test_schema_and_cache_flags`**
+**`test_schema_and_required_parameters`**
 
-分别对含缓存和仅含基座的文件，翻转保留位 `0x80`、缓存位 `0x10` 或修改模式标记的名称或布局字段。每种改动都须在 `verify=False` 和 `verify=True` 下触发 `ValueError`。另测缓存参数为 `NaN`、无穷大、0 或 1 时，默认加载即拒绝文件。参见[模型文件格式](../docs/implementation.md)。
+`ANYGRAM2` 文件的格式版本为 `2`，128 字节头部后是每项 24 字节的目录。必选参数段 `0x200` 含 408 个 `double`。篡改模式标记 `F408`、保留位、参数段标签、元素宽度或数量、删除整个参数段，均须在两种 `verify` 设置下触发 `ValueError`。检查基座和缓存门控的闭区间端点，拒绝非有限值及越界值；区间内的改动由 `verify=True` 检出。参见[模型文件格式](../docs/implementation.md)。
 
 ## 5. 接口与并发
 
@@ -264,7 +268,7 @@ $$
 | 测试方法 | 检查内容 |
 | :--- | :--- |
 | `test_version_and_model_properties` | 版本号（`0.2.0`）、公开名称、只读的 `vocab_size` 与 `total_tokens`，以及 `base_params` 的形状 `(7, 4, 3)` 和有限性。 |
-| `test_public_api_signatures` | 核对 10 个公开方法的参数顺序。打分、预测、生成和微扰默认 `cache=False`；保存签名为 `save(path, cache=None)`。 |
+| `test_public_api_signatures` | 核对 10 个公开方法的参数顺序。打分、预测、生成和微扰默认 `cache=False`；保存签名为 `save(path)`。 |
 | `test_constructor_validation_unfitted_and_freed_errors` | 构造参数与 `n_threads` 的取值范围；未拟合及 `free()` 后，访问参数、打分、预测、编辑、微扰和保存等操作应抛出 `RuntimeError`。 |
 | `test_single_vocab_empty_corpus_and_repeated_expanding_replace` | 空训练集显式指定词表时返回均匀分布；单词项词表的预测代价为零；连续替换使词表大小从 4 变为 5 再到 8，并核对命中数和 token 数。 |
 | `test_pack_edge_cases_int32_zero_copy_loo_and_bpb` | 两个列表组成的元组按两篇文档读取；两个一维 NumPy 数组组成的元组表示 `(flat, lengths)`。用 `np.shares_memory` 检查连续 `uint32` 和非负 `int32` 数组的复用，并检查负 ID、`loo` 类型和 `byte_lens`。 |

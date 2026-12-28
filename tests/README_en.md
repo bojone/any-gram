@@ -15,7 +15,7 @@ python3 -B -m unittest discover -s tests -v
 python3 -B tests/check_docs.py
 ```
 
-The [unit tests](test_any_gram.py) comprise 70 cases in eight classes. All test data are generated locally. A successful run ends with `Ran 70 tests` and `OK`. The script accepts a class name or `ClassName.method_name`, as in this example for the unigram perturbation case in §3.1:
+The [unit tests](test_any_gram.py) comprise 72 cases in eight classes. All test data are generated locally. A successful run ends with `Ran 72 tests` and `OK`. The script accepts a class name or `ClassName.method_name`, as in this example for the unigram perturbation case in §3.1:
 
 ```bash
 python3 -B tests/test_any_gram.py TestPerturbation.test_order1_closed_form_analytical_exactness
@@ -29,8 +29,8 @@ The [documentation checker](check_docs.py) uses only the Python standard library
 | :--- | :--- | ---: |
 | Totals, per-token costs, BPB, perplexity, and document order | `TestScoring` | 11 |
 | Next-token probabilities or sampling | `TestNtpGen` | 2 |
-| Cost differences after replacement (including order-1 cache, general rules, and frequent-row parity) | `TestPerturbation` | 21 |
-| Cache section, parameter isolation, migration, and damaged files | `TestPersistence` | 8 |
+| Cost differences after replacement (including order-1 cache, general rules, and frequent-row parity) | `TestPerturbation` | 23 |
+| Parameter section, parameter isolation, migration, and damaged files | `TestPersistence` | 8 |
 | Argument checks, input format, or edits | `TestCoreAPI` | 10 |
 | Sharing a model, threads, or child processes | `TestConcurrency` | 3 |
 | Compilation cache or C interface | `TestBindingAndCABI` | 3 |
@@ -170,6 +170,14 @@ Compare a batch against separate calls for each rule on one thread. The maximum 
 
 Repeat a token every third position in 160 documents of 768 tokens each so a few rows receive many updates. Load the same model with one and four threads and compare the unbounded fast deltas for 512 splits. The absolute tolerance is $`10^{-3}`$ bits and the relative tolerance is $`3\times 10^{-5}`$.
 
+**`test_long_chain_adjoint_capture`**
+
+Check fast perturbation attribution on long runs. Compare a 151-token run against a full layer-by-layer replay, then compare sparse and dense batches on runs of 96 and 301 tokens across both index widths and all three fast scoring paths. The absolute tolerance is $`10^{-6}`$ bits.
+
+**`test_split_overlapping_row_feedback`**
+
+Use a long single-token run, an interrupted three-token period, and a run padded with 100,000 unrelated tokens. Independently rebuild the edited corpus and install the original 408 gates to compute the full bit difference. In a mixed batch, the flagged split and its duplicate must match this reference, and the other rules must match separate evaluation. Both cache modes use an absolute tolerance of $`10^{-8}`$ bits.
+
 **`test_sparse_dense_frequent_row_parity`**
 
 Insert periodic high-frequency tokens in 500 documents of 1,024 tokens each (`V=4,096`). Start with 12 splits for a sparse batch ($`12\times 24\lt V`$) and append 168 rules for a dense batch ($`180\times 24\ge V`$). Use one and four threads for three `(loo, cache)` settings: `(1, False)`, `(1, True)`, and `(-1, True)`. For the first 12 rules, compare sparse against dense and one thread against four, with relative tolerance $`10^{-6}`$ and absolute tolerance $`10^{-4}`$ bits.
@@ -208,23 +216,19 @@ Other general replacement cases cover shared boundaries between consecutive matc
 
 ### 4.1 Consistency across save and load
 
-**`test_joint_training_and_optional_cache`**
+**`test_joint_training_and_save_after_replace`**
 
-An `ANYGRAM2` file has an 832-byte header, format version `1`, and parameter schema `F408`. The test reads the 24-byte directory entries starting at offset 832 and checks that bit 4 (`0x10`) of the flags byte at offset 15 agrees with the presence of the only optional section, `0x80000200`.
-
-- `fit()` calibrates 408 parameters: 84 base and 324 cache parameters. The default save includes the cache section. At document starts (empty or single-token documents, `ntp([])`, and `gen([], max_tokens=1)`), both modes give identical results.
-- `save(path, cache=False)` omits the cache. After reloading, base queries and queries with no usable prefix followed by a default save still produce a base-only file. Queries at orders 6 and 7 with `cache=True` rebuild the cache, which then appears in the saved file. The difference between `train_bits()` and `bits(docs, loo=1)` must round to zero at ten decimal places.
-- Fit empty and single-token documents, then lengthen a document with `replace()`. Saving with the defaults must still include the cache section.
+At document starts (empty or single-token documents, `ntp([])` and `gen([], max_tokens=1)`), both modes give identical results. After loading, check that `train_bits()` agrees with `bits(docs, loo=1)` to ten decimal places at orders 6 and 7 with `cache=True`. Saving to the same path must preserve the file byte for byte. For a corpus of empty and single-token documents, load the model, lengthen a document with `replace()`, save immediately and compare the result after loading to a fresh fit.
 
 **`test_save_load_roundtrip`**
 
-Call default `save(path)`, then load with `verify=False` and `verify=True`. Vocabulary size, training token count, and cache parameters must match. For both modes, evaluation totals must differ by less than $`10^{-11}`$ bits and leave-one-out training totals by less than $`10^{-10}`$ bits.
+Call `save(path)`, then load with `verify=False` and `verify=True`. Vocabulary size, training token count, and all 408 parameters must match. For both modes, evaluation totals must differ by less than $`10^{-11}`$ bits and leave-one-out training totals by less than $`10^{-10}`$ bits.
 
-`save(path, cache=None)` preserves the current cache state. Saving with `cache=False` omits the cache on disk while preserving it in memory. Reloading the base-only file and saving with `cache=True` forces reconstruction. After a second reload, cache parameters must match the full model within $`2\times 10^{-14}`$. `TestNtpGen` also checks that one prefix yields probabilities within $`10^{-15}`$ after a round trip and identical 16-token generations with seed 77.
+Compare `ntp()` and seeded `gen()` results elementwise in both modes. Check `delta_bits()` at orders 1, 2 and infinity. The parallel unbounded fast estimate uses an absolute tolerance of $`10^{-5}`$ bits; the other comparisons, including unbounded refits, use $`10^{-10}`$ bits.
 
-**`test_cache_section_and_recalibration`**
+**`test_parameter_section_and_recalibration`**
 
-Read the 84 normalized gates from the header, multiply by 1, 2, or 3 according to the count bin, and compare element by element with `base_params`. The cache section contains 324 doubles. Its first 313 parameters together with the base make 397 for higher orders; the last 11 serve the independent unigram cache. Set each cache block to 0.25 in turn and verify that only the corresponding orders change their scores.
+Read the 84 normalized gates from the start of the parameter section, multiply by 1, 2, or 3 according to the count bin, and compare element by element with `base_params`. The remaining 324 doubles are cache gates. The first 313 cache gates together with the base make 397 for higher orders; the last 11 serve the independent unigram cache. Set each cache block to 0.25 in turn and verify that only the corresponding orders change their scores.
 
 On a corpus with 220 vocabulary entries, compare `train_bits()`, `bits(docs, loo=1)`, and summed token costs in both modes. After reloading, check the parameters and scores for the first eight documents. Merge an observed bigram, then check that the cache parameters change on this corpus and that both modes give finite, positive totals.
 
@@ -232,7 +236,7 @@ On a corpus with 220 vocabulary entries, compare `train_bits()`, `bits(docs, loo
 
 **`test_corrupted_agm_files_raise_value_error`**
 
-Default loading must raise `ValueError` in nine cases: empty and very short files, wrong magic (other than `ANYGRAM2`), invalid format version (other than `1`), two truncations, a zero vocabulary size, a zero state count, and a zeroed schema tag.
+Default loading must raise `ValueError` in nine cases: empty and very short files, wrong magic (other than `ANYGRAM2`), invalid format version (other than `2`), two truncations, a zero vocabulary size, a zero state count, and a zeroed schema tag.
 
 **`test_verify_blocks_downgrade_and_section_table_tampering`**
 
@@ -241,7 +245,7 @@ Start with a valid model file and vary one field at a time to separate structura
 | Change | Expected behavior in the test |
 | :--- | :--- |
 | Clear the checksum flag | Default loading succeeds; `verify=True` rejects it |
-| Change the format version to 0, 2, 3, or 5 and clear the checksum flag | Both modes reject it |
+| Change the format version to 0, 1, 3, or 5 and clear the checksum flag | Both modes reject it |
 | Flip a bit in the middle of the file | `verify=True` rejects it |
 | Set the unigram smoothing marker in the header to 0.5 | Both modes report that a refit is required |
 | Introduce a suffix-link self-loop, tampered edge/layout flags, swapped offsets, overlapping sections, duplicate tags, misalignment, or an invalid section count | Default loading rejects it |
@@ -251,9 +255,9 @@ Start with a valid model file and vary one field at a time to separate structura
 
 The 0.2.0 loader rejects 0.1.3 `ANYGRAM1` files. The [converter](../tools/convert_v1.py) is tested with 2- and 4-byte token streams, 64-bit layouts, empty documents, protection against concurrent file creation and dangling symlinks, and damaged inputs. Compare the converted model against a direct `fit()` for both parameter arrays, evaluation and leave-one-out training totals, and next-token probabilities in both modes. The converter must reject unigram-only files that store just token frequencies.
 
-**`test_schema_and_cache_flags`**
+**`test_schema_and_required_parameters`**
 
-For both base-only and cache-bearing files, toggle reserved bit `0x80` or cache bit `0x10`, or corrupt the schema name or layout field. Each change must raise `ValueError` with both `verify=False` and `verify=True`. Default loading must also reject cache parameters set to `NaN`, infinity, 0, or 1. See the [file format](../docs/implementation_en.md).
+`ANYGRAM2` format version `2` has a 128-byte header and 24-byte directory entries. Section `0x200` must contain 408 doubles. Corrupting the `F408` schema, reserved bits, parameter tag, width or count, or removing the entire section must raise `ValueError` under both `verify` settings. Test both inclusive endpoints for base and cache gates, reject nonfinite and out-of-range values, and detect in-range edits with `verify=True`. See the [file format](../docs/implementation_en.md).
 
 ## 5. Interfaces and concurrency
 
@@ -264,7 +268,7 @@ For both base-only and cache-bearing files, toggle reserved bit `0x80` or cache 
 | Test | What it checks |
 | :--- | :--- |
 | `test_version_and_model_properties` | Version (`0.2.0`), public names, read-only `vocab_size` and `total_tokens`, and finite `base_params` of shape `(7, 4, 3)`. |
-| `test_public_api_signatures` | Argument order on ten public methods. Scoring, prediction, generation, and perturbation default to `cache=False`; saving uses `save(path, cache=None)`. |
+| `test_public_api_signatures` | Argument order on ten public methods. Scoring, prediction, generation, and perturbation default to `cache=False`; saving uses `save(path)`. |
 | `test_constructor_validation_unfitted_and_freed_errors` | Constructor arguments and the range of `n_threads`; parameter access, scoring, prediction, edits, perturbation, and saving raise `RuntimeError` before fitting and after `free()`. |
 | `test_single_vocab_empty_corpus_and_repeated_expanding_replace` | An empty corpus with explicit vocabulary yields a uniform distribution. A one-entry vocabulary costs zero bits. Successive edits grow the vocabulary from 4 to 5 to 8, with match and token counts checked. |
 | `test_pack_edge_cases_int32_zero_copy_loo_and_bpb` | A tuple of lists denotes two documents; a pair of 1D NumPy arrays denotes `(flat, lengths)`. `np.shares_memory` checks buffer reuse for contiguous `uint32` and nonnegative `int32` arrays. Other cases cover negative IDs, `loo` types, and `byte_lens`. |

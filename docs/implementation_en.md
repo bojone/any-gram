@@ -30,8 +30,8 @@ with TemporaryDirectory() as folder:
 
 1. **Fit and query.** `fit()` builds the compact suffix index and runs one pass of projected fixed-point calibration over the corpus from the universal 16-bit prior. The resulting `FittedState` supports every query order. In the example, `cache=True` lets the scorer use the prefix already read in the current document.
 2. **Edit the corpus.** The first replacement merges two occurrences of `0, 1` into `3`. `Session::apply` stages the rewritten stream and document lengths in `PendingWords`, releases the old index, and clears cached training scores. The next call splits `3` on that staged stream. Introducing IDs `4, 5` grows the vocabulary to 6. Equal-length edits on the staged stream run in place. Length-changing edits allocate output on the first match and copy untouched spans in bulk. A miss returns 0; identical sides only count non-overlapping matches.
-3. **Rebuild and save.** In the example, `save()` is the first call that needs the new index. `Session::fitted()` rebuilds the index once for both edits and recalibrates all 408 gates from the same prior. At this point `save(path)` writes a complete `.agm` file including the cache parameters. `save(path, cache=False)` writes only the base model.
-4. **Load.** `load()` maps large arrays read-only via `mmap` and closes the file descriptor immediately. It checks the file layout and rebuilds derived tables to restore `FittedState`. After loading a base-only file, scoring, prediction, and generation need to recover the cache gates only when `cache=True` and a prediction has a nonempty prefix. Reading `cache_params` or calling `save(path, cache=True)` also triggers recovery. The model runs a calibration pass over the stored corpus from the universal prior and takes only the 324 cache gates from the result.
+3. **Rebuild and save.** In the example, `save(path)` is the first call that needs the new index. `Session::fitted()` rebuilds it once for both edits and recalibrates all 408 gates from the same prior. The writer then stores the corpus, index and gates in one `.agm` file.
+4. **Load.** `load()` maps large arrays read-only via `mmap` and closes the file descriptor immediately. It checks the layout, reads and validates all 408 gates, and rebuilds derived tables to restore `FittedState`. Base and prefix-cache queries use the saved parameters directly.
 
 ### 1.1 Python interface and C bindings
 
@@ -231,6 +231,8 @@ The compile-time table `kInitU16` holds 408 unsigned 16-bit integers (816 bytes)
 2. **Full implicit spans.** A uniform tail sharing gate $`x_8`$ at orders $`\ge 8`$ uses its actual length $`n`$ in $`x_8^n`$. `k_tail_table = 64` limits only precomputation in `tail_pow` and `geom_minus_nxn`. Longer spans use `pow` for the power and `expm1` and `log1p` in `Cfg::accum_tail` for the geometric sums. Reference backoff mass, prediction plans, and shifted perturbation layers also use the full span.
 3. **Tiny probabilities.** When the current probability is below $`2^{-900}`$ during the reverse pass, `eval_token<true>` uses $`\log(gp)=\log g+\log p`$ to peel off pure backoff misses. Each cache miss contributes 1 to `B`, an explicit row splits the credit in proportion to each bucket’s discount mass, and a shared tail gate contributes $`n`$ for $`n`$ layers. The reciprocal is taken only once the probability is in a safe range, preserving attribution even if the forward result underflowed to zero.
 
+**Suffix-chain workspace.** Calibration and scoring record base layers in `LayerBuf`, while perturbation records affine transformations and attribution frames in `CaptureBuf`. Both use `gated::ScratchList` for sequences of unknown length. Short chains fit in a stack array. The first overflow copies the records to the heap, where capacity doubles as needed. Each worker resets only the length between positions and reuses the allocated space.
+
 **One projected fixed-point step.** Thread-local `gated::Acc` buffers are reduced in `long double`. In a single loop over all 408 coordinates, `gated::update` incorporates a centered Beta prior and projects each result onto its allowed interval:
 
 $$
@@ -266,6 +268,7 @@ At the top layer of a finite-order query, `raw_buckets` reads the raw count buck
 With `exact=False`, `Session::delta_bits` selects a fast path by order, `loo`, `cache`, and rule shape. These paths reuse the original model’s calibrated gates. See the [dispatch table](perturbation_en.md#14-evaluation-paths-for-rule-batches) for the full conditions.
 
 1. **Unbounded-order batches (`PerturbTurboEngine<IdxT>`).** At `order='inf'`, both 32-bit and 64-bit indices use the same template. With `loo >= 0`, the engine supports scoring with or without the prefix cache. With `loo < 0`, it requires an active prefix cache. Storage is sparse only when `n_states >= 4096` and $`24K \lt V`$, where $`K`$ counts distinct active candidates. All other cases use dense storage.
+   - **Cross-row overlap.** During split settlement, `RowReach` checks whether several context rows affect the same positions. `Session::delta_bits` rebuilds the index and rescores at the original gates only for flagged candidates. See [Replacement perturbations §4.4](perturbation_en.md#44-global-estimates-outside-the-local-window).
    - **Accumulator precision.** In dense storage, low-frequency rows and edges use compact slots (`RowGradF` 28 B, `EdgeSlot12` 12 B). `TaggedSink<LoT, HiT>` redirects tagged high-frequency rows and edges into double-precision tables: `hi_row_grad` holds `RowGradD` and `hi_n3_slot` holds `EdgeSlotD`. In sparse storage, all active entries go directly into double-precision tables.
 2. **Shared bigram counts (`BigramDeltaEngine<IdxT>`).** At `order=2` with stream length $`M \le 2^{25}`$ including separators, in-vocabulary rules share the original unigram and bigram counts and skip suffix-array construction. For each rule, the engine rewrites only matching documents and accumulates count changes. It then rescores **all nonempty documents** with the updated counts and original gates. Unmatched documents keep their token sequences, but changes to global counts can affect their probabilities too.
 3. **Lightweight finite-order index.** In-vocabulary rules at `order >= 3` and in-vocabulary bigram rules above the shared-table length limit use a lightweight index. For each rule, the engine rewrites the corpus, builds this index, and scores the result with the original gates.
@@ -288,22 +291,16 @@ Local rewrites and shared-statistic adjoints are settled in separate stages. The
 
 ## 5. Model file format
 
-`save(path, cache=None)` always writes the base model and corpus. The `cache` argument controls whether the file also includes the 324 document-prefix cache gates. **The file contains the token stream and boundaries needed to recover the training documents.** Apply the same sharing policy as for the training data.
+`save(path)` writes the training corpus, suffix index and all 408 calibrated gates. **The file contains the token stream and boundaries needed to recover the training documents.** Apply the same sharing policy as for the training data.
 
-| `cache` | Save behavior |
-| :--- | :--- |
-| `None` (default) | Write the parameters available in memory. A freshly fitted model includes the cache. A model loaded from a base file stays base-only on disk until the cache parameters have been reconstructed. |
-| `False` | Write only the base model for this save, retaining any cache parameters in memory. |
-| `True` | Always write the cache section. If the parameters are missing, recover them in one calibration pass over the stored corpus from the universal 16-bit prior. |
+In order, a file contains **a 128-byte fixed header, a section directory, and data sections**. The implementation writes native structures and arrays. The offsets and Python example below assume a standard little-endian layout; reader and writer require compatible byte order and structure layouts.
 
-In order, a file contains **an 832-byte fixed header, a section directory, and data sections**. The implementation writes native structures and arrays. The offsets and Python example below assume a standard little-endian layout; reader and writer require compatible byte order and structure layouts.
-
-### 5.1 Fixed header: `ModelHeader` (832 B)
+### 5.1 Fixed header: `ModelHeader` (128 B)
 
 | Byte offset | Type | Field | Description |
 | ---: | :--- | :--- | :--- |
 | `0..7` | `char[8]` | `magic` | Fixed magic `ANYGRAM2` |
-| `8..9` | `uint16_t` | `version` | Format version, fixed to `1` |
+| `8..9` | `uint16_t` | `version` | Format version, fixed to `2` |
 | `10` | `uint8_t` | `format_mode` | Layout mode, `0` = `kFormatFlatMmap` |
 | `11` | `uint8_t` | `idx_bytes` | Index width: `4` (`uint32_t`) or `8` (`uint64_t`) |
 | `12` | `uint8_t` | `corpus_mode` | `CompactSeq` mode: `0 / 2 / 3 / 4 / 5` |
@@ -322,14 +319,12 @@ In order, a file contains **an 832-byte fixed header, a section directory, and d
 | `64..71` | `uint64_t` | `corpus_len` | `SEP`-delimited corpus length $`M`$ ($`M - N = D + 1`$ when non-empty) |
 | `72..79` | `uint64_t` | `tot_c1` | Unigram continuation total $`\sum_w c^\ast(w)`$ |
 | `80..87` | `uint64_t` | `n_inline` | Count of inline single-edge states |
-| `88..95` | `double` | `loo_inf_bits` | Compatibility field for the unbounded LOO total. The current writer stores zero; the loader leaves `Session::scores` empty |
-| `96..767` | `double[84]` | `discounts[84]` | Calibrated 84 normalized base gate coordinates (672 B; `base_params` returns `g[j] * (1 + j % 3)`) |
-| `768..775` | `uint64_t` | `checksum` | File checksum built from `xxHash64` blocks (see §5.4) |
-| `776..783` | `uint64_t` | `n_sections` | Number of `SectionEntry` records (`1..256`) |
-| `784..791` | `uint64_t` | `reserved64[0]` | Layout tag `kSchemaTag`: `0x4634303880000002 \| (84 << 20) \| (324 << 8)`. The high 32 bits encode `F408`. The checksum covers this field. |
-| `792..831` | `uint64_t[5]` | `reserved64[1..5]` | Reserved tail (40 B, zero-filled) |
+| `88..95` | `uint64_t` | `checksum` | File checksum built from `xxHash64` blocks (see §5.4) |
+| `96..103` | `uint64_t` | `n_sections` | Number of `SectionEntry` records (`1..256`) |
+| `104..111` | `uint64_t` | `schema_tag` | Layout tag `kSchemaTag`: `0x4634303800000000 \| (84 << 16) \| 324`. The high 32 bits encode `F408`. The checksum covers this field. |
+| `112..127` | `uint64_t[2]` | `reserved64` | Reserved tail (16 B, must be zero) |
 
-The loader validates magic `ANYGRAM2`, `version == 1`, `reserved64[0] == kSchemaTag`, and the joint consistency of `idx_bytes`, `flat_bytes`, and `node_layout`. Valid layout triples are `(4, 24, 0)` and `(8, 32, 1)`.
+The loader validates magic `ANYGRAM2`, `version == 2`, `schema_tag == kSchemaTag`, and the joint consistency of `idx_bytes`, `flat_bytes`, and `node_layout`. Valid layout triples are `(4, 24, 0)` and `(8, 32, 1)`.
 
 **Migrating from 0.1.3 to 0.2.0.** For an `ANYGRAM1` file from 0.1.3, run the [converter](../tools/convert_v1.py) before calling `load()`. It reads the `SEP`-delimited token stream from block 23, refits the model, and writes an `ANYGRAM2` file.
 
@@ -337,14 +332,10 @@ The loader validates magic `ANYGRAM2`, `version == 1`, `reserved64[0] == kSchema
 
 | Bit | Constant | Mask | Meaning |
 | ---: | :--- | :--- | :--- |
-| `0` | `kFlagHasLooInf` | `0x01` | The current writer clears this bit. If set, the loader only checks that `loo_inf_bits` is finite and nonnegative |
-| `1` | `kFlagHasDeg1Inline` | `0x02` | Layout supports inline edges; `n_inline` gives the actual count |
-| `2` | `kFlagHasCompactSeq` | `0x04` | Corpus uses 5-mode `CompactSeq` encoding |
-| `3` | `kFlagHasFlat24` | `0x08` | 32-bit index uses 24 B `FlatNode<uint32_t>` (cleared on 64-bit indices) |
-| `4` | `kFlagHasDocCache` | `0x10` | Contains Group 2 document-prefix cache section (`kSecDocCache`, 324 doubles) |
-| `5` | `kFlagHasChecksum` | `0x20` | Header `checksum` is present; required by `load(..., verify=True)` |
-| `6` | `kFlagHasColdNodes` | `0x40` | Contains Group 1 cold-node section (`kSecColdNodes`) |
-| `7` | Reserved | `0x80` | Must be zero. The loader rejects the file if set. |
+| `0` | `kFlagHasFlat24` | `0x01` | 32-bit index uses 24 B `FlatNode<uint32_t>` (cleared on 64-bit indices) |
+| `1` | `kFlagHasChecksum` | `0x02` | Header `checksum` is present; required by `load(..., verify=True)` |
+| `2` | `kFlagHasColdNodes` | `0x04` | Contains Group 1 cold-node section (`kSecColdNodes`) |
+| `3..7` | Reserved | `0xF8` | Must be zero. The loader rejects the file if set. |
 
 ### 5.3 Directory entries (`SectionEntry`, 24 B) and section tags
 
@@ -362,25 +353,25 @@ Each `SectionEntry` holds `tag` and `elem_bytes` (two `uint32_t` fields), then `
 | | `0` | `kSecLinkHi` `(0,11)` | `u8` (1 B) | `n_states` high bytes of the encoded suffix links; present iff `n_states > UINT32_MAX` |
 | Group 1 (Cold, up to 2) | `0` | `kSecColdNodes` `(1,0)` | `ColdNode12` / `ColdNode16W` (12/16 B) | `n_states - n_hot` cold nodes, when nonempty |
 | | `0` | `kSecColdEdgeBase` `(1,1)` | `u64` (8 B) | Required for a 64-bit index with cold nodes; `ceil((n_states - n_hot) / 65536)` entries |
-| Group 2 (Cache, 1) | `1` | `kSecDocCache` `(2,0)` | `double` (8 B) | **`324` doubles (`2,592` bytes)**: 313 higher-order prefix-cache gates + 11 decoupled order-1 gates |
+| Group 2 (Parameters, 1) | `0` | `kSecParameters` `(2,0)` | `double` (8 B) | **408 gates (3,264 B)**: 84 normalized base gates + 313 higher-order prefix-cache gates + 11 independent unigram-cache gates |
 
-**Section presence.** Group 0 includes overflow, corpus high bits, and suffix-link high bits as needed. Group 1 is present only for cold nodes. The sole optional section, `kSecDocCache`, has tag `0x80000200`. Its presence in the directory must match bit 4 of `flags`. It stores only gate parameters. Each query accumulates token counts and suffix statistics from an empty prefix at the start of each document.
+**Section presence.** Group 0 includes overflow, corpus high bits and suffix-link high bits as needed. Group 1 is present only for cold nodes. Group 2 must contain exactly one `kSecParameters` (`0x200`), storing `cfg_.p` in order. The first 84 entries follow row-major `(7, 4, 3)` order. `base_params` multiplies entry `j` by `1 + j % 3` to recover the absolute discount. `cache_params` returns a copy of the last 324 entries. Each query accumulates document statistics from an empty prefix.
 
 ### 5.4 Model serialization and validation on load
 
 1. **Write.** In C++, `write_sections_parallel` creates a temporary file alongside the supplied path, sets its length with `ftruncate`, and divides the data into 32 MiB chunks for up to 16 `pwrite` workers. On Linux it schedules writeback in 128 MiB windows. Only after writing and closing succeed does `rename` atomically replace the supplied path. Python’s `save()` calls `ag_save` in a temporary directory under the destination directory, then atomically replaces the final target with `Path.replace()`.
-2. **Default load.** `load_model_dispatch` checks magic `ANYGRAM2`, `version == 1`, `reserved64[0] == kSchemaTag`, widths, layout flags, dimensions, and gate bounds. `load_from_mmap` checks section order, boundaries, array lengths, document separators, node edge ranges, inline destinations, and suffix links. For example, each non-root node must satisfy `len(link(v)) < len(v)`, ruling out suffix-link cycles.
-3. **`verify=True`.** This additionally requires a matching checksum and checks edge ordering and values in each row, every `Pair2` coordinate, and the range of corpus symbols. `hash_model_parallel` divides everything after the header, including the directory and padding, into 1 MiB blocks. It computes `xxHash64` with the block index, then combines the block digests with the full 832 B header (including `reserved64[0]` = `kSchemaTag`) with `checksum` zeroed. The result goes at header offset 768. Use verification to detect corruption and obtain model files from trusted sources.
+2. **Default load.** `load_model_dispatch` checks the header, schema, layout and dimensions. `load_from_mmap` checks section order, offsets, alignment, element widths and counts, and copies the parameter section into `cfg_.p`. Entry `j` must lie in `[eps, 1 - eps]` with `eps = gated::coord_eps(j)`: `1e-4 / (1 + j % 3)` for base gates and `1e-6` for cache gates. It also checks document separators, node edge ranges, inline destinations and suffix links. For example, each non-root node must satisfy `len(link(v)) < len(v)`, ruling out suffix-link cycles.
+3. **`verify=True`.** This additionally requires a matching checksum and checks edge ordering and values in each row, every `Pair2` coordinate, and the range of corpus symbols. `hash_model_parallel` divides everything after the header, including the directory and padding, into 1 MiB blocks. It computes `xxHash64` with the block index, then combines the block digests with the full 128 B header (including `schema_tag` = `kSchemaTag`) with `checksum` zeroed. The result goes at header offset 88. Use verification to detect corruption and obtain model files from trusted sources.
 
 ### 5.5 File size calculation and verification example
 
 Let $`A(x)=64\lceil x/64\rceil`$. For $`n`$ entries, let section $`i`$ have element width $`w_i`$ and count $`c_i`$. Each section is padded separately, including the last one. An empty section occupies 0 B and can share its offset with the next. Thus
 
 $$
-\mathrm{bytes}=832+A(24n)+\sum_{i=1}^{n} A(w_i c_i).
+\mathrm{bytes}=128+A(24n)+\sum_{i=1}^{n} A(w_i c_i).
 $$
 
-This example reads only the header and directory of a file it creates. Tag `0x80000200` (`kSecDocCache`) has the top bit set, group 2, and ID 0. The final output is therefore 2,592, the byte size of the 324 cache gates.
+The example reads only the header and directory. The parameter section `0x200` (group 2, ID 0) must occupy `408 × 8 = 3,264` B.
 
 ```python
 import struct
@@ -391,32 +382,32 @@ from any_gram import AnyGram
 def align64(n):
     return (n + 63) // 64 * 64
 
-EXPECTED_SCHEMA_TAG = (0x46343038 << 32) | 0x80000002 | (84 << 20) | (324 << 8)
+EXPECTED_SCHEMA_TAG = (0x46343038 << 32) | (84 << 16) | 324
 
 with TemporaryDirectory() as folder:
     path = Path(folder) / "example.agm"
     with AnyGram().fit([[0, 1, 2], [2, 0]], vocab_size=4) as lm:
-        lm.save(path, cache=True)
+        lm.save(path)
 
     with path.open("rb") as f:
-        header = f.read(832)
+        header = f.read(128)
         magic, version = struct.unpack_from("<8sH", header)
-        assert magic == b"ANYGRAM2" and version == 1
+        assert magic == b"ANYGRAM2" and version == 2
         vocab, = struct.unpack_from("<I", header, 20)
         tokens, docs = struct.unpack_from("<QQ", header, 32)
-        n, = struct.unpack_from("<Q", header, 776)
-        schema_tag, = struct.unpack_from("<Q", header, 784)
+        n, schema_tag = struct.unpack_from("<QQ", header, 96)
         assert schema_tag == EXPECTED_SCHEMA_TAG
         directory = f.read(24 * n)
 
-    pos = 832 + align64(24 * n)
+    pos = 128 + align64(24 * n)
     sizes = {}
     for tag, width, count, offset in struct.iter_unpack("<IIQQ", directory):
         assert offset == pos
         sizes[tag] = width * count
         pos += align64(sizes[tag])
     assert pos == path.stat().st_size
-    print(vocab, tokens, docs, sizes[0x80000200])  # 4 5 2 2592
+    assert sizes[0x200] == 408 * 8
+    print(vocab, tokens, docs, sizes[0x200])  # 4 5 2 3264
 ```
 
 ## 6. Runtime and resource management
@@ -443,7 +434,7 @@ When `n_cpu == 1`, `ANY_GRAM_SINGLE_TU=1` is set, or `CXX` includes `-c`, `-S`, 
 
 **C ABI.** `_core.cpp` exports `extern "C"` functions with `AG_API` visibility and compiles other symbols with `-fvisibility=hidden`.
 
-- **Python bindings.** `ag_new` and `ag_load` create handles; `ag_free` releases them. `ag_bits`, `ag_next_probs`, `ag_generate`, and `ag_delta_bits` take a Boolean `use_cache` argument to select the document-prefix cache. For `ag_save`, `save_cache` values `-1`, `0`, and `1` correspond to Python’s `None`, `False`, and `True`. Functions wrapped by `checked()` catch `std::exception` and return a thread-local error string that Python’s `errcheck` converts to `ValueError`.
+- **Python bindings.** `ag_new` and `ag_load` create handles; `ag_free` releases them. `ag_bits`, `ag_next_probs`, `ag_generate`, and `ag_delta_bits` take a Boolean `use_cache` argument to select the document-prefix cache. `ag_save` takes a session handle and file path. Functions wrapped by `checked()` catch `std::exception` and return a thread-local error string that Python’s `errcheck` converts to `ValueError`.
 - **Native BytePiece trainer.** The trainer obtains the library through `get_lib()`, fits with `ag_fit_trainer`, and releases the handle with `ag_free`. BytePiece 1.0.1 calls `ag_score_loo` to evaluate candidate vocabularies during growth and `ag_score_delete_words` to obtain split gains and occurrence counts during pruning. Both use the base model. Their extended counterparts, `ag_score_ex` and `ag_score_delete_words_ex`, take an additional argument: `options=0` (base) or `options=1` (base plus document-prefix cache). Split rules borrow the trainer’s arrays. Counts come from the root frequency table. The pruning gain is the cost before replacement minus the cost after it: `left + right = -delta_bits`.
 
 ### 6.2 Memory sharing and concurrency control
@@ -452,11 +443,11 @@ When `n_cpu == 1`, `ANY_GRAM_SINGLE_TU=1` is set, or `CXX` includes `-c`, `-S`, 
 - **One process.** An `RLock` serializes native calls on the same Python instance. Each call can use a thread pool internally. Exiting a `with` block or calling `free()` releases the handle and its mappings. `weakref.finalize` provides cleanup on garbage collection.
 - **Multiple processes.** Have each worker `load()` the same file so the OS can share read-only file pages. Derived arrays and query workspaces still take space per process. The `pthread_atfork` child callback registered by `PoolHolder` clears the thread pool pointer and `in_pool` flag, allowing a fresh pool on demand. Let active model calls finish before forking.
 
-## 7. Measured memory use and file sizes
+## 7. Measured memory use and calculated file sizes
 
 In [Benchmarks](benchmarks_en.md), `96M`, `300M`, and `900M` denote approximate source text sizes in bytes. The three word-level models share a vocabulary of **29,814** tokens. All use 32-bit indices and Mode 2 corpus encoding, with 2 B per symbol including `SEP`.
 
-### 7.1 Core arrays and base model files
+### 7.1 Core arrays and model files
 
 The `.agm` header gives the corpus and state counts. The hot-node count `H` excludes the sentinel at the end of the hot-node section. The edge array ends with 2 B for unaligned reads, so subtract 2 from its byte length and divide by 6 to get the edge count `E`. Inline edges are part of the nodes. Root transitions occupy a separate array.
 
@@ -486,21 +477,21 @@ The table multiplies each array’s element count by its element width and sums 
 | Root transitions, boundaries, unigram counts and probabilities | `4(V + 1) + 4(D + 1) + 24V` | 0.98 | 1.45 | 2.47 |
 | **Array total** | Sum in bytes | **298.88** | **897.37** | **2,758.61** |
 
-![Core array shares, base file size calculation, and section alignment for the 900M model](assets/storage_memory_layout_en.svg)
+![Core array shares, file size calculation, and section alignment for the 900M model](assets/storage_memory_layout_en.svg)
 
-For `900M`, the edge array accounts for **44.1%** of the core arrays: `6 × 212,659,991 + 2 = 1,275,959,948` B. The loader reconstructs the two `double[V]` probability arrays `p_emp` and `p1` from unigram counts, saving `16V = 477,024` B on disk. The base file includes an 832 B fixed header and a directory occupying 256 B after alignment. The 9 data sections contain a total of 350 B of padding. Its size is `2,892,607,810 − 477,024 + 832 + 256 + 350 = 2,892,132,224` B.
+For `900M`, the edge array accounts for **44.1%** of the core arrays: `6 × 212,659,991 + 2 = 1,275,959,948` B. The loader reconstructs the two `double[V]` probability arrays `p_emp` and `p1` from unigram counts, saving `16V = 477,024` B on disk.
 
-### 7.2 Storage cost of the document-prefix cache
+### 7.2 File size accounting
 
-Let $`n`$ be the number of sections in the base file. By the [alignment rules in §5.5](#55-file-size-calculation-and-verification-example), `save(path, cache=True)` adds one directory entry and one cache section to the output of `save(path, cache=False)`. The increase is $`A(24(n+1))-A(24n)+A(2592)`$ bytes.
+Under the [alignment rules in §5.5](#55-file-size-calculation-and-verification-example), each model has a 128 B header and 10 directory entries (240 B padded to 256 B). The first section starts at offset 384. The tenth stores all 408 gates in exactly 51 blocks of 64 B. For `900M`, section padding totals 350 B, giving `2,892,607,810 − 477,024 + 128 + 256 + 350 + 3,264 = 2,892,134,784` B.
 
-For each model the directory grows from 9 entries (216 B) to 10 (240 B). Both lengths align to 256 B, so the first section still starts at offset 1,088. `kSecDocCache` stores 324 doubles (2,592 B) followed by 32 B of padding. Each file therefore grows by **2,624 B**. The table gives measured file sizes. The last column divides the file size with cache by the training token count `N`.
+The table calculates file sizes from measured array lengths. The last column divides each size by the training token count `N`.
 
-| Corpus | Base file (B) | File with cache (B) | Increase (B) | Bytes/token with cache |
-| :--- | ---: | ---: | ---: | ---: |
-| `96M` | 312,918,912 | 312,921,536 | 2,624 | 10.0557 |
-| `300M` | 940,483,776 | 940,486,400 | 2,624 | 9.8942 |
-| `900M` | 2,892,132,224 | 2,892,134,848 | 2,624 | 9.9828 |
+| Corpus | Section padding (B) | File size (B) | Bytes per token |
+| :--- | ---: | ---: | ---: |
+| `96M` | 272 | 312,921,472 | 10.0557 |
+| `300M` | 314 | 940,486,336 | 9.8942 |
+| `900M` | 350 | 2,892,134,784 | 9.9828 |
 
 ### 7.3 Position index and process memory
 

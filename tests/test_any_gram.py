@@ -85,25 +85,24 @@ def _patterned_docs(seed=151, n_docs=90):
 
 
 def _sections(raw):
-    count, = struct.unpack_from('<Q', raw, 776)
-    return list(struct.iter_unpack('<IIQQ', raw[832:832 + count * 24]))
+    count, = struct.unpack_from('<Q', raw, 96)
+    return list(struct.iter_unpack('<IIQQ', raw[128:128 + count * 24]))
 
 
 @contextmanager
 def _fixed_gates(model, docs):
-    def cache_slice(raw):
-        _, width, count, start = next(s for s in _sections(raw) if s[0] == 0x80000200)
+    def parameter_slice(raw):
+        _, width, count, start = next(s for s in _sections(raw) if s[0] == 0x200)
         return slice(start, start + width * count)
 
     with tempfile.TemporaryDirectory() as td:
         path = Path(td) / 'model.agm'
-        model.save(path, cache=True)
+        model.save(path)
         src = path.read_bytes()
         with AnyGram().fit(docs, model.vocab_size) as rebuilt:
             rebuilt.save(path)
         dst = bytearray(path.read_bytes())
-        dst[96:768] = src[96:768]
-        dst[cache_slice(dst)] = src[cache_slice(src)]
+        dst[parameter_slice(dst)] = src[parameter_slice(src)]
         path.write_bytes(dst)
         with AnyGram.load(path) as fixed:
             yield fixed
@@ -154,7 +153,7 @@ class TestCoreAPI(unittest.TestCase):
             'delta_bpb': 'rules byte_lens order loo cache exact',
             'ntp': 'prefix order cache',
             'gen': 'prefix max_tokens order temperature eos_token seed cache',
-            'save': 'path cache',
+            'save': 'path',
         }
         public = {name for name in vars(AnyGram) if not name.startswith('_')}
         self.assertEqual(public, set(methods) | {
@@ -164,7 +163,8 @@ class TestCoreAPI(unittest.TestCase):
             with self.subTest(method=name):
                 params = inspect.signature(getattr(AnyGram, name)).parameters
                 self.assertEqual(list(params), ['self', *arguments.split()])
-                self.assertIs(params['cache'].default, None if name == 'save' else False)
+                if 'cache' in params:
+                    self.assertIs(params['cache'].default, False)
 
     def test_constructor_validation_unfitted_and_freed_errors(self):
         with self.assertRaises(TypeError):
@@ -924,6 +924,48 @@ class TestPerturbation(unittest.TestCase):
                         dense = m.delta_bits(rule + pad, **opts)[0]
                         self.assertAlmostEqual(sparse, dense, delta=1e-5)
 
+    def test_long_chain_adjoint_capture(self):
+        def corpus(n):
+            return [[0] * n + [1, 2], [3] + [0] * (n + 1) + [2, 0], [0] * n + [3]] + [[x, 0, 0] for x in range(5)]
+
+        rule = [([4], [0, 2])]
+        modes = ((1, False), (1, True), (-1, True))
+        # Full per-layer replay (8192 slots) of p <- a + g*p from the continuation base.
+        reference = [0.036885276309355675, -16.24365477225324, -1.3356098805218286]
+        with AnyGram(1).fit(corpus(151), 6) as m:
+            actual = [m.delta_bits(rule, loo=loo, cache=cache)[0] for loo, cache in modes]
+            np.testing.assert_allclose(actual, reference, rtol=0, atol=1e-6)
+
+        # Only the dense scan emits every frame. Both must replay all layers for the same rule.
+        filler = np.random.default_rng(404).integers(10, 128, size=5000, dtype=np.uint32)
+        pad = [([j], [j + 1]) for j in range(10, 16)]
+        for wide in ('0', '1'):
+            for n in (96, 301):
+                with mock.patch.dict(os.environ, ANY_GRAM_FORCE_64=wide), AnyGram(1).fit(corpus(n) + [filler] * 3, 128) as m:
+                    for loo, cache in modes:
+                        with self.subTest(wide=wide, n=n, loo=loo, cache=cache):
+                            sparse = m.delta_bits(rule, loo=loo, cache=cache)[0]
+                            dense = m.delta_bits(rule + pad, loo=loo, cache=cache)[0]
+                            self.assertAlmostEqual(sparse, dense, delta=1e-6)
+
+    def test_split_overlapping_row_feedback(self):
+        split = ([2], [0, 0])
+        other = [([4], [0, 2]), ([3, 0], [4])]
+        filler = np.random.default_rng(11).integers(5, 127, (500, 200), dtype=np.uint32)
+        for block, n, pad in (([0], 180, []), ([0, 5, 6], 60, []), ([0], 256, filler.tolist())):
+            docs = [block * n + [1, 2], [3] + block * (n + 1) + [2, 0], block * n + [3]]
+            if len(block) > 1:
+                docs[1][77] = 4
+            docs += [[x, 0, 0] for x in range(5)] + pad
+            edited = [list(bytes(doc).replace(b'\x02', b'\x00\x00')) for doc in docs]
+            with AnyGram(1).fit(docs, 127 if pad else max(6, max(block) + 1)) as m, _fixed_gates(m, edited) as rebuilt:
+                for cache in (False, True):
+                    with self.subTest(block=block, n=n, cache=cache):
+                        fixed = rebuilt.train_bits(cache=cache) - m.train_bits(cache=cache)
+                        batch = m.delta_bits([split, *other, split], cache=cache)
+                        np.testing.assert_allclose(batch[[0, 3]], fixed, rtol=0, atol=1e-8)
+                        np.testing.assert_allclose(batch[1:3], m.delta_bits(other, cache=cache), rtol=0, atol=1e-8)
+
     def test_sparse_dense_frequent_row_parity(self):
         rng = np.random.default_rng(709)
         vocab = 4096
@@ -1371,26 +1413,26 @@ class TestNtpGen(unittest.TestCase):
 
 
 class TestPersistence(unittest.TestCase):
-    def assert_cache_section(self, raw, present):
-        self.assertEqual(raw[:8], b'ANYGRAM2')
-        self.assertEqual(struct.unpack_from('<H', raw, 8)[0], 1)
-        self.assertEqual(raw[15] & 0x80, 0)
-        self.assertEqual(bool(raw[15] & 0x10), present)
-        schema, = struct.unpack_from('<Q', raw, 784)
-        self.assertEqual((schema >> 32).to_bytes(4, 'big'), b'F408')
-        optional = [s for s in _sections(raw) if s[0] >> 31]
-        self.assertEqual([s[:3] for s in optional], [(0x80000200, 8, 324)] if present else [])
-        if present:
-            return optional[0][3]
+    def assert_parameter_section(self, raw):
+        self.assertEqual(struct.unpack_from('<8sH', raw), (b'ANYGRAM2', 2))
+        self.assertEqual(raw[15] & 0xf8, 0)
+        self.assertEqual(struct.unpack_from('<Q', raw, 104)[0], (0x46343038 << 32) | (84 << 16) | 324)
+        sections = _sections(raw)
+        self.assertEqual([s[:3] for s in sections if s[0] >= 0x200], [(0x200, 8, 408)])
+        start = sections[-1][3]
+        self.assertEqual(start % 64, 0)
+        self.assertEqual(start + 408 * 8, len(raw))
+        return start
 
-    def test_cache_section_and_recalibration(self):
+    def test_parameter_section_and_recalibration(self):
         docs = _patterned_docs(seed=171, n_docs=90)
         with tempfile.TemporaryDirectory() as td, AnyGram(4).fit(docs, 220) as model:
             path = Path(td) / 'cache.agm'
             model.save(path)
             raw = path.read_bytes()
-            offset = self.assert_cache_section(raw, True)
-            base = np.frombuffer(raw, '<f8', 84, 96).reshape(7, 4, 3)
+            start = self.assert_parameter_section(raw)
+            base = np.frombuffer(raw, '<f8', 84, start).reshape(7, 4, 3)
+            offset = start + 84 * 8
             np.testing.assert_array_equal(base * [1, 2, 3], model.base_params)
             cache_params = np.frombuffer(raw, '<f8', 324, offset)
             np.testing.assert_array_equal(cache_params, model.cache_params)
@@ -1415,13 +1457,6 @@ class TestPersistence(unittest.TestCase):
                     scores = loaded.bits(docs, order=orders, cache=True)
                     self.assertTrue(np.all(np.isfinite(scores)))
                     np.testing.assert_array_equal(np.abs(scores - reference) > 1e-8, affected)
-
-            for i, invalid in ((0, math.nan), (312, math.inf), (313, 0.0), (323, 1.0)):
-                bad = bytearray(raw)
-                struct.pack_into('<d', bad, offset + i * 8, invalid)
-                path.write_bytes(bad)
-                with self.assertRaises(ValueError, msg=f'cache gate {i}'):
-                    AnyGram.load(path, verify=False)
 
             self.assertGreater(model.replace(docs[-1][:2], [219]), 0)
             for cache in (False, True):
@@ -1460,17 +1495,13 @@ class TestPersistence(unittest.TestCase):
                 for a, b in zip(loaded.bits(docs, **opts), model.bits(docs, **opts)):
                     np.testing.assert_array_equal(a, b)
 
-    def test_joint_training_and_optional_cache(self):
+    def test_joint_training_and_save_after_replace(self):
         docs = [[], [1], [1, 2, 3, 1, 2, 3], [1, 2, 3], [1, 2, 4]]
         with tempfile.TemporaryDirectory() as td:
             path = Path(td) / 'model.agm'
-
-            def check_saved(model, present=True):
-                model.save(path)
-                self.assert_cache_section(path.read_bytes(), present)
-
             with AnyGram().fit(docs, 8) as m:
-                check_saved(m)
+                m.save(path)
+            with AnyGram.load(path, verify=True) as m:
                 np.testing.assert_array_equal(m.ntp([], order=4, cache=True), m.ntp())
                 self.assertEqual(m.gen([], max_tokens=1, seed=5, cache=True), m.gen([], max_tokens=1, seed=5))
                 first = [[], [1], [3]]
@@ -1480,42 +1511,35 @@ class TestPersistence(unittest.TestCase):
                                            m.bits(docs, order=1, loo=loo))
                     self.assertAlmostEqual(m.train_bits(order=1, loo=loo, cache=False),
                                            m.train_bits(order=1, loo=loo))
-                check_saved(m)
                 np.testing.assert_array_equal(m.ntp([1], order=1, cache=False), m.ntp())
                 self.assertEqual(m.gen([1], max_tokens=4, order=1, cache=False, seed=7),
                                  m.gen([1], max_tokens=4, order=1, seed=7))
-                check_saved(m)
-                m.train_bits(order=1, cache=True)
-                check_saved(m)
-                m.gen([], max_tokens=2, cache=True)
-                check_saved(m)
-                m.ntp([], cache=True)
-                check_saved(m)
-                m.save(path, cache=False)
-            with AnyGram.load(path, verify=True) as m:
-                check_saved(m, False)
-                self.assertTrue(np.isfinite(m.train_bits()))
-                np.testing.assert_array_equal(m.ntp([], cache=True), m.ntp())
-                self.assertEqual(m.gen([], max_tokens=1, seed=5, cache=True), m.gen([], max_tokens=1, seed=5))
-                self.assertEqual(m.bits(first, cache=True), m.bits(first))
-                check_saved(m, False)
                 for order in (6, 7):
                     self.assertAlmostEqual(m.train_bits(order=order, cache=True),
                                            m.bits(docs, order=order, loo=1, cache=True), places=10)
-                check_saved(m)
+                raw = path.read_bytes()
+                m.save(path)
+                self.assertEqual(path.read_bytes(), raw)
             with AnyGram().fit(first, 8) as m:
                 self.assertAlmostEqual(m.train_bits(cache=True), m.train_bits())
-                check_saved(m)
+                m.save(path)
+                self.assert_parameter_section(path.read_bytes())
+            with AnyGram.load(path) as m:
                 self.assertEqual(m.replace([3], [1, 1]), 1)
-                m.train_bits(cache=True)
-                check_saved(m)
+                m.save(path)
+            with AnyGram.load(path, verify=True) as m, AnyGram().fit([[], [1], [1, 1]], 8) as ref:
+                self.assertEqual(m.total_tokens, 3)
+                np.testing.assert_array_equal(m.base_params, ref.base_params)
+                np.testing.assert_array_equal(m.cache_params, ref.cache_params)
+                for cache in (False, True):
+                    self.assertEqual(m.train_bits(cache=cache), ref.train_bits(cache=cache))
 
     def test_save_load_roundtrip(self):
         V = 48
         docs = _sample_docs(seed=41, n_docs=40, vocab=V, min_len=20, max_len=60)
         ev = _sample_docs(seed=42, n_docs=8, vocab=V, min_len=20, max_len=50)
         with AnyGram(n_threads=4).fit(docs, vocab_size=V) as m:
-            cp = m.cache_params
+            rules = [([1], [2, 3]), ([2, 3], [4])]
             ref_ev = {
                 cache: m.bits(ev, cache=cache)
                 for cache in (False, True)
@@ -1527,58 +1551,79 @@ class TestPersistence(unittest.TestCase):
 
             with tempfile.TemporaryDirectory() as td:
                 path = Path(td) / 'model.agm'
-                with self.assertRaises(ValueError):
-                    m.save(path, cache=1)
-                with self.assertRaises(ValueError):
-                    m.save(path, cache='yes')
-                for flag in (-2, 2):
-                    with self.assertRaises(ValueError):
-                        m._lib.ag_save(m._handle, os.fsencode(path), flag)
+                for value in (None, False, True):
+                    with self.assertRaises(TypeError):
+                        m.save(path, cache=value)
+                    with self.assertRaises(TypeError):
+                        m.save(path, value)
                 m.save(path)
                 for ver in (False, True):
                     with AnyGram.load(path, n_threads=4, verify=ver) as ml:
                         self.assertEqual(ml.vocab_size, V)
                         self.assertEqual(ml.total_tokens, m.total_tokens)
-                        self.assertEqual(float(np.max(np.abs(ml.cache_params - cp))), 0.0)
+                        np.testing.assert_array_equal(ml.base_params, m.base_params)
+                        np.testing.assert_array_equal(ml.cache_params, m.cache_params)
                         for cache in (False, True):
                             b_ev = ml.bits(ev, cache=cache)
                             b_tr = ml.train_bits(order='inf', loo=1, cache=cache)
                             self.assertLess(abs(b_ev - ref_ev[cache]), 1e-11)
                             self.assertLess(abs(b_tr - ref_tr[cache]), 1e-10)
+                            np.testing.assert_array_equal(ml.ntp([1, 2], cache=cache), m.ntp([1, 2], cache=cache))
+                            opts = dict(max_tokens=12, seed=71, cache=cache)
+                            self.assertEqual(ml.gen([1, 2], **opts), m.gen([1, 2], **opts))
+                            for order, exact in ((1, False), (2, False), ('inf', False), ('inf', True)):
+                                opts = dict(order=order, cache=cache, exact=exact)
+                                tol = 1e-5 if order == 'inf' and not exact else 1e-10
+                                np.testing.assert_allclose(ml.delta_bits(rules, **opts), m.delta_bits(rules, **opts),
+                                                           rtol=0, atol=tol)
 
-                p_base = Path(td) / 'base_only.agm'
-                m.save(p_base, cache=False)
-                self.assert_cache_section(p_base.read_bytes(), False)
-                m.save(path, cache=None)
-                self.assert_cache_section(path.read_bytes(), True)
-                np.testing.assert_array_equal(m.cache_params, cp)
-                with AnyGram.load(p_base, n_threads=2, verify=True) as mb:
-                    self.assertLess(abs(mb.bits(ev) - ref_ev[False]), 1e-11)
-                    p_forced = Path(td) / 'forced_full.agm'
-                    mb.save(p_forced, cache=True)
-                    self.assert_cache_section(p_forced.read_bytes(), True)
-                    with AnyGram.load(p_forced, n_threads=2, verify=True) as mf:
-                        np.testing.assert_array_equal(mf.cache_params, mb.cache_params)
-                        np.testing.assert_allclose(mf.cache_params, cp, rtol=0, atol=2e-14)
-
-    def test_schema_and_cache_flags(self):
+    def test_schema_and_required_parameters(self):
         with tempfile.TemporaryDirectory() as td, AnyGram().fit([[1, 2, 1], [2, 1]]) as m:
-            path = Path(td) / 'flags.agm'
-            for present in (False, True):
-                m.save(path, cache=present)
-                raw = path.read_bytes()
-                self.assert_cache_section(raw, present)
-                for name, offset, mask in (
-                    ('reserved flag', 15, 0x80), ('cache flag', 15, 0x10),
-                    ('schema layout', 784, 1), ('schema name', 788, 1),
-                ):
+            path = Path(td) / 'params.agm'
+            m.save(path)
+            raw = path.read_bytes()
+            start = self.assert_parameter_section(raw)
+            entry = 128 + 24 * (len(_sections(raw)) - 1)
+
+            def reject(name, data):
+                path.write_bytes(data)
+                for verify in (False, True):
+                    with self.subTest(field=name, verify=verify), self.assertRaises(ValueError):
+                        AnyGram.load(path, verify=verify)
+
+            with AnyGram().fit([[1, 2, 1], [2, 1]], 65537) as wide_vocab:
+                wide_vocab.save(path)
+            data = path.read_bytes()
+            sections = _sections(data)
+            self.assertEqual(len(sections), 10)
+            missing = bytearray(data[:self.assert_parameter_section(data)])
+            struct.pack_into('<Q', missing, 96, 9)
+            missing[128 + 9 * 24:sections[0][3]] = bytes(40)
+            reject('missing parameters', missing)
+
+            for offset in (10, 15, 104, 106, 108, 112, 127):
+                bad = bytearray(raw)
+                bad[offset] ^= 0x80
+                reject(f'header {offset}', bad)
+            for tag, width, count in ((0x80000200, 8, 408), (0x200, 4, 816), (0x200, 8, 407), (0x200, 8, 409)):
+                bad = bytearray(raw)
+                struct.pack_into('<IIQ', bad, entry, tag, width, count)
+                reject((tag, width, count), bad)
+            for i in (0, 1, 2, 83, 84, 396, 397, 407):
+                eps = 1e-4 / (1 + i % 3) if i < 84 else 1e-6
+                for value in (math.nan, math.inf, 0.0, 1.0, eps / 2, 1 - eps / 2):
                     bad = bytearray(raw)
-                    bad[offset] ^= mask
-                    path.write_bytes(bad)
-                    for verify in (False, True):
-                        with self.subTest(cache=present, field=name, verify=verify):
-                            with self.assertRaises(ValueError):
-                                AnyGram.load(path, verify=verify)
+                    struct.pack_into('<d', bad, start + i * 8, value)
+                    reject((i, value), bad)
+                for value in (eps, 1 - eps):
+                    valid = bytearray(raw)
+                    struct.pack_into('<d', valid, start + i * 8, value)
+                    path.write_bytes(valid)
+                    with self.assertRaisesRegex(ValueError, 'checksum mismatch'):
+                        AnyGram.load(path, verify=True)
+                    with AnyGram.load(path) as loaded:
+                        loaded.save(path)
+                    self.assertEqual(path.read_bytes()[start:], valid[start:])
 
     def test_corrupted_agm_files_raise_value_error(self):
         docs = _sample_docs(seed=51, n_docs=20, vocab=32)
@@ -1597,7 +1642,7 @@ class TestPersistence(unittest.TestCase):
                     'truncated_tail': raw[:-7],
                     'corrupt_header_vocab': raw[:20] + (0).to_bytes(4, 'little') + raw[24:],
                     'corrupt_n_states_zero': raw[:48] + (0).to_bytes(8, 'little') + raw[56:],
-                    'schema_tag_zero': raw[:784] + (0).to_bytes(8, 'little') + raw[792:],
+                    'schema_tag_zero': raw[:104] + bytes(8) + raw[112:],
                 }
                 for name, payload in cases.items():
                     p = Path(td) / f'{name}.agm'
@@ -1625,13 +1670,13 @@ class TestPersistence(unittest.TestCase):
                     with self.assertRaisesRegex(ValueError, 'unigram smoothing'):
                         AnyGram.load(incompatible, verify=verify)
 
-                hdr_sz = 832
-                n_sec_off = hdr_sz - 56
+                hdr_sz = 128
+                n_sec_off = 96
                 self.assertEqual(bytes(raw[:8]), b'ANYGRAM2')
                 ver = struct.unpack_from('<H', raw, 8)[0]
-                self.assertEqual(ver, 1)
+                self.assertEqual(ver, 2)
                 n_sec = struct.unpack_from('<Q', raw, n_sec_off)[0]
-                self.assertGreaterEqual(n_sec, 8)
+                self.assertGreaterEqual(n_sec, 9)
                 self.assertLessEqual(n_sec, 256)
 
                 secs = _sections(raw)
@@ -1652,7 +1697,7 @@ class TestPersistence(unittest.TestCase):
                         AnyGram.load(bad, verify=False)
 
                 no_ck = bytearray(raw)
-                no_ck[15] &= ~(1 << 5)
+                no_ck[15] &= ~(1 << 1)
                 p_nock = Path(td) / 'no_ck.agm'
                 p_nock.write_bytes(bytes(no_ck))
                 with self.assertRaises(ValueError):
@@ -1660,10 +1705,10 @@ class TestPersistence(unittest.TestCase):
                 with AnyGram.load(p_nock, n_threads=2, verify=False) as ml_ok:
                     self.assertEqual(ml_ok.vocab_size, 32)
 
-                for old_v in (0, 2, 3, 5):
+                for old_v in (0, 1, 3, 5):
                     downgraded = bytearray(raw)
                     struct.pack_into('<H', downgraded, 8, old_v)
-                    downgraded[15] &= ~(1 << 5)
+                    downgraded[15] &= ~(1 << 1)
                     p_down = Path(td) / f'downgrade_v{old_v}.agm'
                     p_down.write_bytes(bytes(downgraded))
                     with self.assertRaises(ValueError):
@@ -1681,7 +1726,7 @@ class TestPersistence(unittest.TestCase):
                 idx_b, flat_b, layout = raw[11], raw[18], raw[19]
                 self.assertIn((idx_b, flat_b, layout), ((4, 24, 0), (8, 32, 1)))
                 self.assertEqual(secs[0][1], flat_b)
-                for name, offset, mask in [('layout', 19, 1), ('cold_flag', 15, 1 << 6)]:
+                for name, offset, mask in [('layout', 19, 1), ('cold_flag', 15, 1 << 2)]:
                     bad = bytearray(raw)
                     bad[offset] ^= mask
                     path = Path(td) / f'{name}.agm'
@@ -1805,9 +1850,8 @@ class TestPersistence(unittest.TestCase):
 
             v2_path = td / 'model_v2.agm'
             conv.convert(v1_path, v2_path, n_threads=2)
-            raw_v2 = v2_path.read_bytes()
-            self.assertEqual(raw_v2[:8], b'ANYGRAM2')
-            self.assertEqual(struct.unpack_from('<H', raw_v2, 8)[0], 1)
+            self.assert_parameter_section(v2_path.read_bytes())
+            self.assertEqual(list(inspect.signature(conv.convert).parameters), ['source', 'target', 'n_threads'])
 
             with self.assertRaises(FileExistsError):
                 conv.convert(v1_path, v2_path, n_threads=2)
@@ -1820,9 +1864,9 @@ class TestPersistence(unittest.TestCase):
             race = td / 'race.agm'
             save = AnyGram.save
 
-            def concurrent_save(model, path, **opts):
+            def concurrent_save(model, path):
                 race.write_bytes(b'other writer')
-                save(model, path, **opts)
+                save(model, path)
 
             with mock.patch.object(AnyGram, 'save', concurrent_save), self.assertRaises(FileExistsError):
                 conv.convert(v1_path, race, n_threads=2)
@@ -1846,11 +1890,11 @@ class TestPersistence(unittest.TestCase):
 
             v1_64 = td / 'model_v1_64.agm'
             v1_64.write_bytes(build_v1(docs, V, flags=1, link=8, root=8, edge=8))
-            v2_base = td / 'model_v2_base.agm'
-            conv.convert(v1_64, v2_base, n_threads=2, cache=False)
-            self.assert_cache_section(v2_base.read_bytes(), False)
-            with AnyGram.load(v2_base, n_threads=2, verify=True) as mb:
-                self.assertEqual(mb.vocab_size, V)
+            v2_64 = td / 'model_v2_64.agm'
+            conv.convert(v1_64, v2_64, n_threads=2)
+            self.assert_parameter_section(v2_64.read_bytes())
+            with AnyGram.load(v2_64, n_threads=2, verify=True) as converted:
+                self.assertEqual(converted.vocab_size, V)
 
             v1_bigv = td / 'model_v1_bigv.agm'
             v1_bigv.write_bytes(build_v1([[1, 65536, 2]], 70000))
@@ -1891,7 +1935,7 @@ class TestConcurrency(unittest.TestCase):
 
             def save(model):
                 start.wait(timeout=10)
-                model._lib.ag_save(model._handle, os.fsencode(path), -1)
+                model._lib.ag_save(model._handle, os.fsencode(path))
 
             with ThreadPoolExecutor(2) as pool:
                 for _ in range(3):
@@ -1984,7 +2028,7 @@ class TestConcurrency(unittest.TestCase):
                                 lib.ag_cache_params(h, buf.ctypes.data)
                             elif tid % 3 == 1:
                                 out_p = td_p / f'c_{tid}_{rep}.agm'
-                                lib.ag_save(h, os.fsencode(out_p), -1)
+                                lib.ag_save(h, os.fsencode(out_p))
                                 with saved_lock:
                                     saved_paths.append(out_p)
                             else:
@@ -2147,7 +2191,7 @@ class TestBindingAndCABI(unittest.TestCase):
     def test_c_abi_null_pointers_and_exports(self):
         lib = _binding.library()
         arities = {
-            'ag_new': 6, 'ag_load': 6, 'ag_save': 3, 'ag_free': 1,
+            'ag_new': 6, 'ag_load': 6, 'ag_save': 2, 'ag_free': 1,
             'ag_num_base_params': 0, 'ag_num_cache_params': 0,
             'ag_base_params': 2, 'ag_cache_params': 2,
             'ag_bits': 9, 'ag_delta_bits': 9, 'ag_replace': 6,
@@ -2192,7 +2236,7 @@ class TestBindingAndCABI(unittest.TestCase):
         with self.assertRaises(ValueError):
             lib.ag_delta_bits(None, None, None, 1, 0, 1, False, False, None)
         with self.assertRaises(ValueError):
-            lib.ag_save(None, b'/tmp/never.agm', -1)
+            lib.ag_save(None, b'/tmp/never.agm')
         with self.assertRaises(ValueError):
             lib.ag_load(None, 1, False, None, None, None)
 

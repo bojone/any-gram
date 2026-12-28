@@ -14,7 +14,7 @@
 | `delta_bits()`、`delta_bpb()` | 独立评估每条替换规则 | 总比特数或 BPB 的增量数组 |
 | `replace(old, new)` | 改写训练语料 | 非重叠匹配次数 |
 | `ntp()`、`gen()` | 下一词预测与自回归生成 | 概率向量或新增 ID 列表 |
-| `save()`、`AnyGram.load()`、`free()` | 模型持久化与资源管理 | `load()` 返回模型实例 |
+| `save(path)`、`AnyGram.load()`、`free()` | 模型持久化与资源管理 | `load()` 返回模型实例 |
 
 ## 1. 安装与环境检查
 
@@ -333,15 +333,7 @@ with AnyGram().fit([[0, 1, 2], [1, 0, 2]]) as lm:
 
 ## 6. 保存与加载
 
-`save(path, cache=None)` 将模型写入单个 `ANYGRAM2` 二进制文件（`.agm`）。文件始终包含基座索引、基座门控和训练语料。`cache` 控制是否写入文档前缀缓存的门控参数：
-
-| `cache` | 保存行为 |
-| :--- | :--- |
-| `None`（默认） | 若内存中已有缓存参数，则一并写入。`fit()` 后默认保存完整模型 |
-| `True` | 一定写入缓存参数，必要时先重新校准 |
-| `False` | 仅保存基座，内存中的缓存参数仍可使用 |
-
-从基座文件加载后，`cache=True` 的查询在实际用到非空文档前缀时才从内置训练语料重建缓存参数。`ntp([])`、`gen([], max_tokens=1)` 和每篇至多含一个 token 的打分都无需重建。读取 `cache_params` 或调用 `save(path, cache=True)` 也会补齐缺失的参数。并行求和的次序可能影响结果的浮点末位。每次查询的篇内统计由当前前缀重新计算。分词器及原文字节数需另行保存。
+`save(path)` 将训练语料、后缀索引和全部 408 个校准后的门控写入单个 `ANYGRAM2` 文件（`.agm`）。加载后即可用 `cache=False` 查询基座，或用 `cache=True` 启用文档前缀缓存。篇内统计在每篇文档的开头从空前缀开始累积。分词器及原文字节数需另行保存。
 
 ```python
 from pathlib import Path
@@ -353,32 +345,28 @@ from any_gram import AnyGram
 train = [[0, 1, 2], [2, 0], [1, 2], [0, 1, 0, 2]]
 test = [[0, 1], [0, 2, 1]]
 with TemporaryDirectory() as folder:
-    full = Path(folder) / 'full.agm'
-    base = Path(folder) / 'base.agm'
+    path = Path(folder) / 'model.agm'
     with AnyGram().fit(train, vocab_size=4) as lm:
-        lm.save(full)
-        lm.save(base, cache=False)
-        expected = lm.bits(test, cache=True)
-    with AnyGram.load(full, n_threads=2, verify=True) as restored:
-        assert np.isclose(restored.bits(test, cache=True), expected)
-    with AnyGram.load(base) as restored:
-        assert np.isclose(restored.bits(test, cache=True), expected)
-        restored.save(Path(folder) / 'rebuilt.agm', cache=True)
+        lm.save(path)
+        expected = [lm.bits(test, cache=c) for c in (False, True)]
+    with AnyGram.load(path, n_threads=2, verify=True) as restored:
+        actual = [restored.bits(test, cache=c) for c in (False, True)]
+        np.testing.assert_allclose(actual, expected)
 ```
 
-- `save()` 在目标目录中写入临时文件后原子替换目标。`load()` 以只读 `mmap` 映射 `ANYGRAM2` 文件，默认检查文件头和索引结构。`verify=True` 还会扫描文件，核对基于 xxHash64 的校验和并执行额外检查，适合排查传输和存储损坏。文件来源需另行确认。
+- `save()` 在目标目录中写入临时文件后原子替换目标。`load()` 以只读 `mmap` 映射 `ANYGRAM2` 文件，默认检查文件头、索引结构和参数范围。`verify=True` 还会扫描文件，核对基于 xxHash64 的校验和并执行额外检查，适合排查传输和存储损坏。文件来源需另行确认。
 - **迁移 0.1.3 模型**：0.2.0 的 `load()` 仅读取 `ANYGRAM2` 文件。[转换工具](../tools/README.md) 从 `ANYGRAM1` 文件中恢复训练文档和词表大小，调用 `fit()` 重训后保存为 `ANYGRAM2`。请在项目根目录执行以下命令，指定尚不存在的输出路径。旧版一阶专用文件仅含词频，需从原始分词结果重训。
 
   ```bash
   python tools/convert_v1.py old.agm new.agm
   ```
 
-- 对加载后的模型执行 `replace()`，改写的是该实例的语料；要保留编辑结果，请再调用 `save()`。实际改写后直接 `save(path)` 会重建索引并重新校准基座与缓存；若仅需保存基座，可传 `cache=False`。
+- 对加载后的模型执行 `replace()`，改写的是该实例的语料；要保留编辑结果，请再调用 `save()`。实际改写后直接 `save(path)` 会重建索引并重新校准基座与缓存。
 - 退出 `with` 会调用 `free()`，释放模型句柄和文件映射。再次打分前需重新 `fit()` 或 `load()`。每个实例独占原生句柄，`copy.copy()` 和 `copy.deepcopy()` 均会抛出 `TypeError`。需要独立实例时，可用 `save()` 和 `AnyGram.load()`。同一实例的原生调用受锁保护。多进程服务可让各工作进程分别 `load()`，由操作系统共享只读文件页；按总核数分配每个进程的 `n_threads`。
 
 ### 内存与存储需求
 
-完整文件比基座文件多存 324 个 `float64` 缓存参数，共 2,592 字节。计入 64 字节对齐和区段表开销后，文件增量为 2,624 或 2,688 字节，与训练集大小无关。若需要使用前缀缓存，建议保存完整模型，省去加载后首次使用时扫描训练语料的开销。
+门控参数段固定占 `408 × 8 = 3,264` 字节，包括 84 个归一化基座门控和 324 个缓存门控。文件大小主要取决于训练语料和索引。
 
 估算 `fit()` 的内存峰值时，需计入输入数组、内部语料、后缀索引和校准工作区。实际占用受词表大小、重复结构、文档长度和并行度影响。不同规模语料的拟合峰值与文件大小见[性能基准](benchmarks.md)，区段布局和内存分配见[代码实现](implementation.md)。
 
@@ -402,7 +390,7 @@ ntp(prefix=(), order='inf', cache=False)
 gen(prefix=(), max_tokens=64, order='inf', temperature=1.0,
     eos_token=None, seed=None, cache=False) -> list[int]
 
-save(path, cache=None) -> None
+save(path) -> None
 AnyGram.load(path, n_threads=1, *, verify=False) -> AnyGram
 free() -> None
 ```
@@ -414,7 +402,7 @@ free() -> None
 - `order` 接受 `1` 至 `2**31 - 1` 的整数表示有限阶，或用 `'inf'`、`'infinity'`、正无穷浮点数、`None` 表示无穷阶。`bits`、`bpb`、`train_bits`、`train_bpb` 在单阶时返回 `float`，非空阶数序列返回按给定顺序排列的 `float64` 一维数组。
 - `bits(..., token_wise=True)` 只接受单阶，返回数组列表，每篇一个 `float64` 一维数组。`ppl`、`delta_*`、`ntp`、`gen` 也只接受单阶。`delta_*` 返回每条规则一个值的 `float64` 数组，`ntp` 返回长度为 `vocab_size` 的 `float64` 数组。
 - `byte_lens` 取有限非负值，有 token 时总字节数必须为正。空测试集总比特数为 0，PPL 按约定为 1。
-- `loo` 是[数值阈值](#22-文档级留一评测)。`cache`、`token_wise`、`exact`、`verify` 使用 `bool` 或 `np.bool_`。`save()` 的 `cache` 还接受 `None`。
+- `loo` 是[数值阈值](#22-文档级留一评测)。`cache`、`token_wise`、`exact`、`verify` 使用 `bool` 或 `np.bool_`。
 
 ### 只读属性
 
@@ -425,4 +413,4 @@ free() -> None
 | `base_params` | `float64[7, 4, 3]` | 84 个基座折扣门控 |
 | `cache_params` | `float64[324]` | 324 个前缀缓存门控（313 个高阶门控与 11 个一阶门控） |
 
-数组属性返回副本。若加载的是基座文件，首次读取 `cache_params` 时会按需重建缓存参数。各维参数的含义见[算法原理](algorithm.md)。
+数组属性返回副本。各维参数的含义见[算法原理](algorithm.md)。

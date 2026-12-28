@@ -72,7 +72,7 @@ order    base  +cache
 - **Document-prefix cache.** `cache=True` uses token frequencies in the observed document prefix at every order. Higher-order queries also use matching suffixes within the document, up to `n-1` tokens at order `n` and at all matching depths for `'inf'`. The cache updates after each prediction, resets at document boundaries, and works with leave-one-out scoring.
 - **Prediction and generation.** `ntp()` returns the full next-token distribution. `gen()` supports greedy decoding and temperature sampling. `bits(..., token_wise=True)` returns per-token negative log probabilities in bits.
 - **General sequence replacement.** `delta_bits()` and `delta_bpb()` evaluate each `p → q` rule independently on the same training corpus. Negative values indicate savings. Growing and pruning a vocabulary follow the same steps: estimate a batch, check individual candidates with `exact=True`, and apply the selected rule with `replace()`. See [Replacement perturbation](docs/perturbation_en.md).
-- **Single-file storage.** `save(path)` writes the training corpus, index, and available gate parameters to an `.agm` file. `AnyGram.load()` opens it via a read-only memory map. `save(path, cache=False)` omits the cache parameters, which the loaded model can rebuild from the stored corpus on demand.
+- **Single-file storage.** `save(path)` writes the training corpus, index and all 408 calibrated gates to one `.agm` file. `AnyGram.load()` opens a read-only memory map for both base and prefix-cache queries.
 
 ## Algorithm
 
@@ -89,9 +89,9 @@ The index exploits the duality between suffix trees and suffix automata, represe
 
 ## Performance
 
-All three training sets use the same BytePiece vocabulary (29,814 tokens) and the same 24 MB held-out set. `fit()` builds the index and calibrates all 408 gates with 16 threads. The two BPB columns in each row come from the same model queried with `order='inf', loo=-1`. Full files include cache parameters. File sizes are in decimal MB.
+All three training sets use the same BytePiece vocabulary (29,814 tokens) and the same 24 MB held-out set. `fit()` builds the index and calibrates all 408 gates with 16 threads. The two BPB columns in each row come from the same model queried with `order='inf', loo=-1`. File sizes follow the [storage layout](docs/implementation_en.md) and use decimal MB.
 
-| Training size | Training tokens | `fit()` | Full file | Base BPB | BPB with prefix cache |
+| Training size | Training tokens | `fit()` | Model file | Base BPB | BPB with prefix cache |
 | :--- | ---: | ---: | ---: | ---: | ---: |
 | 96 MB | 31,118,957 | 1.75 s | 312.92 MB | 1.84874 | 1.37890 |
 | 300 MB | 95,054,347 | 5.98 s | 940.49 MB | 1.66455 | 1.27664 |

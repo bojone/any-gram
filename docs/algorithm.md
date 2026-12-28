@@ -902,9 +902,9 @@ $$
 | 文档排列不变性 | `test_document_order_invariance` 将三种文档重排与原始顺序比较。84 个基座折扣、324 个缓存门控及留出集总比特数的最大绝对误差分别小于 $`10^{-13}`$、$`10^{-12}`$ 和 $`10^{-10}`$。 |
 | 极小概率的留一归因 | `test_tiny_loo_miss_keeps_base_and_cache_credit` 检查长串未命中时基座和缓存的回退门控均获得正归因。 |
 | 完整隐式区间 | `test_implicit_tail_full_length_and_geometric_credit` 以 128 个 token 的上文核对几何尾归因、`ntp` 概率比和逐词比特差。 |
-| 单遍校准与缓存参数重建 | `test_joint_training_and_optional_cache` 用 `save(path, cache=False)` 生成省略缓存参数段的 `ANYGRAM2` 文件，检查加载后按需重建缓存参数时 `train_bits()` 与留一打分的一致性。 |
+| 单遍校准与持久化 | `test_joint_training_and_save_after_replace` 核对加载后 `train_bits()` 与留一打分的一致性，并将 `replace()` 后直接保存的模型与改写语料上重新拟合的模型比较。 |
 | 一阶独立缓存门控与快速微扰 | `test_order1_independent_cache_and_fast_perturb` 验证 11 个独立 `order=1` 缓存门控与解析微扰路径的一致性。 |
-| 留一打分的一致性 | `test_cache_section_and_recalibration` 在两种缓存设置下比较 `train_bits()`、`bits(docs, loo=1)` 与逐词代价之和，并核对保存和加载前后的参数及打分结果。 |
+| 留一打分的一致性 | `test_parameter_section_and_recalibration` 在两种缓存设置下比较 `train_bits()`、`bits(docs, loo=1)` 与逐词代价之和，并核对保存和加载前后的参数及打分结果。 |
 
 这些测试比较同一模型在不同计算路径上的输出。改写训练语料并重新校准涉及另一种比较，详见[替换微扰](perturbation.md)和[测试说明](../tests/README.md)。
 

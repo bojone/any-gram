@@ -46,27 +46,23 @@ $$
 
 Each training set runs in a fresh process with pretokenized contiguous `uint32` arrays `(flat, lengths)`. After constructing the model, we time a single `fit()` call that builds the index and calibrates 84 base and 324 cache parameters in one leave-one-out pass. Both settings and all query orders share this fit. `VmHWM` is the process high-water mark at the end of fitting, including input and workspace. RSS is the resident process memory after releasing the input arrays. Timing for fitting and scoring uses 16 pinned CPUs.
 
-| Training set | `fit()` (s) | VmHWM (MiB) | RSS (MiB) | Base file (MiB) | Default file (MiB) |
-| :--- | ---: | ---: | ---: | ---: | ---: |
-| 96M | 1.753 | 735 | 441 | 298.423 | 298.425 |
-| 300M | 5.979 | 2,134 | 975 | 896.915 | 896.918 |
-| 900M | 19.492 | 6,536 | 2,807 | 2,758.152 | 2,758.155 |
-| byte96M | 10.199 | 2,157 | 830 | 781.508 | 781.511 |
+| Training set | `fit()` (s) | VmHWM (MiB) | RSS (MiB) | Model file (MiB) |
+| :--- | ---: | ---: | ---: | ---: |
+| 96M | 1.753 | 735 | 441 | 298.425 |
+| 300M | 5.979 | 2,134 | 975 | 896.918 |
+| 900M | 19.492 | 6,536 | 2,807 | 2,758.155 |
+| byte96M | 10.199 | 2,157 | 830 | ≈781.51 |
 
-`save(path, cache=False)` writes a base file. After fitting, `save(path)` also stores the cache gates by default. The size difference covers 324 `float64` values, section metadata and alignment. If you plan to use the cache, the default file avoids calibrating the cache gates on first use after loading a base file. See the [Guide](guide_en.md).
+`save(path)` writes the corpus, index and all 408 gates to one file. Word-level file sizes follow the [measured array lengths and file layout](implementation_en.md#72-file-size-accounting). The approximate `byte96M` size comes from the original measurement of the complete model. The table below reports historical I/O timings for models containing all parameters.
 
-| Training set | Save option | `save()` (s) | `load()` (ms) | `load(verify=True)` (ms) |
-| :--- | :--- | ---: | ---: | ---: |
-| 96M | `cache=False` | 0.190 | 8.5 | 18.7 |
-| 96M | Default | 0.211 | 6.2 | 20.2 |
-| 300M | `cache=False` | 0.491 | 19.0 | 55.4 |
-| 300M | Default | 0.482 | 23.6 | 52.7 |
-| 900M | `cache=False` | 1.419 | 61.3 | 163.5 |
-| 900M | Default | 1.406 | 61.5 | 170.2 |
-| byte96M | `cache=False` | 0.942 | 27.8 | 68.4 |
-| byte96M | Default | 0.478 | 33.5 | 75.5 |
+| Training set | `save()` (s) | `load()` (ms) | `load(verify=True)` (ms) |
+| :--- | ---: | ---: | ---: |
+| 96M | 0.211 | 6.2 | 20.2 |
+| 300M | 0.482 | 23.6 | 52.7 |
+| 900M | 1.406 | 61.5 | 170.2 |
+| byte96M | 0.478 | 33.5 | 75.5 |
 
-We saved each file once and loaded it three times per verification setting in the same process. The table shows the median time until `load()` returned. File pages may already have been in the operating system cache. A default load maps the file and checks its structure; `verify=True` also scans the file to verify the checksum. We checked unbounded-order held-out BPB against the scores before saving, using Base on the base file and Base + Cache on the default file.
+Each model was saved once and loaded three times per verification setting in the same process. The table reports the median time until `load()` returned. File pages may already have been in the operating system cache. A default load maps the file and checks its structure and parameter bounds. `verify=True` also scans the file to verify the checksum. The original benchmark checked unbounded held-out BPB with caching enabled before and after loading the models shown here.
 
 ## 3. Held-out scoring
 
@@ -143,7 +139,7 @@ The next table gives scoring time for the full set in milliseconds, with **Base 
 
 For each multi-byte token observed in training, we excluded the token itself and used dynamic programming to find the decomposition with the highest sum of BytePiece scores over the remaining vocabulary. Each source token has one rule that preserves its original bytes. `K` counts rules. For 300M we also drew 60 rules without replacement from the full list sorted by source ID, using `np.random.default_rng(42)`.
 
-Each batch and setting starts in a fresh process that loads the default file. Timing covers one call to `delta_bits(rules, order='inf', loo=1, exact=False, cache=...)`. Memory columns report the process high-water mark `VmHWM` through the end of the call. Each rule applies independently to the same original corpus.
+Each batch and setting starts in a fresh process that loads the model file. Timing covers one call to `delta_bits(rules, order='inf', loo=1, exact=False, cache=...)`. Memory columns report the process high-water mark `VmHWM` through the end of the call. Each rule applies independently to the same original corpus.
 
 | Training set | K | Base (s) | + Cache (s) | Base (MiB) | + Cache (MiB) |
 | :--- | ---: | ---: | ---: | ---: | ---: |
@@ -193,7 +189,7 @@ Reading down each column, Base pruning scored lower under Base evaluation and ca
 
 ## 6. Single-thread prediction and generation
 
-We loaded each default file with `n_threads=1` and passed the first 32 tokens of its first training document as a Python list. For each setting we warmed up `ntp()` and `gen()` once each and recorded medians over five rounds.
+We loaded each model file with `n_threads=1` and passed the first 32 tokens of its first training document as a Python list. For each setting we warmed up `ntp()` and `gen()` once each and recorded medians over five rounds.
 
 - `ntp()` returns probabilities for the entire vocabulary. Each round averages the latency of 200 calls (μs, lower is better).
 - `gen()` reuses prefix state within a call. Each round uses 10 calls with `max_tokens=128, temperature=1.0` and seeds 0 through 9. Throughput divides 1,280 newly generated tokens by the elapsed seconds (tok/s, higher is better).
@@ -250,40 +246,39 @@ def inference(lm, prefix, cache):
 def bench(train, test, n_bytes, vocab, rules, prefix, threads=2):
     orders = [1, 2, 3, 4, 5, 6, 8, 16, 'inf']
     with TemporaryDirectory() as folder:
-        base, full = Path(folder) / 'base.agm', Path(folder) / 'full.agm'
+        path = Path(folder) / 'model.agm'
         expected = {}
         with AnyGram(n_threads=threads) as lm:
             t = perf_counter()
             lm.fit(train, vocab_size=vocab)
             print('fit (s):', perf_counter() - t)
-            for path, mode in ((base, False), (full, None)):
-                t = perf_counter()
-                lm.save(path, cache=mode)
-                print(path.name, 'save (s), file (B):', perf_counter() - t, path.stat().st_size)
+            t = perf_counter()
+            lm.save(path)
+            print(path.name, 'save (s), file (B):', perf_counter() - t, path.stat().st_size)
             for cache in (False, True):
                 curve = lm.bpb(test, n_bytes, order=orders, cache=cache)
                 expected[cache] = curve[-1]
                 print(cache, 'BPB:', curve.round(6))
 
-        for path, cache in ((base, False), (full, True)):
-            for verify in (False, True):
-                times = []
-                for _ in range(3):
-                    t = perf_counter()
-                    with AnyGram.load(path, n_threads=threads, verify=verify) as lm:
-                        times.append((perf_counter() - t) * 1000)
-                print(path.name, 'verify:', verify, 'load (ms):', median(times))
-            with AnyGram.load(path, n_threads=threads) as lm:
+        for verify in (False, True):
+            times = []
+            for _ in range(3):
+                t = perf_counter()
+                with AnyGram.load(path, n_threads=threads, verify=verify) as lm:
+                    times.append((perf_counter() - t) * 1000)
+            print(path.name, 'verify:', verify, 'load (ms):', median(times))
+        with AnyGram.load(path, n_threads=threads) as lm:
+            for cache in (False, True):
                 actual = lm.bpb(test, n_bytes, cache=cache)
                 np.testing.assert_allclose(actual, expected[cache], rtol=1e-10)
 
         for cache in (False, True):
-            with AnyGram.load(full, n_threads=threads) as lm:
+            with AnyGram.load(path, n_threads=threads) as lm:
                 t = perf_counter()
                 deltas = lm.delta_bits(rules, loo=1, cache=cache)
                 print(cache, 'delta_bits (s), rules:', perf_counter() - t, len(deltas))
 
-        with AnyGram.load(full, n_threads=1) as lm:
+        with AnyGram.load(path, n_threads=1) as lm:
             for cache in (False, True):
                 print(cache, 'ntp (us), gen (tok/s):', inference(lm, prefix, cache))
 
@@ -292,7 +287,7 @@ train = [[3, 2, 0, 1] * 8, [0, 1, 2, 3], [3, 2, 3]]
 bench(train, [[3, 2, 3, 0]], 6, 4, [([3], [0, 1])], train[0])
 ```
 
-This example demonstrates the calls in one process. Pass [document lists or pairs of contiguous `uint32` arrays](guide_en.md) as `train` and `test`. `n_bytes` counts the original held-out bytes. To reproduce the timings, compile the shared library first, use 16 threads for batch tasks, and time each call as specified in its section. In Section 4.1, load the default file in a fresh process for each batch and setting. Timing immediately after `fit()` may reuse the [in-memory position index](implementation_en.md#73-position-index-and-process-memory).
+This example demonstrates the calls in one process. Pass [document lists or pairs of contiguous `uint32` arrays](guide_en.md) as `train` and `test`. `n_bytes` counts the original held-out bytes. To reproduce the timings, compile the shared library first, use 16 threads for batch tasks, and time each call as specified in its section. In Section 4.1, load the model file in a fresh process for each batch and setting. Timing immediately after `fit()` may reuse the [in-memory position index](implementation_en.md#73-position-index-and-process-memory).
 
 ### 7.2 Recomputing errors from the CSV
 

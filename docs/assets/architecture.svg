@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="960" height="464" viewBox="0 0 960 464" role="img" aria-labelledby="title desc">
   <title id="title">语料编辑与索引重建</title>
-  <desc id="desc">fit(docs) 构建后缀索引，用一次留一扫描校准 84 个基座门控和 324 个文档前缀缓存门控。load(path) 只读映射模型，按需补齐缓存门控。连续的 replace(src, dst) 在 PendingWords 中暂存编辑结果，下次需要索引时只重建一次。</desc>
+  <desc id="desc">fit(docs) 构建后缀索引，用一次留一扫描校准 84 个基座门控和 324 个文档前缀缓存门控。load(path) 只读映射模型，校验全部 408 个门控。连续的 replace(src, dst) 在 PendingWords 中暂存编辑结果，下次需要索引时只重建一次。</desc>
   <style>
     text { font-family: "DejaVu Sans", "PingFang SC", "Noto Sans CJK SC", "Microsoft YaHei", sans-serif; fill: #16233b; font-variant-numeric: tabular-nums; }
     .mono { font-family: "DejaVu Sans Mono", "SFMono-Regular", Consolas, monospace; }
@@ -39,7 +39,7 @@
   </style>
   <rect x="1" y="1" width="958" height="462" rx="14" class="frame"/>
   <text x="24" y="37" font-size="20" font-weight="700" text-anchor="start" class="ink">语料编辑与索引重建</text>
-  <text x="936" y="36" font-size="13.5" font-weight="600" text-anchor="end" class="sub mono">AnyGram  /  408 个门控</text>
+  <text x="936" y="36" font-size="13.5" font-weight="600" text-anchor="end" class="sub">AnyGram  /  408 个门控</text>
   <path d="M24 56H936" class="line"/>
 
   <rect x="24" y="80" width="172" height="72" rx="9" class="base"/>
@@ -52,7 +52,7 @@
   <rect x="24" y="174" width="172" height="72" rx="9" class="base"/>
   <text x="110" y="198" font-size="15" font-weight="700" text-anchor="middle" class="ink mono">load(path)</text>
   <text x="110" y="219" font-size="12.5" font-weight="600" text-anchor="middle" class="sub">只读 mmap 加载（.agm）</text>
-  <text x="110" y="236" font-size="11.5" font-weight="400" text-anchor="middle" class="sub">缓存门控按需补齐</text>
+  <text x="110" y="236" font-size="11.5" font-weight="400" text-anchor="middle" class="sub">校验全部 408 个门控</text>
   <path d="M197 210H219" class="arrow"/>
   <path d="M226 210l-9 -5v10Z" class="tip"/>
 
@@ -83,7 +83,7 @@
   <text x="585" y="229" font-size="11.5" font-weight="400" text-anchor="middle" class="sub">单遍校准 408 个门控</text>
 
   <path d="M24 268H936" class="line"/>
-  <text x="24" y="295" font-size="15.5" font-weight="700" text-anchor="start" class="ink">查询时选择是否使用前缀缓存，保存时选择是否写入缓存门控</text>
+  <text x="24" y="295" font-size="15.5" font-weight="700" text-anchor="start" class="ink">基座查询与文档前缀缓存查询共用一份模型文件</text>
 
   <rect x="24" y="310" width="446" height="84" rx="9" class="tb"/>
   <text x="40" y="337" font-size="14.5" font-weight="700" text-anchor="start" class="te mono">cache=True</text>
@@ -92,10 +92,10 @@
   <text x="40" y="382" font-size="12" font-weight="400" text-anchor="start" class="sub">cache=False 时只用基座打分。</text>
 
   <rect x="490" y="310" width="446" height="84" rx="9" class="vb"/>
-  <text x="506" y="337" font-size="14.5" font-weight="700" text-anchor="start" class="vi mono">save(path, cache=None)</text>
-  <text x="720" y="337" font-size="13.2" font-weight="600" text-anchor="start" class="vi">保存 · 写出已有门控</text>
-  <text x="506" y="361" font-size="13" font-weight="400" text-anchor="start" class="ink">False：本次只写基座，保留内存中的缓存门控。</text>
-  <text x="506" y="382" font-size="12" font-weight="400" text-anchor="start" class="sub">True：必要时先重建缓存门控，再写入文件。</text>
+  <text x="506" y="337" font-size="14.5" font-weight="700" text-anchor="start" class="vi mono">save(path)</text>
+  <text x="620" y="337" font-size="13.2" font-weight="600" text-anchor="start" class="vi">保存 · 写出完整模型</text>
+  <text x="506" y="361" font-size="13" font-weight="400" text-anchor="start" class="ink">写入训练语料、后缀索引和全部 408 个门控。</text>
+  <text x="506" y="382" font-size="12" font-weight="400" text-anchor="start" class="sub">写入成功后，原子替换目标文件。</text>
 
   <text x="24" y="432" font-size="14" font-weight="700" text-anchor="start" class="sub">示例</text>
   <text x="86" y="432" font-size="15" font-weight="600" text-anchor="start" class="ink mono">[0, 1] → [3]   ;   [3] → [4, 5]</text>

@@ -30,8 +30,8 @@ with TemporaryDirectory() as folder:
 
 1. **建模与查询。** `fit()` 构建紧凑后缀索引，以通用 16 位先验为起点，在全语料上做单遍投影不动点校准。所得 `FittedState` 支持所有查询阶数。示例中的 `cache=True` 让打分器利用当前文档中已读的前缀。
 2. **编辑语料。** 第一次替换将两个 `0, 1` 各合并为 `3`。`Session::apply` 将改写后的词流和篇长存入 `PendingWords`，释放旧索引，清空训练分数缓存。第二次直接在新词流上拆分 `3`。引入新 ID `4, 5` 使词表扩至 6。暂存期间的等长替换可原地写入，变长替换在首次命中时才分配输出，并整段复制未改写的区间。未命中时返回 0；两侧相同时只统计非重叠匹配次数。
-3. **重建与保存。** 示例中首次需要新索引的操作是 `save()`。`Session::fitted()` 对连续两次编辑只重建一次索引，从同一先验重新校准全部 408 个门控。此时 `save(path)` 会写出含缓存参数的完整 `.agm` 文件；`save(path, cache=False)` 只写基座。
-4. **加载模型。** `load()` 以只读内存映射（`mmap`）访问大数组，映射成功后立即关闭文件描述符，检查文件布局并重建派生表，恢复 `FittedState`。若文件只含基座，打分、预测或生成时，只有启用 `cache=True` 且预测位置有非空前缀才需补齐缓存门控。读取 `cache_params` 或指定 `save(path, cache=True)` 也会触发补齐。模型从通用先验出发扫描文件内的训练语料，只取校准结果中的 324 个缓存门控。
+3. **重建与保存。** 示例中首次需要新索引的操作是 `save(path)`。`Session::fitted()` 对连续两次编辑只重建一次索引，从同一先验重新校准全部 408 个门控，随后将语料、索引和门控一起写入 `.agm` 文件。
+4. **加载模型。** `load()` 以只读内存映射（`mmap`）访问大数组，映射成功后立即关闭文件描述符。加载器检查文件布局，读取并校验全部 408 个门控，重建派生表后恢复 `FittedState`。基座和前缀缓存查询直接使用文件中的参数。
 
 ### 1.1 Python 接口与 C 绑定
 
@@ -231,6 +231,8 @@ with TemporaryDirectory() as folder:
 2. **完整隐式区间。** 对 $`\ge 8`$ 阶共享门控 $`x_8`$ 的均匀尾段，按实际长度 $`n`$ 计算 $`x_8^n`$。`k_tail_table = 64` 只是 `tail_pow` 和 `geom_minus_nxn` 的预计算上限；长段用 `pow` 求幂，`Cfg::accum_tail` 用 `expm1` 和 `log1p` 求几何和。参考回退质量、预测计划和微扰的移位层也使用完整区间。
 3. **极小概率。** `eval_token<true>` 反传时若当前概率低于 $`2^{-900}`$，先利用 $`\log(gp)=\log g+\log p`$ 逐层剥离纯未命中的回退因子。每个缓存未命中门控向 `B` 贡献 1，显式行按各档折扣质量占比分摊，连续 $`n`$ 层共享的尾部门控贡献 $`n`$。概率恢复到安全范围后再用倒数反传，即使前向结果已下溢为零也能保留归因。
 
+**后缀链工作区。** 校准和打分用 `LayerBuf` 记录基座层，微扰用 `CaptureBuf` 记录仿射变换和归因帧。两者都用 `gated::ScratchList` 存放长度事先未知的序列。短链直接写入栈内数组；首次超出容量时将已有记录复制到堆上，此后容量按需翻倍。处理下一个位置时只重置长度，线程可继续使用已分配的空间。
+
 **一次投影不动点更新。** 各线程的 `gated::Acc` 以 `long double` 汇总。`gated::update` 在同一个循环中对 408 个坐标加入居中 Beta 先验并投影到各自的取值区间：
 
 $$
@@ -266,6 +268,7 @@ $$
 `exact=False` 时，`Session::delta_bits` 按阶数、`loo`、`cache` 和规则形状选择快速路径；这些路径复用原模型已校准的门控。完整条件见[替换微扰 §1.4](perturbation.md#14-批量规则的计算路径)。
 
 1. **无穷阶批量微扰（`PerturbTurboEngine<IdxT>`）。** `order='inf'` 时，32 位和 64 位索引使用同一模板。`loo >= 0` 时支持基座和带缓存的查询；`loo < 0` 时要求前缀缓存生效。仅当 `n_states >= 4096` 且 $`24K \lt V`$（$`K`$ 为去重后的有效候选数）时采用稀疏布局，其余情况采用稠密布局。
+   - **跨行重叠。** `RowReach` 在拆分结算时检查多个上文行是否重复作用于同一批位置。`Session::delta_bits` 只对标记的候选重建索引并使用原门控完整打分，见[替换微扰 §4.4](perturbation.md#44-局部窗口外的全局估计)。
    - **累加精度。** 稠密布局下，低频行与边采用紧凑槽（`RowGradF` 28 B、`EdgeSlot12` 12 B）。`TaggedSink<LoT, HiT>` 将带标记的高频行和边重定向到双精度热表：`hi_row_grad` 存 `RowGradD`，`hi_n3_slot` 存 `EdgeSlotD`。稀疏布局下，全部活跃项直接写入双精度热表。
 2. **二阶共享计数（`BigramDeltaEngine<IdxT>`）。** `order=2` 且含分隔符的训练流长度 $`M \le 2^{25}`$ 时，词表内规则共享原语料的一阶和二阶计数，省去后缀数组重建。每条规则只改写命中篇并累加计数差，再用更新后的计数和原门控给**所有非空文档**重打分。未命中篇沿用原词流，其预测概率也可能随全局计数变化。
 3. **有限阶轻量索引。** 对 `order >= 3` 的词表内规则，以及训练流超出二阶共享表长度上限的词表内二阶规则，逐条改写语料，构建轻量索引，使用原模型的门控计算改写后的分数。
@@ -288,22 +291,16 @@ $$
 
 ## 5. 模型文件格式
 
-`save(path, cache=None)` 始终写入基座和语料，参数 `cache` 控制是否附带文档前缀缓存的 324 个门控。**文件含有可还原训练文档的 token 流和边界**，共享文件时应按训练数据管理。
+`save(path)` 写入训练语料、后缀索引和校准后的 408 个门控。**文件含有可还原训练文档的 token 流和边界**，共享文件时应按训练数据管理。
 
-| `cache` | 保存行为 |
-| :--- | :--- |
-| `None`（默认） | 写出内存中已有的参数。`fit()` 后包含缓存；若加载的是基座文件，缓存参数尚未重建时仍只写基座。 |
-| `False` | 本次只写基座，保留内存中的缓存参数。 |
-| `True` | 确保写出缓存段。若参数缺失，先用文件内的训练语料和通用 16 位先验做单遍校准，补齐缓存参数。 |
+文件从头到尾依次为 **128 B 固定头、段目录、各数据段**。实现直接写出原生结构和数组。以下偏移与 Python 示例按常用小端平台的布局解释，读写两端需要兼容的字节序和结构布局。
 
-文件从头到尾依次为 **832 B 固定头、段目录、各数据段**。实现直接写出原生结构和数组。以下偏移与 Python 示例按常用小端平台的布局解释，读写两端需要兼容的字节序和结构布局。
-
-### 5.1 固定头 `ModelHeader`（832 B）
+### 5.1 固定头 `ModelHeader`（128 B）
 
 | 字节偏移 | 类型 | 字段 | 说明 |
 | ---: | :--- | :--- | :--- |
 | `0..7` | `char[8]` | `magic` | 固定魔数 `ANYGRAM2` |
-| `8..9` | `uint16_t` | `version` | 格式版本号，固定为 `1` |
+| `8..9` | `uint16_t` | `version` | 格式版本号，固定为 `2` |
 | `10` | `uint8_t` | `format_mode` | 布局模式，`0` = `kFormatFlatMmap` |
 | `11` | `uint8_t` | `idx_bytes` | 索引宽度：`4`（`uint32_t`）或 `8`（`uint64_t`） |
 | `12` | `uint8_t` | `corpus_mode` | `CompactSeq` 编码档位：`0 / 2 / 3 / 4 / 5` |
@@ -322,14 +319,12 @@ $$
 | `64..71` | `uint64_t` | `corpus_len` | 含 `SEP` 语料总长 $`M`$（非空时恒有 $`M - N = D + 1`$） |
 | `72..79` | `uint64_t` | `tot_c1` | 1 阶续接总数 $`\sum_w c^\ast(w)`$ |
 | `80..87` | `uint64_t` | `n_inline` | 节点内联单出边状态数 |
-| `88..95` | `double` | `loo_inf_bits` | 无穷阶留一总分兼容字段。当前写入器置零，加载时不用于填充 `Session::scores` |
-| `96..767` | `double[84]` | `discounts[84]` | 校准后的 84 个归一化基座门控坐标（672 B；`base_params` 按 `g[j] * (1 + j % 3)` 还原折扣） |
-| `768..775` | `uint64_t` | `checksum` | 用 `xxHash64` 分块计算的文件校验和（见 §5.4） |
-| `776..783` | `uint64_t` | `n_sections` | `SectionEntry` 条目数（`1..256`） |
-| `784..791` | `uint64_t` | `reserved64[0]` | 布局标签 `kSchemaTag`：`0x4634303880000002 \| (84 << 20) \| (324 << 8)`，高 32 位编码 `F408`；校验和覆盖此字段 |
-| `792..831` | `uint64_t[5]` | `reserved64[1..5]` | 尾部保留区（40 B，全 `0`） |
+| `88..95` | `uint64_t` | `checksum` | 用 `xxHash64` 分块计算的文件校验和（见 §5.4） |
+| `96..103` | `uint64_t` | `n_sections` | `SectionEntry` 条目数（`1..256`） |
+| `104..111` | `uint64_t` | `schema_tag` | 布局标签 `kSchemaTag`：`0x4634303800000000 \| (84 << 16) \| 324`，高 32 位编码 `F408`；校验和覆盖此字段 |
+| `112..127` | `uint64_t[2]` | `reserved64` | 保留区（16 B，须全为 `0`） |
 
-加载器联合校验魔数 `ANYGRAM2`、`version == 1`、`reserved64[0] == kSchemaTag` 以及 `idx_bytes`、`flat_bytes`、`node_layout` 的一致性；有效的布局组合为 `(4, 24, 0)` 和 `(8, 32, 1)`。
+加载器联合校验魔数 `ANYGRAM2`、`version == 2`、`schema_tag == kSchemaTag` 以及 `idx_bytes`、`flat_bytes`、`node_layout` 的一致性；有效的布局组合为 `(4, 24, 0)` 和 `(8, 32, 1)`。
 
 **从 0.1.3 迁移到 0.2.0。** 对于 0.1.3 的 `ANYGRAM1` 文件，使用[转换工具](../tools/convert_v1.py)从第 23 号块读取 `SEP` 分隔的 token 流，重新拟合并保存为 `ANYGRAM2` 后再调用 `load()`。
 
@@ -337,14 +332,10 @@ $$
 
 | 位号 | 常量名 | 掩码 | 含义 |
 | ---: | :--- | :--- | :--- |
-| `0` | `kFlagHasLooInf` | `0x01` | 当前写入器清零。若置位，加载器仅检查 `loo_inf_bits` 为有限非负值 |
-| `1` | `kFlagHasDeg1Inline` | `0x02` | 布局支持单边内联；实际数量见 `n_inline` |
-| `2` | `kFlagHasCompactSeq` | `0x04` | 语料流采用 5 档 `CompactSeq` 编码 |
-| `3` | `kFlagHasFlat24` | `0x08` | 32 位索引采用 24 B `FlatNode<uint32_t>`（64 位索引清零） |
-| `4` | `kFlagHasDocCache` | `0x10` | 包含 Group 2 文档前缀缓存段（`kSecDocCache`，324 个 `double`） |
-| `5` | `kFlagHasChecksum` | `0x20` | 头部 `checksum` 有效；`load(..., verify=True)` 强制要求置位 |
-| `6` | `kFlagHasColdNodes` | `0x40` | 包含 Group 1 冷节点段（`kSecColdNodes`） |
-| `7` | 保留 | `0x80` | 必须为零；置位时加载器拒绝该文件 |
+| `0` | `kFlagHasFlat24` | `0x01` | 32 位索引采用 24 B `FlatNode<uint32_t>`（64 位索引清零） |
+| `1` | `kFlagHasChecksum` | `0x02` | 头部 `checksum` 有效；`load(..., verify=True)` 强制要求置位 |
+| `2` | `kFlagHasColdNodes` | `0x04` | 包含 Group 1 冷节点段（`kSecColdNodes`） |
+| `3..7` | 保留 | `0xF8` | 必须为零；置位时加载器拒绝该文件 |
 
 ### 5.3 段目录项 `SectionEntry`（24 B）与段标签
 
@@ -362,25 +353,25 @@ $$
 | | `0` | `kSecLinkHi` `(0,11)` | `u8` (1 B) | 后缀链接编码的高字节，共 `n_states` 项；当且仅当 `n_states > UINT32_MAX` 时存在 |
 | Group 1（冷段，至多 2 段） | `0` | `kSecColdNodes` `(1,0)` | `ColdNode12` / `ColdNode16W` (12/16 B) | `n_states - n_hot` 个冷节点（非空时） |
 | | `0` | `kSecColdEdgeBase` `(1,1)` | `u64` (8 B) | 64 位索引含冷节点时必需，`ceil((n_states - n_hot) / 65536)` 项 |
-| Group 2（缓存，1 段） | `1` | `kSecDocCache` `(2,0)` | `double` (8 B) | **`324` 个 `double`（`2,592` 字节）**：313 个高阶前缀缓存门控 + 11 个独立一阶缓存门控 |
+| Group 2（参数，1 段） | `0` | `kSecParameters` `(2,0)` | `double` (8 B) | **408 个门控（3,264 B）**：84 个归一化基座门控 + 313 个高阶前缀缓存门控 + 11 个独立一阶缓存门控 |
 
-**段的出现条件。** 第 0 组按需写入溢出表、语料高位和后缀链接高位，第 1 组只在有冷节点时出现。唯一可选段 `kSecDocCache` 的标签为 `0x80000200`，目录中该项的存在性应与 `flags` 的 bit 4 一致。段内只存门控参数；每篇文档的词频与后缀统计在查询时从空前缀开始累积。
+**段的出现条件。** 第 0 组按需写入溢出表、语料高位和后缀链接高位，第 1 组只在有冷节点时出现。第 2 组的 `kSecParameters`（`0x200`）必需且唯一，逐项保存 `cfg_.p`。前 84 项按 `(7, 4, 3)` 行优先排列，`base_params` 将第 `j` 项乘以 `1 + j % 3` 还原绝对折扣；`cache_params` 直接返回后 324 项的副本。篇内统计由查询从空前缀开始累积。
 
 ### 5.4 模型写入与加载校验
 
 1. **写入。** C++ 的 `write_sections_parallel` 在传入路径的同一目录创建临时文件，用 `ftruncate` 设置长度，再将数据切成 32 MiB 的块，由至多 16 个线程调用 `pwrite`。Linux 上按 128 MiB 窗口安排回写。写入和关闭成功后才用 `rename` 原子替换传入路径。Python 的 `save()` 在目标目录下的临时目录中调用 `ag_save`，再用 `Path.replace()` 原子替换最终目标。
-2. **默认加载。** `load_model_dispatch` 检查魔数 `ANYGRAM2`、`version == 1`、`reserved64[0] == kSchemaTag`、位宽、布局标志、维度与门控参数边界。`load_from_mmap` 检查段顺序、边界和数组长度，以及文档分隔位置、节点边区间、内联目标和后缀链接等。例如，非根节点必须满足 `len(link(v)) < len(v)`，从而排除后缀链接环。
-3. **`verify=True`。** 除上述检查外，要求校验和存在且吻合，并检查各行出边的顺序和取值、所有 `Pair2` 坐标及语料符号范围。`hash_model_parallel` 将头部之后的目录、数据及填充按 1 MiB 分块，带块号计算 `xxHash64`，再将块摘要与 `checksum` 清零的整个 832 B 头部（含 `reserved64[0]` 的 `kSchemaTag`）组合。结果存入头部偏移 768。校验适合排查文件损坏；文件来源仍需可信。
+2. **默认加载。** `load_model_dispatch` 校验文件头、模式标记、布局和维度。`load_from_mmap` 检查段顺序、偏移、对齐、元素宽度和数量，将参数段复制到 `cfg_.p`。第 `j` 项必须位于闭区间 `[eps, 1 - eps]`，其中 `eps = gated::coord_eps(j)`：基座为 `1e-4 / (1 + j % 3)`，缓存为 `1e-6`。加载器还检查文档分隔位置、节点边区间、内联目标和后缀链接等。例如，非根节点必须满足 `len(link(v)) < len(v)`，从而排除后缀链接环。
+3. **`verify=True`。** 除上述检查外，要求校验和存在且吻合，并检查各行出边的顺序和取值、所有 `Pair2` 坐标及语料符号范围。`hash_model_parallel` 将头部之后的目录、数据及填充按 1 MiB 分块，带块号计算 `xxHash64`，再将块摘要与 `checksum` 清零的整个 128 B 头部（含 `schema_tag` 的 `kSchemaTag`）组合。结果存入头部偏移 88。校验适合排查文件损坏；文件来源仍需可信。
 
 ### 5.5 文件大小计算与校验示例
 
 设 $`A(x)=64\lceil x/64\rceil`$，目录中有 $`n`$ 项，第 $`i`$ 段的元素宽度为 $`w_i`$、数量为 $`c_i`$。每段独立补齐，包括末段；空段占 0 B，可与下一段共用起点。于是
 
 $$
-\mathrm{bytes}=832+A(24n)+\sum_{i=1}^{n} A(w_i c_i).
+\mathrm{bytes}=128+A(24n)+\sum_{i=1}^{n} A(w_i c_i).
 $$
 
-下面只读取刚生成文件的头部和目录。以 `0x80000200`（`kSecDocCache`）为例，最高位为 1、组号为 2、组内编号为 0，因此最后一个输出应为 324 个缓存门控的 2,592 B。
+下面只读取刚生成文件的头部和目录。参数段 `0x200` 的组号为 2，组内编号为 0，长度应为 `408 × 8 = 3,264` B。
 
 ```python
 import struct
@@ -391,32 +382,32 @@ from any_gram import AnyGram
 def align64(n):
     return (n + 63) // 64 * 64
 
-EXPECTED_SCHEMA_TAG = (0x46343038 << 32) | 0x80000002 | (84 << 20) | (324 << 8)
+EXPECTED_SCHEMA_TAG = (0x46343038 << 32) | (84 << 16) | 324
 
 with TemporaryDirectory() as folder:
     path = Path(folder) / "example.agm"
     with AnyGram().fit([[0, 1, 2], [2, 0]], vocab_size=4) as lm:
-        lm.save(path, cache=True)
+        lm.save(path)
 
     with path.open("rb") as f:
-        header = f.read(832)
+        header = f.read(128)
         magic, version = struct.unpack_from("<8sH", header)
-        assert magic == b"ANYGRAM2" and version == 1
+        assert magic == b"ANYGRAM2" and version == 2
         vocab, = struct.unpack_from("<I", header, 20)
         tokens, docs = struct.unpack_from("<QQ", header, 32)
-        n, = struct.unpack_from("<Q", header, 776)
-        schema_tag, = struct.unpack_from("<Q", header, 784)
+        n, schema_tag = struct.unpack_from("<QQ", header, 96)
         assert schema_tag == EXPECTED_SCHEMA_TAG
         directory = f.read(24 * n)
 
-    pos = 832 + align64(24 * n)
+    pos = 128 + align64(24 * n)
     sizes = {}
     for tag, width, count, offset in struct.iter_unpack("<IIQQ", directory):
         assert offset == pos
         sizes[tag] = width * count
         pos += align64(sizes[tag])
     assert pos == path.stat().st_size
-    print(vocab, tokens, docs, sizes[0x80000200])  # 4 5 2 2592
+    assert sizes[0x200] == 408 * 8
+    print(vocab, tokens, docs, sizes[0x200])  # 4 5 2 3264
 ```
 
 ## 6. 运行环境与资源管理
@@ -443,7 +434,7 @@ with TemporaryDirectory() as folder:
 
 **C ABI。** `_core.cpp` 以 `AG_API` 导出 `extern "C"` 函数，其他符号通过 `-fvisibility=hidden` 隐藏。
 
-- **Python 绑定。** `ag_new` 与 `ag_load` 创建句柄，`ag_free` 释放句柄。`ag_bits`、`ag_next_probs`、`ag_generate` 和 `ag_delta_bits` 用布尔参数 `use_cache` 选择是否启用文档前缀缓存。`ag_save` 的 `save_cache` 为 `-1`、`0`、`1`，分别对应 Python 的 `None`、`False`、`True`。经 `checked()` 包装的函数捕获 `std::exception`，返回线程局部错误串，由 Python 的 `errcheck` 转为 `ValueError`。
+- **Python 绑定。** `ag_new` 与 `ag_load` 创建句柄，`ag_free` 释放句柄。`ag_bits`、`ag_next_probs`、`ag_generate` 和 `ag_delta_bits` 用布尔参数 `use_cache` 选择是否启用文档前缀缓存。`ag_save` 接受会话句柄和文件路径。经 `checked()` 包装的函数捕获 `std::exception`，返回线程局部错误串，由 Python 的 `errcheck` 转为 `ValueError`。
 - **BytePiece 原生训练器。** 训练器通过 `get_lib()` 取得共享库，调用 `ag_fit_trainer` 拟合模型，用 `ag_free` 释放句柄。BytePiece 1.0.1 通过 `ag_score_loo` 评测增长阶段的候选词表，通过 `ag_score_delete_words` 取得剪枝阶段的拆分收益和出现次数。两者均使用基座。对应的扩展接口 `ag_score_ex` 和 `ag_score_delete_words_ex` 另接受参数 `options`，取值为 `0`（基座）或 `1`（基座加文档前缀缓存）。拆分规则直接引用训练器传入的数组，出现次数取自根节点的词频表。剪枝收益为替换前减替换后，即 `left + right = -delta_bits`。
 
 ### 6.2 内存共享与并发控制
@@ -452,11 +443,11 @@ with TemporaryDirectory() as folder:
 - **同一进程。** `RLock` 串行化同一个 Python 实例上的原生调用，单个调用内部可以用线程池并行。在 `with` 块结束时或调用 `free()` 时释放句柄和它持有的映射；`weakref.finalize` 在对象回收时兜底。
 - **多个进程。** 建议各工作进程自行 `load()` 同一个文件，由操作系统共享只读文件页。每个进程的派生数组和查询工作区仍各占内存。`PoolHolder` 注册的 `pthread_atfork` 回调在子进程清空线程池指针和 `in_pool` 标记，供后续按需建池。若有线程正在操作模型，应先结束这些调用再创建子进程。
 
-## 7. 内存占用与文件体积实测
+## 7. 内存实测与文件体积核算
 
 [性能基准](benchmarks.md)中的 `96M`、`300M`、`900M` 按原文的近似字节数命名。三组词级模型共用大小为 **29,814** 的词表，均采用 32 位索引，语料以 Mode 2 编码，每个符号（含 `SEP`）占 2 B。
 
-### 7.1 核心数组与基座文件
+### 7.1 核心数组与模型文件
 
 从 `.agm` 文件头读取语料和状态计数。热节点数 `H` 等于热节点段的元素数减去一个哨兵。边表段末尾有 2 B 供非对齐读取，因此边数 `E` 等于该段字节数减 2 后除以 6。内联边已计入节点，根转移另有数组。
 
@@ -486,21 +477,21 @@ with TemporaryDirectory() as folder:
 | 根转移、篇界、一阶计数和概率 | `4(V + 1) + 4(D + 1) + 24V` | 0.98 | 1.45 | 2.47 |
 | **数组合计** | 按字节求和 | **298.88** | **897.37** | **2,758.61** |
 
-![900M 模型的核心数组占比、基座文件字节核算与段对齐](assets/storage_memory_layout.svg)
+![900M 模型的核心数组占比、模型文件字节核算与段对齐](assets/storage_memory_layout.svg)
 
-以 `900M` 为例，出边表占核心数组的 **44.1%**，即 `6 × 212,659,991 + 2 = 1,275,959,948` B。加载时从一阶计数重建 `p_emp`、`p1` 两张 `double[V]` 概率表，因此存盘时可从数组合计中扣除 `16V = 477,024` B。基座文件含 832 B 固定头、对齐后 256 B 的目录，9 个数据段另有 350 B 对齐填充。基座文件大小为 `2,892,607,810 − 477,024 + 832 + 256 + 350 = 2,892,132,224` B。
+以 `900M` 为例，出边表占核心数组的 **44.1%**，即 `6 × 212,659,991 + 2 = 1,275,959,948` B。加载时从一阶计数重建 `p_emp`、`p1` 两张 `double[V]` 概率表，因此存盘时从数组合计中扣除 `16V = 477,024` B。
 
-### 7.2 文档前缀缓存的存储开销
+### 7.2 文件体积核算
 
-设基座文件有 $`n`$ 个段。按[第 5.5 节](#55-文件大小计算与校验示例)的对齐规则，`save(path, cache=True)` 比 `save(path, cache=False)` 多写一个目录项和一个缓存段，文件增量为 $`A(24(n+1))-A(24n)+A(2592)`$ 字节。
+按[第 5.5 节](#55-文件大小计算与校验示例)的对齐规则，三组模型均含 128 B 固定头和 10 项目录（240 B 补齐到 256 B），首段从偏移 384 开始。第 10 段存放全部 408 个门控，恰占 51 个 64 B 块。`900M` 各段填充合计 350 B，文件大小为 `2,892,607,810 − 477,024 + 128 + 256 + 350 + 3,264 = 2,892,134,784` B。
 
-三组模型的目录均从 9 项（216 B）增至 10 项（240 B），对齐后均为 256 B，首段仍从偏移 1,088 开始。`kSecDocCache` 存放 324 个 `double`，共 2,592 B，末尾再补 32 B。因此每个文件都增加 **2,624 B**。下表列出实测文件大小，最后一列以训练 token 数 `N` 为分母。
+下表按实测数组长度计算文件大小，最后一列以训练 token 数 `N` 为分母。
 
-| 语料 | 基座文件（B） | 含缓存文件（B） | 增量（B） | 含缓存时每 token 字节数 |
-| :--- | ---: | ---: | ---: | ---: |
-| `96M` | 312,918,912 | 312,921,536 | 2,624 | 10.0557 |
-| `300M` | 940,483,776 | 940,486,400 | 2,624 | 9.8942 |
-| `900M` | 2,892,132,224 | 2,892,134,848 | 2,624 | 9.9828 |
+| 语料 | 各段填充（B） | 文件大小（B） | 每 token 字节数 |
+| :--- | ---: | ---: | ---: |
+| `96M` | 272 | 312,921,472 | 10.0557 |
+| `300M` | 314 | 940,486,336 | 9.8942 |
+| `900M` | 350 | 2,892,134,784 | 9.9828 |
 
 ### 7.3 位置索引与进程内存
 

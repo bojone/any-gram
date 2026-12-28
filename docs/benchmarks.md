@@ -46,27 +46,23 @@ $$
 
 每个训练集用一个新进程，输入为预先分词的连续 `uint32` 数组 `(flat, lengths)`。构造模型后只计一次 `fit()`：构建索引，在一次留一扫描中校准 84 个基座参数和 324 个缓存参数。两种预测设置、全部阶数共用这次拟合。`VmHWM` 是拟合结束时的进程峰值，包含输入和工作区；RSS 是随后释放输入数组时读取的进程驻留内存。拟合与打分计时固定使用 16 个 CPU。
 
-| 训练集 | `fit()` (s) | VmHWM (MiB) | RSS (MiB) | 基座文件 (MiB) | 默认文件 (MiB) |
-| :--- | ---: | ---: | ---: | ---: | ---: |
-| 96M | 1.753 | 735 | 441 | 298.423 | 298.425 |
-| 300M | 5.979 | 2,134 | 975 | 896.915 | 896.918 |
-| 900M | 19.492 | 6,536 | 2,807 | 2,758.152 | 2,758.155 |
-| byte96M | 10.199 | 2,157 | 830 | 781.508 | 781.511 |
+| 训练集 | `fit()` (s) | VmHWM (MiB) | RSS (MiB) | 模型文件 (MiB) |
+| :--- | ---: | ---: | ---: | ---: |
+| 96M | 1.753 | 735 | 441 | 298.425 |
+| 300M | 5.979 | 2,134 | 975 | 896.918 |
+| 900M | 19.492 | 6,536 | 2,807 | 2,758.155 |
+| byte96M | 10.199 | 2,157 | 830 | ≈781.51 |
 
-`save(path, cache=False)` 仅写基座，`save(path)` 在拟合后默认连同缓存门控一起保存。文件体积差来自 324 个 `float64`、区段表与对齐。若需要缓存，建议使用默认文件，省去加载基座文件后首次启用缓存时的校准。见[使用指南](guide.md)。
+`save(path)` 将语料、索引和全部 408 个门控写入同一文件。词级模型的大小按[实测数组长度与文件布局](implementation.md#72-文件体积核算)计算。`byte96M` 取历史完整模型的近似大小。下表保留含全部参数的模型在原基准中的存取计时，供估算 I/O 开销。
 
-| 训练集 | 保存方式 | `save()` (s) | `load()` (ms) | `load(verify=True)` (ms) |
-| :--- | :--- | ---: | ---: | ---: |
-| 96M | `cache=False` | 0.190 | 8.5 | 18.7 |
-| 96M | 默认 | 0.211 | 6.2 | 20.2 |
-| 300M | `cache=False` | 0.491 | 19.0 | 55.4 |
-| 300M | 默认 | 0.482 | 23.6 | 52.7 |
-| 900M | `cache=False` | 1.419 | 61.3 | 163.5 |
-| 900M | 默认 | 1.406 | 61.5 | 170.2 |
-| byte96M | `cache=False` | 0.942 | 27.8 | 68.4 |
-| byte96M | 默认 | 0.478 | 33.5 | 75.5 |
+| 训练集 | `save()` (s) | `load()` (ms) | `load(verify=True)` (ms) |
+| :--- | ---: | ---: | ---: |
+| 96M | 0.211 | 6.2 | 20.2 |
+| 300M | 0.482 | 23.6 | 52.7 |
+| 900M | 1.406 | 61.5 | 170.2 |
+| byte96M | 0.478 | 33.5 | 75.5 |
 
-每种文件各保存一次，在同一进程中分别按默认方式和 `verify=True` 加载三次，取中位数。计时到 `load()` 返回，文件页可能已在操作系统缓存中。默认加载会映射文件并检查结构；校验加载还会扫描文件核对校验和。重载后分别用基座文件测 Base、默认文件测 Base + Cache，核对无穷阶留出集 BPB 与存盘前一致。
+每个模型保存一次，在同一进程中分别按默认方式和 `verify=True` 加载三次，取中位数。计时到 `load()` 返回，文件页可能已在操作系统缓存中。默认加载会映射文件并检查结构和参数范围；校验加载还会扫描文件核对校验和。原基准对表中模型核对了重载前后启用缓存时的无穷阶留出集 BPB。
 
 ## 3. 留出集打分
 
@@ -143,7 +139,7 @@ $$
 
 对训练集中出现过的每个多字节 token，排除该 token 本身，在其余词表中用动态规划寻找 BytePiece 分数之和最高的分解。每种源词取一条保持原文字节不变的规则。`K` 为规则数，300M 另从按源 ID 排列的全量规则中用 `np.random.default_rng(42)` 无放回抽取 60 条。
 
-每个批次、每种设置在新进程中加载默认文件。只计一次 `delta_bits(rules, order='inf', loo=1, exact=False, cache=...)` 的时间；内存列是截至调用结束的进程峰值 `VmHWM`。各条规则分别作用于同一份原语料。
+每个批次、每种设置在新进程中加载模型文件。只计一次 `delta_bits(rules, order='inf', loo=1, exact=False, cache=...)` 的时间；内存列是截至调用结束的进程峰值 `VmHWM`。各条规则分别作用于同一份原语料。
 
 | 训练集 | K | Base (s) | + Cache (s) | Base (MiB) | + Cache (MiB) |
 | :--- | ---: | ---: | ---: | ---: | ---: |
@@ -193,7 +189,7 @@ $$
 
 ## 6. 单线程预测与生成
 
-用 `n_threads=1` 加载默认文件，取各自训练集第一篇的前 32 个 token 作为 Python 列表。两种设置各预热一次 `ntp()` 和 `gen()`，再分别测五轮，报告中位数。
+用 `n_threads=1` 加载模型文件，取各自训练集第一篇的前 32 个 token 作为 Python 列表。两种设置各预热一次 `ntp()` 和 `gen()`，再分别测五轮，报告中位数。
 
 - `ntp()` 每次返回完整词表的概率。每轮调用 200 次，取平均每次调用耗时（μs，越低越好）。
 - `gen()` 在一次调用内复用前缀状态。每轮调用 10 次，`max_tokens=128, temperature=1.0`，种子 0 至 9。每轮新生成 1,280 个 token，除以该轮耗时得到吞吐量（tok/s，越高越好）。
@@ -250,40 +246,39 @@ def inference(lm, prefix, cache):
 def bench(train, test, n_bytes, vocab, rules, prefix, threads=2):
     orders = [1, 2, 3, 4, 5, 6, 8, 16, 'inf']
     with TemporaryDirectory() as folder:
-        base, full = Path(folder) / 'base.agm', Path(folder) / 'full.agm'
+        path = Path(folder) / 'model.agm'
         expected = {}
         with AnyGram(n_threads=threads) as lm:
             t = perf_counter()
             lm.fit(train, vocab_size=vocab)
             print('fit (s):', perf_counter() - t)
-            for path, mode in ((base, False), (full, None)):
-                t = perf_counter()
-                lm.save(path, cache=mode)
-                print(path.name, 'save (s), file (B):', perf_counter() - t, path.stat().st_size)
+            t = perf_counter()
+            lm.save(path)
+            print(path.name, 'save (s), file (B):', perf_counter() - t, path.stat().st_size)
             for cache in (False, True):
                 curve = lm.bpb(test, n_bytes, order=orders, cache=cache)
                 expected[cache] = curve[-1]
                 print(cache, 'BPB:', curve.round(6))
 
-        for path, cache in ((base, False), (full, True)):
-            for verify in (False, True):
-                times = []
-                for _ in range(3):
-                    t = perf_counter()
-                    with AnyGram.load(path, n_threads=threads, verify=verify) as lm:
-                        times.append((perf_counter() - t) * 1000)
-                print(path.name, 'verify:', verify, 'load (ms):', median(times))
-            with AnyGram.load(path, n_threads=threads) as lm:
+        for verify in (False, True):
+            times = []
+            for _ in range(3):
+                t = perf_counter()
+                with AnyGram.load(path, n_threads=threads, verify=verify) as lm:
+                    times.append((perf_counter() - t) * 1000)
+            print(path.name, 'verify:', verify, 'load (ms):', median(times))
+        with AnyGram.load(path, n_threads=threads) as lm:
+            for cache in (False, True):
                 actual = lm.bpb(test, n_bytes, cache=cache)
                 np.testing.assert_allclose(actual, expected[cache], rtol=1e-10)
 
         for cache in (False, True):
-            with AnyGram.load(full, n_threads=threads) as lm:
+            with AnyGram.load(path, n_threads=threads) as lm:
                 t = perf_counter()
                 deltas = lm.delta_bits(rules, loo=1, cache=cache)
                 print(cache, 'delta_bits (s), rules:', perf_counter() - t, len(deltas))
 
-        with AnyGram.load(full, n_threads=1) as lm:
+        with AnyGram.load(path, n_threads=1) as lm:
             for cache in (False, True):
                 print(cache, 'ntp (us), gen (tok/s):', inference(lm, prefix, cache))
 
@@ -292,7 +287,7 @@ train = [[3, 2, 0, 1] * 8, [0, 1, 2, 3], [3, 2, 3]]
 bench(train, [[3, 2, 3, 0]], 6, 4, [([3], [0, 1])], train[0])
 ```
 
-示例在同一进程中演示各项调用。`train` 和 `test` 可传[文档列表或连续的 `uint32` 数组对](guide.md)，`n_bytes` 为留出原文的字节数。复测表中耗时时，先编译共享库，批量任务用 16 线程，按各节规定的次数单独计时。§4.1 每个批次和设置都用新进程加载默认文件；直接在 `fit()` 后测量可能复用[只在内存中保留的位置索引](implementation.md#73-位置索引与进程内存)。
+示例在同一进程中演示各项调用。`train` 和 `test` 可传[文档列表或连续的 `uint32` 数组对](guide.md)，`n_bytes` 为留出原文的字节数。复测表中耗时时，先编译共享库，批量任务用 16 线程，按各节规定的次数单独计时。§4.1 每个批次和设置都用新进程加载模型文件；直接在 `fit()` 后测量可能复用[只在内存中保留的位置索引](implementation.md#73-位置索引与进程内存)。
 
 ### 7.2 从 CSV 复算误差
 

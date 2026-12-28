@@ -73,7 +73,7 @@ def _read_v1(path):
     return _documents(stream, vocab), vocab
 
 
-def convert(source, target, n_threads=32, cache=None):
+def convert(source, target, n_threads=32):
     target = Path(target)
     if os.path.lexists(target):
         raise FileExistsError(f'refusing to overwrite {target}')
@@ -83,7 +83,7 @@ def convert(source, target, n_threads=32, cache=None):
         target.parent.mkdir(parents=True, exist_ok=True)
         with tempfile.TemporaryDirectory(dir=target.parent) as folder:
             tmp = Path(folder) / 'model.agm'
-            lm.save(tmp, cache=cache)
+            lm.save(tmp)
             os.link(tmp, target)
 
 
@@ -92,14 +92,8 @@ if __name__ == '__main__':
     parser.add_argument('source', help='input ANYGRAM1 file')
     parser.add_argument('target', help='new ANYGRAM2 file')
     parser.add_argument('--threads', type=int, default=32)
-    parser.add_argument('--no-cache', action='store_true', help='omit the prefix-cache section on disk')
     args = parser.parse_args()
     try:
-        convert(
-            args.source,
-            args.target,
-            n_threads=args.threads,
-            cache=False if args.no_cache else None,
-        )
+        convert(args.source, args.target, n_threads=args.threads)
     except (OSError, ValueError, RuntimeError) as exc:
         parser.error(str(exc))

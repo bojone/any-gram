@@ -96,5 +96,5 @@
     <text x="976" text-anchor="end">1.684</text>
   </g>
   <text x="24" y="354" class="small">Lower BPB is better. All bars use the same scale: 0 to 2.2 bits per byte.</text>
-  <text x="24" y="376" class="small">The two base orders share one file. Saving the cache parameters adds 2,688 bytes in this example.</text>
+  <text x="24" y="376" class="small">All three any-gram queries share one file with the training corpus, index and 408 calibrated gates.</text>
 </svg>

@@ -902,9 +902,9 @@ The examples in §§2, 5, and 6 reconstruct predictions for the base model, docu
 | Invariance to document order | `test_document_order_invariance` compares three permutations with the original order. The maximum absolute errors for the 84 base discounts, 324 cache gates, and held-out total bits must be less than $`10^{-13}`$, $`10^{-12}`$, and $`10^{-10}`$, respectively. |
 | Tiny LOO probabilities | `test_tiny_loo_miss_keeps_base_and_cache_credit` checks that base and cache backoff gates both receive positive attributions after many misses. |
 | Full implicit span | `test_implicit_tail_full_length_and_geometric_credit` checks geometric-tail attributions, the `ntp` probability ratio, and the token cost difference for a 128-token context. |
-| One-pass calibration and cache reconstruction | `test_joint_training_and_optional_cache` uses `save(path, cache=False)` to write an `ANYGRAM2` file without the cache parameter section. It checks that `train_bits()` agrees with leave-one-out scoring when cache parameters are rebuilt on demand after loading. |
+| One-pass calibration and persistence | `test_joint_training_and_save_after_replace` checks `train_bits()` against leave-one-out scoring after loading and compares a model saved immediately after `replace()` with a fresh fit on the edited corpus. |
 | Independent `order=1` cache gates and fast perturbation | `test_order1_independent_cache_and_fast_perturb` verifies the 11 independent `order=1` cache gates and their analytical perturbation path. |
-| Consistency of leave-one-out scores | `test_cache_section_and_recalibration` compares `train_bits()`, `bits(docs, loo=1)`, and the sum of per-token costs with caching on and off. It also checks parameters and scores across a save/load cycle. |
+| Consistency of leave-one-out scores | `test_parameter_section_and_recalibration` compares `train_bits()`, `bits(docs, loo=1)`, and the sum of per-token costs with caching on and off. It also checks parameters and scores across a save/load cycle. |
 
 These checks compare different paths through the same model. Editing the corpus and recalibrating introduces a different comparison; see [Perturbation](perturbation_en.md) and [Testing](../tests/README_en.md).
 

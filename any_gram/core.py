@@ -347,20 +347,15 @@ class AnyGram:
                 self._tokens += hits.value * (len(b) - len(a))
             return int(hits.value)
 
-    def save(self, path, cache=None):
-        """Atomically save the index, training corpus and gates in ANYGRAM2 format.
-
-        ``cache=None`` writes cache parameters if available. ``True`` computes them
-        if necessary, and ``False`` omits the cache section.
-        """
-        cache_mode = -1 if cache is None else int(_bool_flag(cache, 'cache'))
+    def save(self, path):
+        """Atomically save the index, training corpus and all 408 calibrated gates in ANYGRAM2 format."""
         with self._lock:
             self._require_model()
             dst = Path(path)
             dst.parent.mkdir(parents=True, exist_ok=True)
             with tempfile.TemporaryDirectory(dir=dst.parent) as folder:
                 tmp = Path(folder) / 'model.agm'
-                self._lib.ag_save(self._handle, os.fsencode(tmp), cache_mode)
+                self._lib.ag_save(self._handle, os.fsencode(tmp))
                 tmp.replace(dst)
 
     @classmethod
@@ -521,8 +516,9 @@ class AnyGram:
         """Independent bit delta (``after - before``) per rule; negative means fewer bits.
 
         ``exact=False`` uses frozen-gate analytical perturbation for eligible batches
-        (unbounded-order Turbo, order-2 BigramDelta, order-1 UnigramCache) and falls
-        back to frozen-gate/refit scoring for unsupported batches. ``exact=True``
+        (unbounded-order Turbo, order-2 BigramDelta, order-1 UnigramCache). Turbo
+        recounts flagged splits at fixed gates when row contributions overlap.
+        Unsupported batches can use fixed-gate scoring or a refit. ``exact=True``
         runs full per-rule joint recalibration from the universal seed.
         At order one without caching, both modes use the exact count formula.
         Each side scores its own training corpus, so every ``loo`` in [0, 1]

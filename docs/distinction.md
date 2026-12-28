@@ -114,8 +114,8 @@ print(f'P(Y | AB) = {10**logp:.6f}, bits = {-logp / log10(2):.6f}')
 ![900 MB · 100k：KenLM 两种六阶布局与 any-gram 六阶、无穷阶及开启缓存时的中文、英文、代码 BPB 和单文件大小](assets/engine_comparison.svg)
 
 - **缓存的收益因领域而异。** `900 MB · 100k` 这组开启缓存后，无穷阶代码 BPB 从 1.2945 降至 0.7515，降幅 41.94%。同组中文和英文分别下降约 17% 和 13%。
-- **词表影响体积。** `900 MB · 100k` 的 any-gram 基座文件为 1.684 GB，小于 KenLM `trie-q8` 的 2.362 GB。改用 16k 词表，训练词流从 1.67 亿增长到 2.39 亿个 token，基座文件为 2.397 GB，超过 `trie-q8` 的 2.148 GB。这里 1 GB 为十亿字节。
-- **存盘与查询。** 六阶和无穷阶基座共用 `save(path, cache=False)` 写出的文件。六组中，`save(path, cache=True)` 多占 2,624 或 2,688 字节，含 324 个 `float64` 缓存参数和文件布局开销。运行时的篇内统计随文档重置。
+- **词表影响体积。** `900 MB · 100k` 的 any-gram 模型文件为 1.684 GB，小于 KenLM `trie-q8` 的 2.362 GB。改用 16k 词表，训练词流从 1.67 亿增长到 2.39 亿个 token，模型文件为 2.397 GB，超过 `trie-q8` 的 2.148 GB。这里 1 GB 为十亿字节。
+- **存盘与查询。** `save(path)` 保存训练语料、后缀索引和全部 408 个门控。六阶基座、无穷阶基座和无穷阶加前缀缓存共用同一份文件。篇内统计随文档重置。
 
 ### 4.3 数据与复算
 
@@ -127,7 +127,7 @@ print(f'P(Y | AB) = {10**logp:.6f}, bits = {-logp / log10(2):.6f}')
 - **any-gram 0.2.0**：每行拟合一次，用 `bits(..., loo=-1)` 从空前缀开始打分。仅末个分数列设置 `cache=True`。
 - **计分范围**：两边都只累计原文 token 的代价，篇末不额外预测 `</s>`。各组有 12 至 54 个留出位置使用了训练中未见的 ID（`unseen_positions`）。KenLM 将这些 ID 映射到 `<unk>`，any-gram 按声明词表中的 ID 分别平滑。
 
-[实测数据 CSV](assets/engine_comparison.csv) 含 30 行，每行对应一种语料规模、词表、引擎、布局和阶数。`file_bytes` 是单个模型的文件大小。各域的 `*_bits` 为总预测比特数，`*_bytes` 为分词前 UTF-8 字节数。在项目根目录运行以下代码，可按原文字节数加权复算全表：
+[数据 CSV](assets/engine_comparison.csv) 含 30 行。`layout` 表示 KenLM 的文件布局或 any-gram 的查询模式。`file_bytes` 为 KenLM 实测文件大小或按[文件布局](implementation.md#5-模型文件格式)核算的 any-gram 文件大小，同一训练集和词表下三种查询共用该值。各域的 `*_bits` 为实测总预测比特数，`*_bytes` 为分词前 UTF-8 字节数。在项目根目录运行以下代码，可按原文字节数加权复算全表：
 
 ```python
 import csv
