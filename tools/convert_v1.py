@@ -1,8 +1,10 @@
 """Rebuild an ANYGRAM2 model from the token stream stored in an ANYGRAM1 file."""
 
 import argparse
+import os
 import struct
 import sys
+import tempfile
 from pathlib import Path
 
 import numpy as np
@@ -72,11 +74,17 @@ def _read_v1(path):
 
 
 def convert(source, target, n_threads=32, cache=None):
-    if Path(target).exists():
+    target = Path(target)
+    if os.path.lexists(target):
         raise FileExistsError(f'refusing to overwrite {target}')
     docs, vocab = _read_v1(source)
     with AnyGram(n_threads=n_threads) as lm:
-        lm.fit(docs, vocab_size=vocab).save(target, cache=cache)
+        lm.fit(docs, vocab_size=vocab)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=target.parent) as folder:
+            tmp = Path(folder) / 'model.agm'
+            lm.save(tmp, cache=cache)
+            os.link(tmp, target)
 
 
 if __name__ == '__main__':

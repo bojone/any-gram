@@ -45,7 +45,7 @@
   </style>
   <rect x="1" y="1" width="958" height="432" rx="14" class="frame"/>
   <text x="24" y="36" font-size="20" text-anchor="start" font-weight="700" class="ink">84 个折扣与冻结参数的局部误差</text>
-  <text x="936" y="35" font-size="15" text-anchor="end" font-weight="700" class="vi mono">LOO-MLE</text>
+  <text x="936" y="35" font-size="15" text-anchor="end" font-weight="700" class="vi">带先验 LOO 单步</text>
   <path d="M24 53H936" class="line" stroke-width="1"/>
   <rect x="22" y="68" width="450" height="347" rx="12" class="panel"/>
   <rect x="488" y="68" width="450" height="347" rx="12" class="panel"/>

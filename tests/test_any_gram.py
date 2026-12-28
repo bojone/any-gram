@@ -8,6 +8,7 @@ from array import array
 from concurrent.futures import ThreadPoolExecutor
 import copy
 from collections import Counter
+from contextlib import contextmanager
 import ctypes as c
 import errno
 import importlib.util
@@ -16,9 +17,10 @@ import math
 import multiprocessing as mp
 import os
 from pathlib import Path
-import shutil
+import re
 import stat
 import struct
+import subprocess
 import sys
 import tempfile
 import threading
@@ -79,6 +81,31 @@ def _patterned_docs(seed=151, n_docs=90):
     return docs
 
 
+def _sections(raw):
+    count, = struct.unpack_from('<Q', raw, 776)
+    return list(struct.iter_unpack('<IIQQ', raw[832:832 + count * 24]))
+
+
+@contextmanager
+def _fixed_gates(model, docs):
+    def cache_slice(raw):
+        _, width, count, start = next(s for s in _sections(raw) if s[0] == 0x80000200)
+        return slice(start, start + width * count)
+
+    with tempfile.TemporaryDirectory() as td:
+        path = Path(td) / 'model.agm'
+        model.save(path, cache=True)
+        src = path.read_bytes()
+        with AnyGram().fit(docs, model.vocab_size) as rebuilt:
+            rebuilt.save(path)
+        dst = bytearray(path.read_bytes())
+        dst[96:768] = src[96:768]
+        dst[cache_slice(dst)] = src[cache_slice(src)]
+        path.write_bytes(dst)
+        with AnyGram.load(path) as fixed:
+            yield fixed
+
+
 def _shuffle_docs(docs, seed):
     rng = np.random.default_rng(seed)
     return [docs[i] for i in rng.permutation(len(docs))]
@@ -98,15 +125,9 @@ def _fork_worker(q):
 
 
 class TestCoreAPI(unittest.TestCase):
-    def test_version_api_surface_and_diagnostics(self):
+    def test_version_and_model_properties(self):
         self.assertEqual(any_gram.__version__, '0.2.0')
-        legacy_methods = (
-            'score', 'scores', 'train_score', 'replace_gains', 'next_probs', 'generate',
-            'fit_cache', 'discounts', 'info', 'mem_stats',
-        )
-        for legacy in legacy_methods:
-            self.assertFalse(hasattr(AnyGram, legacy), msg=f'legacy attr present: {legacy}')
-
+        self.assertEqual(set(any_gram.__all__), {'AnyGram', 'MAX_VOCAB', '__version__'})
         docs = _sample_docs(seed=5, n_docs=20, vocab=32)
         with AnyGram(2).fit(docs, vocab_size=32) as m:
             self.assertEqual(m.vocab_size, 32)
@@ -119,7 +140,7 @@ class TestCoreAPI(unittest.TestCase):
             with self.assertRaises(AttributeError):
                 m.total_tokens = 99
 
-    def test_cache_signatures_and_defaults(self):
+    def test_public_api_signatures(self):
         methods = {
             'bits': 'docs order loo cache token_wise',
             'train_bits': 'order loo cache',
@@ -132,6 +153,10 @@ class TestCoreAPI(unittest.TestCase):
             'gen': 'prefix max_tokens order temperature eos_token seed cache',
             'save': 'path cache',
         }
+        public = {name for name in vars(AnyGram) if not name.startswith('_')}
+        self.assertEqual(public, set(methods) | {
+            'fit', 'replace', 'load', 'free', 'vocab_size', 'total_tokens', 'base_params', 'cache_params',
+        })
         for name, arguments in methods.items():
             with self.subTest(method=name):
                 params = inspect.signature(getattr(AnyGram, name)).parameters
@@ -231,12 +256,55 @@ class TestCoreAPI(unittest.TestCase):
             self.assertEqual(h2, 2)
             self.assertEqual(mr.vocab_size, 8)
             self.assertEqual(mr.total_tokens, 11)
+            self.assertEqual(mr.replace([3], [11]), 0)
+            self.assertEqual(mr.replace([5, 2], [11]), 0)
+            self.assertEqual(mr.replace([6, 7], [7, 6]), 2)
             h3 = mr.replace([6], [6])
             self.assertEqual(h3, 2)
             self.assertEqual(mr.vocab_size, 8)
             self.assertEqual(mr.total_tokens, 11)
             b = mr.train_bits(order='inf', loo=1)
             self.assertTrue(math.isfinite(b) and b > 0.0)
+            with AnyGram().fit([[7, 6, 5, 7, 6, 5], docs[1]], 8) as ref:
+                self.assertAlmostEqual(b, ref.train_bits(), places=10)
+
+    def test_matrix_inputs_and_alignment(self):
+        x = np.arange(24, dtype=np.int32).reshape(6, 4)
+        unaligned = np.ndarray(x.shape, dtype=np.uint32, buffer=bytearray(x.nbytes + 1), offset=1)
+        unaligned[:] = x
+        for docs in (x, x.view(np.uint32), x.T, x[:, ::-1], x.astype('>i4'), unaligned, x[:, :0]):
+            flat, lens = _pack(docs)
+            self.assertTrue(flat.flags.aligned and flat.flags.c_contiguous)
+            np.testing.assert_array_equal(flat, docs.ravel())
+            np.testing.assert_array_equal(lens, np.full(len(docs), docs.shape[1]))
+            if docs.size and docs.flags.c_contiguous and docs.dtype.isnative:
+                self.assertEqual(np.shares_memory(flat, docs), docs.flags.aligned)
+            with AnyGram().fit(docs, 24) as model:
+                self.assertEqual(model.bits(docs.tolist()), model.bits(docs))
+        with self.assertRaises(ValueError):
+            _pack(np.array([[0, -1]], dtype=np.int32))
+
+    def test_validation_before_consuming_inputs(self):
+        with AnyGram().fit([[0, 1, 2]]) as model:
+            rows = iter([[0, 1]])
+            for fn in (model.bits, model.ppl, lambda docs, **kw: model.bpb(docs, 2, **kw)):
+                for opts in (dict(loo=False), dict(cache=1), dict(order=iter([2, 0]))):
+                    with self.assertRaises(ValueError):
+                        fn(rows, **opts)
+            self.assertEqual(next(rows), [0, 1])
+            rules = iter([([0], [1])])
+            with self.assertRaises(ValueError):
+                model.delta_bpb(rules, 3, exact=0)
+            self.assertEqual(next(rules), ([0], [1]))
+            for key, value in (('order', np.timedelta64(1, 'ns')), ('seed', np.timedelta64(1, 'ns')),
+                               ('temperature', np.complex64(1 + 2j))):
+                with self.assertRaises(ValueError):
+                    model.gen(**{key: value})
+            for ids in ([1, False], [np.bool_(False), 1]):
+                with self.assertRaises(ValueError):
+                    model.bits([ids])
+                with self.assertRaises(ValueError):
+                    model.delta_bits([([0], ids)])
 
     def test_pack_snapshots_reused_arrays(self):
         def docs(dtype):
@@ -367,17 +435,10 @@ class TestScoring(unittest.TestCase):
         train = [[0, 1, 2, 1, 3], [0, 4, 2, 5], [7, 6, 0]]
         for wide in ('0', '1'):
             with mock.patch.dict(os.environ, ANY_GRAM_FORCE_64=wide), tempfile.TemporaryDirectory() as td:
-                full, fold = Path(td) / 'full.agm', Path(td) / 'fold.agm'
-                with AnyGram().fit(train, 10) as lm, AnyGram().fit(train[1:], 10) as other:
+                full = Path(td) / 'full.agm'
+                with AnyGram().fit(train, 10) as lm:
                     lm.save(full)
-                    other.save(fold)
-                src, dst = full.read_bytes(), bytearray(fold.read_bytes())
-                dst[96:768] = src[96:768]
-                a = TestPersistence.assert_cache_section(self, src, True)
-                b = TestPersistence.assert_cache_section(self, dst, True)
-                dst[b:b + 2592] = src[a:a + 2592]
-                fold.write_bytes(dst)
-                with AnyGram.load(full, 2, verify=True) as lm, AnyGram.load(fold) as other:
+                with AnyGram.load(full, 2, verify=True) as lm, _fixed_gates(lm, train[1:]) as other:
                     for order in (1, 2, 3, 'inf'):
                         for cache in (False, True):
                             opts = dict(order=order, cache=cache, token_wise=True)
@@ -389,6 +450,18 @@ class TestScoring(unittest.TestCase):
                                     exclude = i == 0 or (i in (1, 2) and t <= 0.75)
                                     np.testing.assert_allclose(row, (removed if exclude else base)[i],
                                                                rtol=0, atol=1e-12)
+
+    def test_high_branching_and_shared_source_excerpts(self):
+        doc = [w for k in range(1, 81) for w in (0, k)]
+        train = [doc, [0, 4, 0, 4, 0], [], [1, 0, 2, 0, 1]]
+        queries = [doc[i:i + 19] for i in range(6, 24)]
+        with AnyGram().fit(train) as model, _fixed_gates(model, train[1:]) as fold:
+            for order in (1, 2, 3, 'inf'):
+                for cache in (False, True):
+                    opts = dict(order=order, cache=cache, token_wise=True)
+                    got = model.bits(queries, loo=1, **opts)
+                    expected = fold.bits(queries, **opts)
+                    np.testing.assert_allclose(got, expected, rtol=0, atol=1e-12)
 
     def test_bits_train_bits_bpb_ppl_and_multi_order(self):
         docs = _sample_docs(seed=11, n_docs=30, vocab=48)
@@ -430,7 +503,7 @@ class TestScoring(unittest.TestCase):
                 boundary = [5, 6, 64, 'inf', 6]
                 expected = [m.bits(short, order=k, **opts) for k in boundary]
                 with mock.patch.object(m._lib, 'ag_bits', wraps=m._lib.ag_bits) as score:
-                    np.testing.assert_array_equal(m.bits(short, order=boundary, **opts), expected)
+                    np.testing.assert_array_equal(m.bits(short, order=iter(boundary), **opts), expected)
                     self.assertEqual(score.call_count, 2)
                 longest = max(map(len, docs))
                 high = [longest, longest + 1, longest + 2, 'inf']
@@ -555,8 +628,8 @@ class TestScoring(unittest.TestCase):
         docs = _sample_docs(seed=31, n_docs=60, vocab=V, min_len=25, max_len=70)
         ev = _sample_docs(seed=99, n_docs=10, vocab=V, min_len=20, max_len=50)
         with AnyGram(n_threads=4).fit(docs, vocab_size=V) as m0:
-            d0 = m0.base_params.copy()
-            c0 = m0.cache_params.copy()
+            d0 = m0.base_params
+            c0 = m0.cache_params
             ref = {
                 cache: m0.bits(ev, order='inf', loo=-1, cache=cache)
                 for cache in (False, True)
@@ -573,6 +646,20 @@ class TestScoring(unittest.TestCase):
 
 
 class TestPerturbation(unittest.TestCase):
+    def test_bigram_delta_matches_fixed_gate_rebuild(self):
+        docs = [[0, 1, 0, 1], [], [0, 1, 3], [2, 1], [0, 3], [1, 2, 2, 2]]
+        rules = [([0, 1], [2]), ([2], [0, 1]), ([2, 2], [1, 3, 0]), ([0], [3])]
+        with AnyGram(2).fit(docs, 4) as lm:
+            for loo in (-1, 1):
+                for cache in (False, True):
+                    opts = dict(order=2, loo=loo, cache=cache)
+                    before = lm.train_bits(**opts)
+                    deltas = lm.delta_bits(rules, **opts)
+                    for (old, new), delta in zip(rules, deltas):
+                        edited = [list(bytes(doc).replace(bytes(old), bytes(new))) for doc in docs]
+                        with self.subTest(old=old, new=new, **opts), _fixed_gates(lm, edited) as rebuilt:
+                            self.assertAlmostEqual(delta, rebuilt.train_bits(**opts) - before, delta=1e-10)
+
     def test_order1_closed_form_analytical_exactness(self):
         # With 1/10000 added per type, counts 0, 1, 2 have weights 1, 10001, 20001.
         expected = -math.log2(20001 * 20003 / 9)
@@ -709,10 +796,10 @@ class TestPerturbation(unittest.TestCase):
             with self.assertRaises(ValueError):
                 m.delta_bits(rules[:2], exact=1)
 
-            cp_before = m.cache_params.copy()
+            cp_before = m.cache_params
             hits = m.replace([20], [1, 2])
             self.assertGreater(hits, 0)
-            cp_after = m.cache_params.copy()
+            cp_after = m.cache_params
             self.assertTrue(np.all(np.isfinite(cp_after)))
             self.assertFalse(np.allclose(cp_before, cp_after))
             for cache in (False, True):
@@ -1264,10 +1351,9 @@ class TestPersistence(unittest.TestCase):
         self.assertEqual(struct.unpack_from('<H', raw, 8)[0], 1)
         self.assertEqual(raw[15] & 0x80, 0)
         self.assertEqual(bool(raw[15] & 0x10), present)
-        count, schema = struct.unpack_from('<QQ', raw, 776)
+        schema, = struct.unpack_from('<Q', raw, 784)
         self.assertEqual((schema >> 32).to_bytes(4, 'big'), b'F408')
-        sections = [struct.unpack_from('<IIQQ', raw, 832 + i * 24) for i in range(count)]
-        optional = [s for s in sections if s[0] >> 31]
+        optional = [s for s in _sections(raw) if s[0] >> 31]
         self.assertEqual([s[:3] for s in optional], [(0x80000200, 8, 324)] if present else [])
         if present:
             return optional[0][3]
@@ -1329,8 +1415,7 @@ class TestPersistence(unittest.TestCase):
             # Repack 20:28 as 17:31 without constructing a 2**28-position corpus.
             raw[14] = 8
             offsets = []
-            for i in range(struct.unpack_from('<Q', raw, 776)[0]):
-                tag, width, size, start = struct.unpack_from('<IIQQ', raw, 832 + i * 24)
+            for tag, width, size, start in _sections(raw):
                 if tag == 1:
                     offsets.extend(range(start, start + size - 2, 6))
                 elif raw[11] == 4 and tag in (0, 256):
@@ -1385,6 +1470,9 @@ class TestPersistence(unittest.TestCase):
             with AnyGram.load(path, verify=True) as m:
                 check_saved(m, False)
                 self.assertTrue(np.isfinite(m.train_bits()))
+                np.testing.assert_array_equal(m.ntp([], cache=True), m.ntp())
+                self.assertEqual(m.gen([], max_tokens=1, seed=5, cache=True), m.gen([], max_tokens=1, seed=5))
+                self.assertEqual(m.bits(first, cache=True), m.bits(first))
                 check_saved(m, False)
                 for order in (6, 7):
                     self.assertAlmostEqual(m.train_bits(order=order, cache=True),
@@ -1397,12 +1485,12 @@ class TestPersistence(unittest.TestCase):
                 m.train_bits(cache=True)
                 check_saved(m)
 
-    def test_save_load_roundtrip_and_no_compact_kwarg(self):
+    def test_save_load_roundtrip(self):
         V = 48
         docs = _sample_docs(seed=41, n_docs=40, vocab=V, min_len=20, max_len=60)
         ev = _sample_docs(seed=42, n_docs=8, vocab=V, min_len=20, max_len=50)
         with AnyGram(n_threads=4).fit(docs, vocab_size=V) as m:
-            cp = m.cache_params.copy()
+            cp = m.cache_params
             ref_ev = {
                 cache: m.bits(ev, cache=cache)
                 for cache in (False, True)
@@ -1414,8 +1502,6 @@ class TestPersistence(unittest.TestCase):
 
             with tempfile.TemporaryDirectory() as td:
                 path = Path(td) / 'model.agm'
-                with self.assertRaises(TypeError):
-                    m.save(path, compact=True)
                 with self.assertRaises(ValueError):
                     m.save(path, cache=1)
                 with self.assertRaises(ValueError):
@@ -1523,10 +1609,7 @@ class TestPersistence(unittest.TestCase):
                 self.assertGreaterEqual(n_sec, 8)
                 self.assertLessEqual(n_sec, 256)
 
-                secs = [
-                    struct.unpack_from('<IIQQ', raw, hdr_sz + i * 24)
-                    for i in range(n_sec)
-                ]
+                secs = _sections(raw)
                 sec0_off = secs[0][3]
 
                 p2 = next(i for i, s in enumerate(secs) if s[0] == 4)
@@ -1595,47 +1678,25 @@ class TestPersistence(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     AnyGram.load(p_cyc, n_threads=2, verify=False)
 
-                bad_order = bytearray(raw)
-                struct.pack_into('<Q', bad_order, hdr_sz + 0 * 24 + 16, secs[1][3])
-                struct.pack_into('<Q', bad_order, hdr_sz + 1 * 24 + 16, secs[0][3])
-                p_ord = Path(td) / 'sec_order.agm'
-                p_ord.write_bytes(bytes(bad_order))
-                with self.assertRaises(ValueError):
-                    AnyGram.load(p_ord, n_threads=2, verify=False)
-
-                bad_ov = bytearray(raw)
-                struct.pack_into('<Q', bad_ov, hdr_sz + 1 * 24 + 16, secs[0][3])
-                p_ov = Path(td) / 'sec_overlap.agm'
-                p_ov.write_bytes(bytes(bad_ov))
-                with self.assertRaises(ValueError):
-                    AnyGram.load(p_ov, n_threads=2, verify=False)
-
-                bad_dup = bytearray(raw)
-                struct.pack_into('<I', bad_dup, hdr_sz + 1 * 24 + 0, secs[0][0])
-                p_dup = Path(td) / 'sec_duptag.agm'
-                p_dup.write_bytes(bytes(bad_dup))
-                with self.assertRaises(ValueError):
-                    AnyGram.load(p_dup, n_threads=2, verify=False)
-
-                bad_align = bytearray(raw)
-                struct.pack_into('<Q', bad_align, hdr_sz + 1 * 24 + 16, secs[1][3] + 8)
-                p_aln = Path(td) / 'sec_unaligned.agm'
-                p_aln.write_bytes(bytes(bad_align))
-                with self.assertRaises(ValueError):
-                    AnyGram.load(p_aln, n_threads=2, verify=False)
-
-                for bad_n in (0, 257, 100000):
-                    bad_nsec = bytearray(raw)
-                    struct.pack_into('<Q', bad_nsec, n_sec_off, bad_n)
-                    p_ns = Path(td) / f'sec_nsec_{bad_n}.agm'
-                    p_ns.write_bytes(bytes(bad_nsec))
-                    with self.assertRaises(ValueError):
-                        AnyGram.load(p_ns, n_threads=2, verify=False)
+                for label, edits in (
+                    ('order', [('<Q', hdr_sz + 16, secs[1][3]), ('<Q', hdr_sz + 40, secs[0][3])]),
+                    ('overlap', [('<Q', hdr_sz + 40, secs[0][3])]),
+                    ('duplicate tag', [('<I', hdr_sz + 24, secs[0][0])]),
+                    ('unaligned', [('<Q', hdr_sz + 40, secs[1][3] + 8)]),
+                    *((f'count={n}', [('<Q', n_sec_off, n)]) for n in (0, 257, 100000)),
+                ):
+                    damaged = bytearray(raw)
+                    for fmt, offset, value in edits:
+                        struct.pack_into(fmt, damaged, offset, value)
+                    bad = Path(td) / 'bad_sections.agm'
+                    bad.write_bytes(damaged)
+                    with self.assertRaises(ValueError, msg=label):
+                        AnyGram.load(bad, n_threads=2, verify=False)
 
                 def with_extra_sec(tag_val):
                     new_n = n_sec + 1
-                    old_tab_end = hdr_sz + n_sec * 24 + ((64 - (n_sec * 24) % 64) % 64)
-                    new_tab_end = hdr_sz + new_n * 24 + ((64 - (new_n * 24) % 64) % 64)
+                    old_tab_end = sec0_off
+                    new_tab_end = hdr_sz + ((new_n * 24 + 63) // 64) * 64
                     shift = new_tab_end - old_tab_end
                     body = bytes(raw[old_tab_end:])
                     extra_payload = b'\xAA' * 64
@@ -1725,6 +1786,22 @@ class TestPersistence(unittest.TestCase):
 
             with self.assertRaises(FileExistsError):
                 conv.convert(v1_path, v2_path, n_threads=2)
+            link = td / 'link.agm'
+            link.symlink_to(td / 'missing.agm')
+            with self.assertRaises(FileExistsError):
+                conv.convert(v1_path, link, n_threads=2)
+            self.assertTrue(link.is_symlink())
+
+            race = td / 'race.agm'
+            save = AnyGram.save
+
+            def concurrent_save(model, path, **opts):
+                race.write_bytes(b'other writer')
+                save(model, path, **opts)
+
+            with mock.patch.object(AnyGram, 'save', concurrent_save), self.assertRaises(FileExistsError):
+                conv.convert(v1_path, race, n_threads=2)
+            self.assertEqual(race.read_bytes(), b'other writer')
 
             with AnyGram(n_threads=2).fit(docs, vocab_size=V) as ref, \
                  AnyGram.load(v2_path, n_threads=2, verify=True) as got:
@@ -1914,11 +1991,7 @@ class TestConcurrency(unittest.TestCase):
 
 class TestBindingAndCABI(unittest.TestCase):
     def test_binding_readonly_fallback_flock_and_shlex_cxx(self):
-        real_src = Path(_binding.__file__).with_name('_core.cpp')
-        real_so, _ = _binding._resolve_target(real_src)
-        if not real_so.exists():
-            _binding.library()
-            real_so, _ = _binding._resolve_target(real_src)
+        real_so = Path(_binding.library()._name).resolve()
 
         with tempfile.TemporaryDirectory() as td:
             ro_dir = Path(td) / 'ro_pkg'
@@ -1933,7 +2006,7 @@ class TestBindingAndCABI(unittest.TestCase):
             try:
                 env_patch = {
                     'XDG_CACHE_HOME': str(cache_dir),
-                    'CXX': 'g++ -O3',
+                    'CXX': (os.environ.get('CXX', '').strip() or 'c++') + ' -O3',
                     'ANY_GRAM_QUIET': '1',
                 }
                 with mock.patch.dict(os.environ, env_patch):
@@ -1943,23 +2016,21 @@ class TestBindingAndCABI(unittest.TestCase):
                     self.assertIn(sys.platform, target.name)
                     _binding._compile_core(src_cpp, target)
                     self.assertTrue(target.exists())
-                    stub = c.CDLL(str(target))
-                    stub.ag_stub_add.argtypes = [c.c_int, c.c_int]
-                    stub.ag_stub_add.restype = c.c_int
-                    self.assertEqual(stub.ag_stub_add(20, 22), 42)
+                    check = 'import ctypes, sys; print(ctypes.CDLL(sys.argv[1]).ag_stub_add(20, 22))'
+                    result = subprocess.check_output([sys.executable, '-IB', '-c', check, str(target)])
+                    self.assertEqual(int(result), 42)
                     target2, need_build2 = _binding._resolve_target(src_cpp)
                     self.assertEqual(target2, target)
                     self.assertFalse(need_build2)
             finally:
                 os.chmod(ro_dir, stat.S_IRWXU)
 
-        # Verify fcntl.flock ENOLCK fallback genuinely runs on a fresh unbuilt target
         if _binding.fcntl is not None:
             with tempfile.TemporaryDirectory() as td:
                 tmp_target = Path(td) / '_core.flock_test.so'
 
                 def fake_compile(_src, dst):
-                    shutil.copy2(real_so, dst)
+                    dst.symlink_to(real_so)
 
                 try:
                     _binding.library.cache_clear()
@@ -2067,13 +2138,9 @@ class TestBindingAndCABI(unittest.TestCase):
             self.assertEqual(direct.argtypes, extended.argtypes[:-1])
             self.assertIs(direct.restype, extended.restype)
 
-        for removed in (
-            'ag_bits_ex', 'ag_bits_cache', 'ag_next_probs_ex',
-            'ag_generate_ex', 'ag_gains', 'ag_gains_ex', 'ag_load_ex',
-            'ag_fit_cache', 'ag_discounts',
-            'ag_num_params', 'ag_info', 'ag_mem_stats',
-        ):
-            self.assertFalse(hasattr(lib, removed), msg=f'legacy export present: {removed}')
+        source = Path(_binding.__file__).with_name('_core.cpp').read_text(encoding='utf-8')
+        exports = re.findall(r'^AG_API .*?\b(ag_\w+)\(', source, re.M)
+        self.assertCountEqual(exports, arities)
 
         n_base = int(lib.ag_num_base_params())
         n_cache = int(lib.ag_num_cache_params())
@@ -2114,11 +2181,21 @@ class TestBindingAndCABI(unittest.TestCase):
                 m._lib.ag_replace(
                     m._handle, a.ctypes.data, 1, b_bad.ctypes.data, 1, c.byref(hits),
                 )
+            ids = np.array([16, 1], np.uint32)
+            offsets = np.array([0, 1, 2], np.uint32)
+            out = c.c_double()
+            with self.assertRaises(ValueError):
+                lib.ag_replace(m._handle, ids.ctypes.data, 1, a.ctypes.data, 1, c.byref(hits))
+            with self.assertRaises(ValueError):
+                lib.ag_delta_bits(m._handle, ids.ctypes.data, offsets.ctypes.data, 1, 0, 1,
+                                  False, False, c.byref(out))
+            with self.assertRaises(ValueError):
+                lib.ag_bits(m._handle, a.ctypes.data, None, 1, 0, -1, False, None, c.byref(out))
             after = m.train_bits(order='inf', loo=1)
             self.assertAlmostEqual(before, after, places=12)
 
 
-class TestMathAuditRegressions(unittest.TestCase):
+class TestNumericalStability(unittest.TestCase):
     def test_tiny_loo_miss_keeps_base_and_cache_credit(self):
         with AnyGram(n_threads=1).fit([[0]], vocab_size=2) as lm:
             pi0 = lm.cache_params[23]
@@ -2290,7 +2367,7 @@ class TestMathAuditRegressions(unittest.TestCase):
                     gs = lm.delta_bits([r], order='inf', cache=True, loo=loo, exact=False)[0]
                     self.assertAlmostEqual(g1[i], gs, places=10)
 
-    def test_tok_cme_adversarial_multidoc_repetitive_stability(self):
+    def test_repetitive_corpus_and_long_prefix_sampling(self):
         docs = [[0] * 200 for _ in range(50)] + [[0] * 199 + [1] for _ in range(50)]
         with AnyGram(n_threads=2).fit(docs, vocab_size=4) as lm:
             bp = lm.base_params

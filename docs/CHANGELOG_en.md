@@ -4,32 +4,24 @@
 
 ## [0.2.0]
 
-**One-pass leave-one-out calibration and document-prefix caching.** `fit()` builds a suffix index once and calibrates **408 gates** in one document-level leave-one-out pass. Set `order` at query time to compare prediction costs from unigram to unbounded order on one model. Queries use the base by default. Set `cache=True` to incorporate statistics from the part of the current document already read.
+**Fit once for any-order scoring and general sequence replacement.** `fit()` builds a suffix index and calibrates 408 gates in one leave-one-document-out pass. At query time, `order` selects unigram through unbounded order, the numeric `loo` threshold controls leave-one-out scoring, and `cache=True` enables the document-prefix cache. Vocabulary growth (Grow) and pruning (Prune) share the same candidate evaluation and corpus editing API.
 
 ### Upgrading from 0.1.3
 
 - **Scoring and generation.** Use `bits(docs)` for total bits and `bits(docs, token_wise=True)` for per-token costs grouped by document. `train_bits()` and `train_bpb()` score the stored training corpus directly. `ntp()` returns the next-token distribution and `gen()` generates a continuation. Methods that accept multiple orders evaluate each distinct order once and return results in input order. See the [API reference](guide_en.md#7-api-reference).
-- **Leave-one-out scoring.** `loo` is a numeric overlap threshold. External scoring defaults to `-1` (full counts). Training scores and replacement perturbations default to `1` (exclude one copy of each training document). External queries can also exclude a training document by unique-span coverage at any order. See the [guide](guide_en.md#22-document-level-leave-one-out-scoring).
+- **Leave-one-out scoring.** `loo` accepts finite numbers up to `1` and rejects booleans. Negative values use the full corpus. Thresholds in `[0, 1]` exclude at most one training document per query by exact document match or unique-span coverage. External scores default to `-1`, training scores and replacement deltas to `1`. See [Leave-one-out scoring](guide_en.md#22-document-level-leave-one-out-scoring).
+- **Corpus input.** Each row of a 2D integer `ndarray` is a document. A tuple of two 1D NumPy arrays denotes `(flat, lengths)`. Aligned, C-contiguous `uint32` or nonnegative `int32` arrays allow input buffer reuse. See [Corpus input](guide_en.md#3-corpus-input).
 - **Model files.** `load()` reads `ANYGRAM2`. Run `python tools/convert_v1.py old.agm new.agm` to refit and save a model from the token stream in an `ANYGRAM1` file. Legacy unigram-only files store only frequencies and require refitting from the original corpus.
 
-### Model and calibration
+### Sequence replacement and corpus editing
 
-- **84 base gates** (`base_params`, `float64[7, 4, 3]`). Interpolated Modified Kneser–Ney uses raw counts at the finite-order top layer and distinct left-neighbor counts at backoff layers. Discounts depend on order, row total, and successor count. Orders eight and above share parameters while retaining their respective context lengths.
-- **324 document-prefix cache gates** (`cache_params`, `float64[324]`). All orders can use within-document token frequencies. Higher orders also match suffixes of up to 64 tokens. The cache updates after each prediction and resets at document boundaries.
-- **Two calibration objectives.** The unbounded-order objective jointly calibrates 397 gates (84 base + 313 higher-order cache). A separate unigram objective calibrates the remaining 11 cache gates. Each takes one projected fixed-point step from the modes of centered Beta priors. See [Algorithm](algorithm_en.md).
+- `delta_bits()` and `delta_bpb()` evaluate each `p → q` rule independently against the same training corpus. Negative values indicate savings. Unbounded-order estimation supports mixed batches of splits, merges, boundary shifts, and new IDs. Use `exact=True` to verify each candidate. See the [mixed batch example](guide_en.md#4-sequence-replacement-and-corpus-editing).
+- `replace()` applies non-overlapping matches from left to right within each document. Consecutive edits take effect in order and trigger a single rebuild on the next query or save that needs the index. BytePiece 1.0.1 can use native C callbacks for scoring and split evaluation. See [Replacement perturbation](perturbation_en.md).
 
-### Replacement perturbation and BytePiece integration
+### Calibration and storage
 
-- `delta_bits()` and `delta_bpb()` evaluate each split, merge, or general sequence replacement independently. Negative values indicate savings. Rules can introduce new IDs. Batched splits use order-specific paths; `exact=True` checks each rule individually, rebuilding the index and recalibrating as needed. Both modes use a closed-form count formula for unigrams without caching.
-- `replace()` applies non-overlapping matches from left to right within each document. Consecutive edits trigger a single rebuild on the next query or save.
-- BytePiece 1.0.1 can call `ag_score_loo` and `ag_score_delete_words` directly. Both default to the base without caching. `ag_score_ex` and `ag_score_delete_words_ex` accept only `0` (base) or `1` (enable the document-prefix cache) for `options`. See [Replacement perturbation](perturbation_en.md).
-
-### Storage and construction
-
-- `ANYGRAM2` uses an 832-byte header and the `F408` parameter schema. `save(path, cache=None)` atomically writes a single `.agm` file containing the base index, base gates, training tokens, and document boundaries. By default it includes cache parameters already calibrated in memory. `cache=True` ensures their inclusion; `cache=False` omits the section. After loading, the model reconstructs missing cache parameters from the stored corpus on first use.
-- `AnyGram.load()` maps large arrays with read-only `mmap`; `verify=True` adds a full-file xxHash64 checksum check and index validation. Index fields widen independently by value range. Edges use 5 to 8 bytes and position pairs use 8 to 10 bytes. The first local build compiles the C++17 core in parallel and caches the binary. See [Implementation](implementation_en.md).
-
-[Benchmarks](benchmarks_en.md) · [Engine comparison](distinction_en.md) · [Test suite](../tests/README_en.md)
+- The unbounded-order objective jointly calibrates 84 base discount gates and 313 higher-order cache gates. A separate unigram objective calibrates the other 11 cache gates. All orders can use within-document frequencies; higher orders also match within-document suffixes of up to 64 tokens. See [Algorithm](algorithm_en.md).
+- `save()` atomically writes a single `.agm` file. `load()` uses a read-only memory map; `verify=True` adds a full-file checksum and extra index checks. `save(path, cache=False)` omits the cache parameters. After loading, a query rebuilds them from the stored corpus only when it uses the document prefix for caching. See [Saving and loading](guide_en.md#6-saving-and-loading).
 
 ---
 

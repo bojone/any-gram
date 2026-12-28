@@ -29,9 +29,9 @@ with TemporaryDirectory() as folder:
 ```
 
 1. **Fit and query.** `fit()` builds the compact suffix index and runs one pass of projected fixed-point calibration over the corpus from the universal 16-bit prior. The resulting `FittedState` supports every query order. In the example, `cache=True` lets the scorer use the prefix already read in the current document.
-2. **Edit the corpus.** The first replacement merges two occurrences of `0, 1` into `3`. `Session::apply` stages the rewritten stream and document lengths in `PendingWords`, releases the old index, and clears cached training scores. The next call splits `3` directly on that staged stream. Introducing IDs `4, 5` grows the vocabulary to 6. A miss returns 0; identical sides return the non-overlapping match count. Both preserve an existing index.
+2. **Edit the corpus.** The first replacement merges two occurrences of `0, 1` into `3`. `Session::apply` stages the rewritten stream and document lengths in `PendingWords`, releases the old index, and clears cached training scores. The next call splits `3` on that staged stream. Introducing IDs `4, 5` grows the vocabulary to 6. Equal-length edits on the staged stream run in place. Length-changing edits allocate output on the first match and copy untouched spans in bulk. A miss returns 0; identical sides only count non-overlapping matches.
 3. **Rebuild and save.** In the example, `save()` is the first call that needs the new index. `Session::fitted()` rebuilds the index once for both edits and recalibrates all 408 gates from the same prior. At this point `save(path)` writes a complete `.agm` file including the cache parameters. `save(path, cache=False)` writes only the base model.
-4. **Load.** `load()` maps large arrays read-only via `mmap`, checks the format version, layout tag `kSchemaTag`, and layout flags, and reconstructs a few derived tables to restore `FittedState`. For a base-only file, the first operation that needs the cache parameters reconstructs them from the stored training corpus and the universal prior. Other processes can load the same file using the same token encoding.
+4. **Load.** `load()` maps large arrays read-only via `mmap` and closes the file descriptor immediately. It checks the file layout and rebuilds derived tables to restore `FittedState`. After loading a base-only file, scoring, prediction, and generation need to recover the cache gates only when `cache=True` and a prediction has a nonempty prefix. Reading `cache_params` or calling `save(path, cache=True)` also triggers recovery. The model runs a calibration pass over the stored corpus from the universal prior and takes only the 324 cache gates from the result.
 
 ### 1.1 Python interface and C bindings
 
@@ -50,6 +50,8 @@ The training-total key is `4 * key_order + 2 * use_cache + (loo >= 0)`. If $`L`$
 
 For positive thresholds at unbounded order, the scorer collects spans while computing the full-corpus score. If their combined coverage falls below the threshold, it can return that score immediately. Otherwise the scorer uses `doc_starts` to group the spans and computes coverage per source. With a match, it builds `ExclTable` for the entire source and rescores the query from an empty prefix cache. Finite orders and threshold zero locate the source before scoring.
 
+Each worker can reuse its previous exclusion table when the source interval is nonempty, its boundaries match, and the queries have the same first token. Higher orders need empirical token frequencies only at the start, so the worker counts just the first query token in the source. Unigrams retain a full frequency table. For finite-order top layers, a row in the exclusion table gains a hash index at 16 distinct successors to avoid repeated linked-list scans on insertions and lookups.
+
 ### 1.2 Source code index
 
 The numbers below refer to the section map at the top of [`_core.cpp`](../any_gram/_core.cpp). The [documentation checker](../tests/check_docs.py) cross-checks the map, section headings, and citations in the documentation.
@@ -57,7 +59,7 @@ The numbers below refer to the section map at the top of [`_core.cpp`](../any_gr
 | Section | Responsibility and main symbols |
 | :--- | :--- |
 | `[1]` | Foundations, math, and concurrency primitives: `token_bits`, thread pool, locks, `BigAlloc`, `ZeroBuf`, `AgMallocTuner`, `ag_trim_heap()` |
-| `[1b]` | Model-file SectionTable I/O and containers: `kEdgeLayout`, `select_edge_mode`, `AgmleHeader`, `XXH64`, `MMapFile`, `CompactArr`, `RankBits`, `Documents` |
+| `[1b]` | Model-file SectionTable I/O and containers: `kEdgeLayout`, `select_edge_mode`, `ModelHeader`, `XXH64`, `MMapFile`, `CompactArr`, `RankBits`, `Documents` |
 | `[2]` | Parallel repeat-only suffix index: `EdgeStore`, `FlatNode`, `ColdNode12`/`ColdNode16W`, `Pair2Store`, `PackedRep`, `PackedPos<5>`/`PackedPos<6>`, `parallel_sa_lcp_bwt`, `count_suffix_states`, `fill_suffix_tree`, `build_hld`, `build_weiner_links` |
 | `[3]` | 84-parameter 4-bin discount layout and base layer helpers: `Discounts` |
 | `[4]` | Online document-prefix cache: `PatriciaTrie`, `TrieCursor`, and Turbo perturbation split/bridge helpers |
@@ -87,7 +89,7 @@ Strings with identical end-position sets share a state (see [Algorithm §3](algo
 - $`2^{32} \lt M \le 2^{36}`$: 36 bits per position, **9 bytes** per pair;
 - $`2^{36} \lt M \le 2^{40}`$: 40 bits per position, **10 bytes** per pair.
 
-The first position occupies the low bits, and `elem_bytes` in the section directory records 8, 9, or 10. For example, $`M=7{,}000{,}000{,}000`$ stores each pair in 9 bytes instead of 16.
+The first position occupies the low bits. The section directory records the width in `elem_bytes`. For example, a new model with $`M=7{,}000{,}000{,}000`$ uses 9 bytes per pair. A 64-bit index may also load pairs of two `uint64_t` values (16 bytes); saving such a model preserves its width.
 
 **Field-range widening from 32-bit to 64-bit indices.** `build_index` selects index width from individual field bounds. For a nonempty corpus with `M <= kNarrowLengthMax` ($`2^{31}-1`$), it first attempts a 32-bit `build_model<uint32_t>`. If any field exceeds the limits below during construction, the builder signals overflow and `build_index` automatically retries with 64-bit `build_model<uint64_t>`.
 
@@ -191,7 +193,7 @@ Two additional tables **look up states by position**: `PackedRep` stores represe
 | 32-bit and $`2^{24} \lt S \le 2^{25}`$ | $`3M+2Q`$ | A second bitmap holds bit 25 |
 | Otherwise | `sizeof(IdxT) * M + Q` | Full-width IDs and one bitmap |
 
-Both tables are built only if `need_rep` is true and one of the following budgets applies. Otherwise `fill_suffix_tree` receives a null bitmap pointer and skips P2 bitmap allocation and atomic bit sets while still recording the two-occurrence data needed to build the tree.
+A full build uses the following budgets to decide whether to build the two tables. Lightweight builds for finite-order perturbations omit both. When the tables are omitted, `fill_suffix_tree` skips P2 bitmap allocation and atomic bit sets but still records the two-occurrence data needed to build the tree.
 
 - **Permanent retention budget ($`\le 256`$ MiB).** When the combined estimate is at most 256 MiB, `build_weiner_links` scatters `rep_at_pos` directly and the model keeps both tables after calibration. On the unbounded fast LOO perturbation path, sparse batches keep existing position tables for reuse, whereas dense batches release them after the corpus scan to free headroom (see Section 4.2).
 - **One-shot `transient_rep` ($`256\dots 2048`$ MiB).** During a full `fit()` (`!lightweight`), if the combined estimate exceeds 256 MiB but stays within 2048 MiB, `build_model` sets `m->transient_rep = true` and `build_weiner_links` scatters `rep_at_pos` once so calibration avoids recomputing matches. Immediately after calibration, the fitting routine calls `release_transient_rep()` (dropping `cached_rep` and `cached_has_p2` and invoking `ag_trim_heap()`) to return pages to the OS before handing the model to Python. Above 2048 MiB or when loaded from disk, traversals compute matches in batches.
@@ -205,7 +207,7 @@ This budget governs only position lookup tables; `cache=True` controls the **doc
 `build_model` in `[5.11]` constructs the index in four stages. Each stage reuses arrays from earlier stages where possible and releases them after their last use.
 
 1. **Packed suffix sorting (`SaElemT` / `PackedPos<5>`).** Reverse the delimited stream so common suffixes become common prefixes. `parallel_sa_lcp_bwt` sorts this reversed stream into `sa`, `lcp`, and `bwt`. On 64-bit indices, suffix-array elements use 5-byte `PackedPos<5>` (`SaElemT<uint64_t>`, covering lengths $`\lt 2^{40}`$), saving 37.5% relative to 8-byte `uint64_t`.
-2. **Two-pass suffix tree construction (`count_suffix_states` + `fill_suffix_tree` + `CompactArr`).** Both passes share the monotone-stack template `scan_suffix_states<CountOnly>`. Pass 1 (`count_suffix_states`) counts states per first-symbol bucket in parallel, computes exact `chunk_base` offsets, and records `max_depth` without allocating per-bucket temporary vectors. Pass 2 (`fill_suffix_tree`) writes `st_link` directly into pre-sized storage, packs `st_len`, `st_occ`, and `st_cstar` into `CompactArr` (`uint16_t` primary array plus sorted `OvTable` overflow), and reuses the `lcp` buffer in place as `leaf_parent` (`lcp_as_lp`).
+2. **Two-pass tree construction.** Both passes use the monotone stack in `scan_suffix_states<CountOnly>`. First, `count_suffix_states` counts states in parallel by first-symbol bucket, computes the offsets `chunk_base`, and records `max_depth`. Then `fill_suffix_tree` writes `st_link` and state attributes into preallocated arrays and reuses the `lcp` buffer for `leaf_parent`. The temporary `CompactArr` buffers for `st_len` and `st_occ` use `uint16_t` primary arrays. For `st_cstar` the primary array uses `uint8_t` when `V <= 512` (as in `byte96M`) and `uint16_t` otherwise. Overflow entries go into a sorted `OvTable`.
 3. **3-array in-place heavy-light decomposition (`build_hld`).** When `max_depth > 512`, `build_hld` builds heavy-light chains for LCA queries using only three arrays: child degrees are counted in place inside `hld_top`, bottom-up subtree sizes and heavy children use `sz` and `heavy`, and `sz` is freed before writing chain tops back into `hld_top`.
 4. **Forward transition recovery and compact repacking (`PackedPos<6>` + `perm32`).** `build_weiner_links` tracks per-state edge cursors in `EdgeHeadT<IdxT>`: on 64-bit indices this is 6-byte `PackedPos<6>`, placing `kInlineBit` at bit 40 (`1ULL << 40`) to preserve the full $`\lt 2^{40}`$ destination address space in 6 bytes. Whenever permanent or transient `PackedRep` ($`\le 2048`$ MiB) is active, `rep_at_pos` is scattered in the same pass, after which `sa`, `lcp_as_lp`, and `b_off` are immediately freed. `repack_hot_nodes` then separates hot and cold states and remaps all references using a 4-byte `perm32` (`uint32_t`) permutation array whenever $`S \le 2^{32}-1`$ (the common case even on 64-bit indices), releasing consumed source pages incrementally with `madvise(MADV_DONTNEED)`.
 
@@ -213,7 +215,7 @@ This budget governs only position lookup tables; `cache=True` controls the **doc
 
 Once the index is ready, `fit()` accumulates attributions in the leave-one-document-out pass in `[5.8]`. `gated::update` in `[4b]` then updates all coordinates in one step.
 
-**Parameter layout.** All 408 coordinates of `gates` lie in the open interval $`(0, 1)`$. Storage groups them into **84 base gates and 324 cache gates**. Calibration groups them by objective: the first 397 belong to the cached unbounded-order model, and the last 11 to the independent unigram cache.
+**Parameter layout.** The array `cfg_.p` stores all 408 gate coordinates in the open interval $`(0, 1)`$. Storage groups them into **84 base gates and 324 cache gates**. Calibration groups them by objective: the first 397 belong to the cached unbounded-order model, and the last 11 to the independent unigram cache.
 
 | Slice | Offsets | Count | Role and binning |
 | :--- | ---: | ---: | :--- |
@@ -253,7 +255,7 @@ At the top layer of a finite-order query, `raw_buckets` reads the raw count buck
 2. `build_em_base_plan` walks the backoff chain, collecting layer weights, pair and leaf contributions, unigram base mass, and reference backoff mass $`b_{\mathrm{ref}}`$. When `cache=True`, `prepare_em_cache_plan` computes serial cache gate weights along `PatriciaTrie`.
 3. `em_tree_predict_next_probs` writes the dense unigram base and overlays sparse successors via `apply_em_base_plan`, then mixes in sparse prefix-cache weights via `apply_em_cache_sparse`. Output writing alone takes $`O(V)`$ stores, plus prefix traversal, chain walking, and edge scanning. If the probability lower bound in a higher-order prediction may fall below the smallest normal `double`, `expand_em_plans` repeats the expansion in log space using `LogMass`. `ntp()` exponentiates the result and floors it at the smallest positive subnormal `double`.
 
-`em_tree_generate` (`gen()`) reuses the cursor, history, and probability buffer within one native call, computing a full distribution at each step. With `temperature=0` it selects the maximum probability, breaking ties by smallest ID. Positive temperatures sample proportionally to $`p^{1/T}`$, rescaling by the maximum first when $`T \neq 1`$ on the ordinary path. The log-space path uses weights $`\exp((\log p_i-\max_j\log p_j)/T)`$ directly, preserving differences between extremely small probabilities at high temperatures. On reaching `eos_token`, the returned sequence includes that token.
+`em_tree_generate` (`gen()`) reuses the cursor, history, and probability buffer within one native call. Greedy unigram generation without caching finds the maximum only once because the distribution is constant. Other cases compute the full distribution at each step. With `temperature=0` it selects the maximum probability, breaking ties by smallest ID. Positive temperatures sample proportionally to $`p^{1/T}`$, rescaling by the maximum first when $`T \neq 1`$ on the ordinary path. The log-space path uses weights $`\exp((\log p_i-\max_j\log p_j)/T)`$ directly, preserving differences between extremely small probabilities at high temperatures. On reaching `eos_token`, the returned sequence includes that token.
 
 ### 4.2 Shared computation in batch perturbation evaluation
 
@@ -263,7 +265,7 @@ With `exact=False`, `Session::delta_bits` selects a fast path by order, `loo`, `
 
 1. **Unbounded-order batches (`PerturbTurboEngine<IdxT>`).** At `order='inf'`, both 32-bit and 64-bit indices use the same template. With `loo >= 0`, the engine supports scoring with or without the prefix cache. With `loo < 0`, it requires an active prefix cache. Storage is sparse only when `n_states >= 4096` and $`24K \lt V`$, where $`K`$ counts distinct active candidates. All other cases use dense storage.
    - **Accumulator precision.** In dense storage, low-frequency rows and edges use compact slots (`RowGradF` 28 B, `EdgeSlot12` 12 B). `TaggedSink<LoT, HiT>` redirects tagged high-frequency rows and edges into double-precision tables: `hi_row_grad` holds `RowGradD` and `hi_n3_slot` holds `EdgeSlotD`. In sparse storage, all active entries go directly into double-precision tables.
-2. **Shared-base bigram engine (`BigramDeltaEngine<IdxT>`).** For `order == 2` with in-vocabulary rules and stream length at most $`2^{25}`$, maintains shared flat unigram/bigram count tables (`FlatU64Map`) and updates only touched documents without rebuilding a suffix array. It supports `loo` and `cache` under bounded peak memory via slot-cap trimming (`clear_used`) and `ag_trim_heap()`.
+2. **Shared bigram counts (`BigramDeltaEngine<IdxT>`).** At `order=2` with stream length $`M \le 2^{25}`$ including separators, in-vocabulary rules share the original unigram and bigram counts and skip suffix-array construction. For each rule, the engine rewrites only matching documents and accumulates count changes. It then rescores **all nonempty documents** with the updated counts and original gates. Unmatched documents keep their token sequences, but changes to global counts can affect their probabilities too.
 3. **Lightweight finite-order index.** In-vocabulary rules at `order >= 3` and in-vocabulary bigram rules above the shared-table length limit use a lightweight index. For each rule, the engine rewrites the corpus, builds this index, and scores the result with the original gates.
 4. **Independent 11-gate unigram-cache path (`dispatch_unigram_cache_gains`).** For `order == 1, cache=True` on in-vocabulary single-token splits of length 2–256, the engine fixes the 11 unigram-cache gates and uses a moment approximation for the delta. In LOO mode it applies fold-specific corrections to documents with matches and to unmatched documents containing at least $`1/32`$ of all tokens. Shorter unmatched documents use the global denominator. This fraction selects folds for correction; it does not bound the delta error. At `order == 1, cache=False`, both `exact=False` and `exact=True` use the exact count formulas `Unigram::dispatch_loo` and `Unigram::gain_no_loo`.
 
@@ -294,7 +296,7 @@ Local rewrites and shared-statistic adjoints are settled in separate stages. The
 
 In order, a file contains **an 832-byte fixed header, a section directory, and data sections**. The implementation writes native structures and arrays. The offsets and Python example below assume a standard little-endian layout; reader and writer require compatible byte order and structure layouts.
 
-### 5.1 Fixed header: `AgmleHeader` (832 B)
+### 5.1 Fixed header: `ModelHeader` (832 B)
 
 | Byte offset | Type | Field | Description |
 | ---: | :--- | :--- | :--- |
@@ -318,7 +320,7 @@ In order, a file contains **an 832-byte fixed header, a section directory, and d
 | `64..71` | `uint64_t` | `corpus_len` | `SEP`-delimited corpus length $`M`$ ($`M - N = D + 1`$ when non-empty) |
 | `72..79` | `uint64_t` | `tot_c1` | Unigram continuation total $`\sum_w c^\ast(w)`$ |
 | `80..87` | `uint64_t` | `n_inline` | Count of inline single-edge states |
-| `88..95` | `double` | `loo_inf_bits` | Optional cached full-corpus unbounded LOO bits (valid iff `flags` bit 0 set) |
+| `88..95` | `double` | `loo_inf_bits` | Compatibility field for the unbounded LOO total. The current writer stores zero; the loader leaves `Session::scores` empty |
 | `96..767` | `double[84]` | `discounts[84]` | Calibrated 84 normalized base gate coordinates (672 B; `base_params` returns `g[j] * (1 + j % 3)`) |
 | `768..775` | `uint64_t` | `checksum` | File checksum built from `xxHash64` blocks (see §5.4) |
 | `776..783` | `uint64_t` | `n_sections` | Number of `SectionEntry` records (`1..256`) |
@@ -333,7 +335,7 @@ The loader validates magic `ANYGRAM2`, `version == 1`, `reserved64[0] == kSchema
 
 | Bit | Constant | Mask | Meaning |
 | ---: | :--- | :--- | :--- |
-| `0` | `kFlagHasLooInf` | `0x01` | `loo_inf_bits` is present and validated as finite and nonnegative on load |
+| `0` | `kFlagHasLooInf` | `0x01` | The current writer clears this bit. If set, the loader only checks that `loo_inf_bits` is finite and nonnegative |
 | `1` | `kFlagHasDeg1Inline` | `0x02` | Layout supports inline edges; `n_inline` gives the actual count |
 | `2` | `kFlagHasCompactSeq` | `0x04` | Corpus uses 5-mode `CompactSeq` encoding |
 | `3` | `kFlagHasFlat24` | `0x08` | 32-bit index uses 24 B `FlatNode<uint32_t>` (cleared on 64-bit indices) |
@@ -352,7 +354,7 @@ Each `SectionEntry` holds `tag` and `elem_bytes` (two `uint32_t` fields), then `
 | :--- | :---: | :--- | :--- | :--- |
 | Group 0 (Base, up to 12) | `0` | `kSecFlatNodes` `(0,0)`, `kSecEdges` `(0,1)` | `FlatNode` (24/32 B), `u8`/`u64` | Hot nodes (`n_hot + 1`), packed/raw edge store |
 | | `0` | `kSecOvIdx` `(0,2)`, `kSecOvVal` `(0,3)` | `IdxT` (4/8 B) | Global `OvTable` keys & values (paired when non-empty) |
-| | `0` | `kSecPair2` `(0,4)` | `Pair2Store` (8/9/10 B) | `n_pair2` two-occurrence position pairs |
+| | `0` | `kSecPair2` `(0,4)` | `Pair2Store` (8/9/10 B; also 16 B on load) | `n_pair2` two-occurrence position pairs |
 | | `0` | `kSecCorpusMain` `(0,5)`, `kSecCorpusAux` `(0,6)` | `u8`/`u16`, `u64`/`u8` | `CompactSeq` primary array & high-bit aux (Mode 3/4) |
 | | `0` | `kSecRootTrans` `(0,7)`, `kSecRootCs` `(0,8)`, `kSecRootOcc` `(0,9)`, `kSecDocStarts` `(0,10)` | `IdxT`/`u32`/`IdxT`/`IdxT` | Root transitions (`V+1`), unigram `cstar`/`occ` (`V`), document boundaries (`D+1`) |
 | | `0` | `kSecLinkHi` `(0,11)` | `u8` (1 B) | `n_states` high bytes of the encoded suffix links; present iff `n_states > UINT32_MAX` |
@@ -366,7 +368,7 @@ Each `SectionEntry` holds `tag` and `elem_bytes` (two `uint32_t` fields), then `
 
 1. **Write.** In C++, `write_sections_parallel` creates a temporary file alongside the supplied path, sets its length with `ftruncate`, and divides the data into 32 MiB chunks for up to 16 `pwrite` workers. On Linux it schedules writeback in 128 MiB windows. Only after writing and closing succeed does `rename` atomically replace the supplied path. Python’s `save()` calls `ag_save` in a temporary directory under the destination directory, then atomically replaces the final target with `Path.replace()`.
 2. **Default load.** `load_model_dispatch` checks magic `ANYGRAM2`, `version == 1`, `reserved64[0] == kSchemaTag`, widths, layout flags, dimensions, and gate bounds. `load_from_mmap` checks section order, boundaries, array lengths, document separators, node edge ranges, inline destinations, and suffix links. For example, each non-root node must satisfy `len(link(v)) < len(v)`, ruling out suffix-link cycles.
-3. **`verify=True`.** This additionally requires a matching checksum and checks edge ordering and values in each row, every `Pair2` coordinate, and the range of corpus symbols. `hash_agmle_parallel` divides everything after the header, including the directory and padding, into 1 MiB blocks. It computes `xxHash64` with the block index, then combines the block digests with the full 832 B header (including `reserved64[0]` = `kSchemaTag`) with `checksum` zeroed. The result goes at header offset 768. Use verification to detect corruption and obtain model files from trusted sources.
+3. **`verify=True`.** This additionally requires a matching checksum and checks edge ordering and values in each row, every `Pair2` coordinate, and the range of corpus symbols. `hash_model_parallel` divides everything after the header, including the directory and padding, into 1 MiB blocks. It computes `xxHash64` with the block index, then combines the block digests with the full 832 B header (including `reserved64[0]` = `kSchemaTag`) with `checksum` zeroed. The result goes at header offset 768. Use verification to detect corruption and obtain model files from trusted sources.
 
 ### 5.5 File size calculation and verification example
 
@@ -417,15 +419,16 @@ with TemporaryDirectory() as folder:
 
 ## 6. Runtime and resource management
 
-### 6.1 Compilation, 4-way single-file splitting, and shared library loading
+### 6.1 Distribution, local compilation, and shared library loading
 
-On the first `AnyGram()` or `AnyGram.load()` call, `_verified_library()` loads the shared library and checks that `ag_num_base_params()` returns 84 and `ag_num_cache_params()` returns 324. For compiler or directory permission issues, follow this search order:
+**Distribution.** Pushing a `v*` tag, publishing a GitHub release, or starting the workflow manually triggers GitHub Actions. It runs `python -m build` to produce one `py3-none-any` wheel and one source distribution (sdist), both containing `any_gram/_core.cpp`. Linux and macOS jobs install the same wheel and run tests outside the source tree. Once tests pass, the workflow publishes both packages to PyPI if the current ref is a `v*` tag.
 
-1. `_prebuilt_path` prefers a packaged library at least as recent as `_core.cpp`, checking the platform extension suffix, `_core.so`, then `_core.pyd`.
-2. `_resolve_target` looks for `_core.<plat>.<h12>.so`, named by platform and the first 12 hexadecimal digits of the source SHA-256. It checks the package directory, `$XDG_CACHE_HOME/any-gram` if set, `~/.cache/any-gram`, and `any-gram-<uid>` under the system temporary directory. Only after checking all candidates does it choose the first writable directory for compilation.
-3. The compiler comes from `CXX`, falling back to `g++` then `clang++` when unset. Where available, `flock` coordinates concurrent builds. A completed library atomically replaces the target from a temporary directory.
+**First use.** On Linux or macOS, the first call to `AnyGram()` or `AnyGram.load()` looks for a usable shared library. If none is available, the Python binding compiles the C++17 core locally and caches it. After loading the library, `_verified_library()` checks that `ag_num_base_params()` and `ag_num_cache_params()` return 84 and 324, respectively.
 
-**Single-file 4-way parallel compilation (`AG_PART=1..4`).** The entire C++ engine lives in a single `_core.cpp` source file. Using the `AG_PART` macro to partition heavy explicit template instantiations, `_compile_core()` in `_binding.py` spawns up to four concurrent compiler workers via `ThreadPoolExecutor` (`-DAG_PART=1..4 -c`) to build `_core_p1.o` through `_core_p4.o` and links them into one shared library:
+1. `_resolve_target` looks for `_core.<plat>.<h12>.so`, named by platform and the first 12 hexadecimal digits of the SHA-256 of `_core.cpp`. It checks the package directory, `$XDG_CACHE_HOME/any-gram` if set, `~/.cache/any-gram`, and `any-gram-<uid>` under the system temporary directory. Only after checking all candidates does it choose the first writable directory for compilation.
+2. Set `CXX` to select the compiler. Otherwise the binding looks for `g++` and then `clang++`. Where available, `flock` coordinates concurrent builds. The completed library atomically replaces the target from a temporary directory.
+
+**Parallel compilation.** In `_binding.py`, `_compile_core()` uses the `AG_PART` macro to divide explicit template instantiations in `_core.cpp` into four groups. `ThreadPoolExecutor` runs up to four compiler jobs at once, then the linker combines the four object files into one shared library:
 
 | Translation unit | Explicit instantiations and exported code |
 | :--- | :--- |

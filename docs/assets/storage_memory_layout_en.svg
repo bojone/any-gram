@@ -120,4 +120,5 @@
   <text x="936" y="469" font-size="13" font-weight="500" text-anchor="end" class="sub">Offset (B)</text>
   <path d="M24 487H936" class="line"/>
   <text x="24" y="520" font-size="14" font-weight="700" text-anchor="start" class="te">With prefix cache · 10 directory entries still fit in 256 B</text>
-  <text x="936" y="520" font-size="14" font-weight="600" text-anchor="end" class="ink mono">324 × 8 B + 32 B = 2,624 B</text>With prefix cache · 10 directory entries still fit in 256 B</svg>
+  <text x="936" y="520" font-size="14" font-weight="600" text-anchor="end" class="ink mono">324 × 8 B + 32 B = 2,624 B</text>
+</svg>

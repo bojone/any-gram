@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="960" height="450" viewBox="0 0 960 450" role="img" aria-labelledby="title desc">
-  <title id="title">03 · 从局部替换到全局计数反馈</title>
-  <desc id="desc">先在原文档上取得概率 P 与参考回退质量 b_ref，沿前缀缓存的串行门控伴随 ∂ℓ/∂p = −K_suf π₀ / (P ln 2) 及分层门控伴随回传灵敏度，并在高频行与边上采用双精度累加（TaggedSink）。再按四类计数变动与全局结算规则估计局部重放以外的损失变化。</desc>
+  <title id="title">03 · 词表内拆分的全局计数反馈</title>
+  <desc id="desc">原语料打分时，启用的前缀缓存将损失对概率的导数传给基座。按行和边汇总灵敏度，再对每条词表内拆分收集四类计数变化，估计局部重放以外的损失差。</desc>
   <style>
     text { font-family: "DejaVu Sans", "PingFang SC", "Noto Sans CJK SC", "Microsoft YaHei", sans-serif; fill: #16233b; font-variant-numeric: tabular-nums; }
     .mono { font-family: "DejaVu Sans Mono", "SFMono-Regular", Consolas, monospace; }
@@ -50,12 +50,12 @@
   <rect x="1" y="1" width="958" height="448" rx="14" class="frame"/>
   <rect x="24" y="16" width="42" height="30" rx="8" class="vb"/>
   <text x="45" y="36.5" font-size="16" font-weight="700" text-anchor="middle" class="vi">03</text>
-  <text x="80" y="38" font-size="19.5" font-weight="700" class="ink">从局部替换到全局计数反馈</text>
-  <text x="934" y="36.5" font-size="13" font-weight="600" text-anchor="end" class="sub mono">原序列 → 候选规则</text>
+  <text x="80" y="38" font-size="19.5" font-weight="700" class="ink">词表内拆分的全局计数反馈</text>
+  <text x="934" y="36.5" font-size="13" font-weight="600" text-anchor="end" class="sub">无穷阶快速路径 · 1 → k</text>
   <path d="M24 58H936" class="line"/>
 
   <!-- UPPER TRACK -->
-  <text x="24" y="80" font-size="12.5" font-weight="700" class="sub">第一步　每个位置只预测原词；沿启用的纯串行门控回传灵敏度</text>
+  <text x="24" y="80" font-size="12.5" font-weight="700" class="sub">第一步　整批共享原语料打分，沿门控回传灵敏度</text>
 
   <rect x="24" y="92" width="236" height="122" rx="10" class="bb"/>
   <text x="142" y="117" font-size="14.5" font-weight="700" text-anchor="middle" class="bl">原序列打分</text>
@@ -66,9 +66,9 @@
   <path d="M262 153h22" class="arrow"/><path d="M282 148v10l9 -5Z" class="tip"/>
 
   <rect x="294" y="92" width="308" height="122" rx="10" class="tb"/>
-  <text x="448" y="117" font-size="14.5" font-weight="700" text-anchor="middle" class="te">前缀缓存：纯串行门控伴随</text>
+  <text x="448" y="117" font-size="14.5" font-weight="700" text-anchor="middle" class="te">启用缓存时的串行门控伴随</text>
   <text x="448" y="143" font-size="12.2" font-weight="600" text-anchor="middle" class="ink mono">∂ℓ / ∂p = −K_suf π₀ / (P ln 2)</text>
-  <text x="448" y="165" font-size="11.4" font-weight="400" text-anchor="middle" class="sub">单路伴随直传全局分布 p</text>
+  <text x="448" y="165" font-size="11.4" font-weight="400" text-anchor="middle" class="sub">p 为基座概率 · 极小概率处理见 §5.5</text>
   <rect x="324" y="177" width="248" height="26" rx="13" class="card"/>
   <text x="448" y="194.5" font-size="11.5" font-weight="700" text-anchor="middle" class="te">固定 b_ref 分桶与篇内统计</text>
 

@@ -166,7 +166,7 @@ This limit applies to the base model. Section 3.5 derives the product over a ful
 
 ## 2. Hierarchical Gated Model and One-Pass Stationary Calibration
 
-The stationarity conditions of the penalized leave-one-out objective define an update map. One-pass calibration evaluates this map once at the prior center, generally leaving a first-order residual (§2.5).
+One-pass stationary calibration derives an update map from the stationarity conditions of a document-level leave-one-out objective with a prior (MAP). `fit()` applies the map once at the prior center, generally leaving a first-order residual (§2.5). The higher-order objective calibrates both the base and the cache using the final probability after caching. Queries with caching off use the same base discounts.
 
 ### 2.1 Discount estimation criterion
 
@@ -713,13 +713,17 @@ with AnyGram().fit(docs) as lm:
 
 ### 5.4 Overlap thresholds for external documents
 
-Let $`q`$ be a nonempty query of length $`L`$. For $`0\le \tau=\mathrm{loo}\le 1`$, an exact whole-document match takes priority. Otherwise, at each position $`i`$ (numbered from 1), find the longest suffix of the query prefix that occurs in training. If it occurs only once, its training position identifies a source document $`e_i`$. Write $`\ell_i`$ for the suffix length. All shorter unique matches ending at this position are contained in this span and have the same source. If the longest match occurs more than once, no shorter match ending here can be unique.
+`loo` accepts finite numbers up to 1. Negative values use full training counts. For $`0\le \tau=\mathrm{loo}\le 1`$, an exact whole-document match takes priority and excludes one copy. `train_bits()` and `delta_bits()` score each model's own training corpus, so all nonnegative thresholds are equivalent there. For an external query with only a partial match, the threshold determines whether to exclude a source document.
+
+Let $`q`$ be a nonempty query of length $`L`$ with no exact whole-document match. At each position $`i`$ (numbered from 1), find the longest suffix of the query prefix that occurs in training. If it occurs only once, its training position identifies a source document $`e_i`$. Write $`\ell_i`$ for the suffix length. All shorter unique matches ending at this position are contained in this span and have the same source. If the longest match occurs more than once, no shorter match ending here can be unique.
 
 $$
 r(q,e)=\frac{1}{L}\left\lvert\bigcup_{i:e_i=e}[i-\ell_i+1,i]\right\rvert.
 $$
 
 Intervals contain integer query positions. Select the earliest training document maximizing $`r(q,e)`$. Exclude it only when the maximum is positive and at least $`\tau`$. Exclusion removes the entire source document using §5.1–5.3, while prediction still follows $`q`$. In particular, at `loo=1`, spans from one source must cover all query positions. The spans can come from separate locations in that source.
+
+For example, train on `[[0, 1, 2], [0, 1, 2], [1, 3, 4]]`. The third document uniquely covers both positions of `[3, 4]`, so it is excluded even at `loo=1`. In `[3, 0]` only `3` has a unique source: `loo=0.5` excludes the third document and `loo=0.51` retains all three. The query `[0, 1]` matches both duplicates, giving zero unique coverage and retaining all three even at `loo=0`.
 
 ## 6. Document-prefix cache (`cache`)
 

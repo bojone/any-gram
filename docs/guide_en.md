@@ -2,7 +2,7 @@
 
 # User guide and API reference
 
-[Setup](#1-installation-and-setup) · [Training and evaluation](#2-training-and-evaluation) · [Corpus input](#3-corpus-input) · [Replacement and pruning](#4-replacement-and-pruning) · [Prediction and generation](#5-prediction-and-generation) · [Saving and loading](#6-saving-and-loading) · [API reference](#7-api-reference)
+[Setup](#1-installation-and-setup) · [Training and evaluation](#2-training-and-evaluation) · [Corpus input](#3-corpus-input) · [Sequence replacement and corpus editing](#4-sequence-replacement-and-corpus-editing) · [Prediction and generation](#5-prediction-and-generation) · [Saving and loading](#6-saving-and-loading) · [API reference](#7-api-reference)
 
 `AnyGram` accepts integer token IDs grouped by document. Training, queries, and edits use the same ID mapping. Tokenization and decoding are external to the model. Each Python example runs independently.
 
@@ -40,7 +40,7 @@ The first call to `AnyGram()` or `AnyGram.load()` compiles `_core.cpp` if no sui
 
 ### 2.1 Model fitting and evaluation metrics
 
-`fit()` builds a compact suffix index and calibrates **408** gates in one leave-one-document-out pass over the corpus: 84 base discount gates and 324 document-prefix cache gates. The unbounded-order objective jointly calibrates 397 gates (84 base and 313 higher-order cache gates). A separate unigram objective calibrates the remaining 11 cache gates. Calibration collects attributions at the built-in prior and takes one projected fixed-point step. This step guarantees neither monotonic improvement nor a stationary point.
+`fit()` builds the suffix index and calibrates 408 base and document-prefix cache gates in one leave-one-document-out pass. Fit once and select `order` and `cache` at query time. See [Algorithm](algorithm_en.md) for the objectives and the single calibration step.
 
 `vocab_size` must cover every ID used in training and queries. The example vocabulary maps `春 → 0`, `风 → 1`, `雨 → 2`, `雪 → 3` (spring, wind, rain, snow). It requires `vocab_size=4` even though 雪 is absent from training. The test documents 春风 and 春雨风 contain five tokens and 15 UTF-8 bytes in total.
 
@@ -80,7 +80,7 @@ $$
 
 ### 2.2 Document-level leave-one-out scoring
 
-The numeric `loo` argument controls document-level leave-one-out (LOO) scoring. A negative value uses the full training corpus. For a threshold in `[0, 1]`, the scorer can exclude one training document per query, keeping the vocabulary and calibrated gates fixed.
+The numeric `loo` threshold controls document-level leave-one-out (LOO) scoring. It accepts finite integers and floating-point numbers up to `1`, including NumPy scalars, and rejects booleans. A negative value uses the full training corpus. A threshold in `[0, 1]` excludes at most one training document per query, keeping the vocabulary and calibrated gates fixed.
 
 | Evaluation | Call | Training statistics |
 | :--- | :--- | :--- |
@@ -114,7 +114,8 @@ from any_gram import AnyGram
 with AnyGram().fit([[0, 1, 2, 3], [4, 5]], vocab_size=7) as lm:
     query = [[1, 2, 6, 6]]
     assert lm.bits(query, loo=0.5) == lm.bits(query, loo=0)
-    assert lm.bits(query, loo=1) == lm.bits(query, loo=-1)
+    assert lm.bits(query, loo=0.5001) == lm.bits(query, loo=1) == lm.bits(query)
+    assert lm.bits(query, loo=0.5) != lm.bits(query)
     assert lm.bits([[1, 2]], loo=1) > lm.bits([[1, 2]])
 ```
 
@@ -151,10 +152,10 @@ Each document starts with an empty context. Splitting a document changes the ava
 | Form | Document boundaries | Typical use |
 | :--- | :--- | :--- |
 | Nested sequences or an iterable of documents | Each element is a 1D integer sequence. Wrap a single document as `[doc]`. | Short corpora or variable-length documents |
-| 2D NumPy array | Each row is one document | Equal-length documents |
-| `(flat, lengths)` | Two 1D NumPy arrays of all token IDs and the token count of each document | Batch tokenizer output or memory-mapped arrays |
+| 2D integer `ndarray` | Each row is one document | Equal-length documents |
+| `(flat, lengths)` | Two 1D integer `ndarray` objects holding all token IDs and the token count of each document | Batch tokenizer output or memory-mapped arrays |
 
-Packed input requires `sum(lengths) == len(flat)`. A tuple of two NumPy arrays denotes packed input. Use `[a, b]` for two separate documents. The test set in Section 2 has the following representations:
+A tuple of two NumPy arrays denotes packed input and requires `sum(lengths) == len(flat)`. Pass two separate documents as `[a, b]` or, for equal lengths, as `np.stack([a, b])`. The test set in Section 2 has the following representations:
 
 ```text
 docs       = [[0, 1], [0, 2, 1]]
@@ -164,7 +165,7 @@ lengths    = [2, 3]
 byte_lens  = [6, 9]
 ```
 
-Compute `lengths = np.diff(offsets)`. Python can pass C-contiguous `uint32` or nonnegative `int32` arrays for `flat` and `lengths` directly to C++. The index, internal corpus, and temporary arrays require additional memory. A document iterator is first packed in memory. Each document’s tokens are copied into the packed buffer before requesting the next document, so a generator can refill and `yield` the same array repeatedly.
+Compute `lengths = np.diff(offsets)`. Python can reuse the data buffer of a 2D ID matrix or a packed `flat` or `lengths` array if it is aligned, C-contiguous, and either `uint32` or nonnegative `int32`. A 2D input needs a separate array of row lengths. The index, internal corpus, and temporary arrays require additional memory. A document iterator is first packed in memory. Each document’s tokens are copied into the packed buffer before requesting the next document, so a generator can refill and `yield` the same array repeatedly.
 
 ### BytePiece and memory-mapped input
 
@@ -203,77 +204,79 @@ with TemporaryDirectory() as folder:
 
 BytePiece assigns the IDs here, so they differ from the four-token vocabulary in Section 2. If the encoded arrays are already in memory, call `lm.fit(pack(train), vocab_size=tok.vocab_size)` directly without writing them to disk.
 
-## 4. Replacement and pruning
+## 4. Sequence replacement and corpus editing
 
-### 4.1 Replacement rules and loss deltas
+A `p → q` rule `(old, new)` replaces `p` consecutive tokens with `q` tokens. Both sides are nonempty 1D sequences of IDs. `old` uses the current vocabulary; `new` can introduce IDs. Growing and pruning a vocabulary are opposite directions of the same operation: merge a sequence into a new token (Grow), or split a token into existing ones (Prune). To compare tokenizations, ensure both sides decode to identical bytes.
 
-`delta_bits()` evaluates each rule independently against the current training corpus, leaving the corpus intact. It returns changes in total bits in input order. For the vocabulary `a → 0`, `b → 1`, `ab → 2`, `ba → 3`, the rule `([2], [0, 1])` splits `ab` into `a` and `b`.
+`delta_bits()` returns the change in total training bits (after minus before) for each rule in input order. `delta_bpb()` divides these changes by the original byte count of the entire training corpus. **Negative values mean savings. Each candidate is evaluated independently on the same corpus. Only `replace()` applies an edit.**
 
-$$
-\Delta L_r = L(\text{after rule } r) - L(\text{before}), \qquad
-\Delta\mathrm{BPB}_r = \frac{\Delta L_r}{B}.
-$$
+### 4.1 Mixed batch: estimate, verify, and apply
 
-**Negative values mean fewer bits.** The denominator for `delta_bpb()` is the original byte count of the entire training set. To compare tokenizations, ensure the two sides of a rule decode to the same text. This check belongs to the tokenizer because the model sees only IDs.
+The training texts `baaba`, `baaabab`, `ba`, and `babaa` total 19 bytes. The initial vocabulary contains IDs 0–3. The decoding table also lists the candidate `aba` (ID 4). At unbounded order with `loo=1`, compare a split, a merge, a boundary shift, and a new token. Select one rule using the refitted scores with caching enabled.
 
 ```python
 import numpy as np
 from any_gram import AnyGram
 
-pieces = [b'a', b'b', b'ab', b'ba']
-train = [[2, 1], [2, 3], [0, 1, 3], [0, 1, 0, 1]]
-size = sum(len(pieces[w]) for doc in train for w in doc)
-rules = [([2], [0, 1]), ([3], [1, 0])]
+pieces = [b'a', b'b', b'ab', b'ba', b'aba']
+train = [[1, 0, 2, 0], [3, 0, 2, 0, 1], [1, 0], [3, 3, 0]]
+names = ['split', 'merge', 'shift', 'grow']
+rules = [
+    ([2], [0, 1]),     # ab -> a | b
+    ([1, 0], [3]),     # b | a -> ba
+    ([2, 0], [0, 3]),  # ab | a -> a | ba
+    ([2, 0], [4]),     # ab | a -> aba
+]
 
-with AnyGram().fit(train) as lm:
-    before = lm.train_bpb(size)
-    estimate = lm.delta_bpb(rules, size)
-    refit = lm.delta_bpb(rules, size, exact=True)
-    print(estimate.round(4), refit.round(4))
-    best = int(np.argmin(refit))
-    if refit[best] < 0:
+def decode(ids):
+    return b''.join(pieces[i] for i in ids)
+
+assert all(decode(x) == decode(y) for x, y in rules)
+B = sum(len(decode(doc)) for doc in train)
+with AnyGram().fit(train, vocab_size=4) as lm:
+    refit = {}
+    print('cache  rule      fast    refit')
+    for cache in (False, True):
+        fast = lm.delta_bpb(rules, B, loo=1, cache=cache)
+        refit[cache] = lm.delta_bpb(rules, B, loo=1, cache=cache, exact=True)
+        for name, a, b in zip(names, fast, refit[cache]):
+            print(f'{cache!s:5}  {name:5}  {a:+.4f}  {b:+.4f}')
+
+    best = int(refit[True].argmin())
+    if refit[True][best] < 0:
+        before = lm.train_bpb(B, loo=1, cache=True)
         hits = lm.replace(*rules[best])
-        after = lm.train_bpb(size)
-        print(best, hits, f'{before:.4f} -> {after:.4f}')
+        after = lm.train_bpb(B, loo=1, cache=True)
+        assert np.isclose(after - before, refit[True][best])
+        print(names[best], hits, lm.vocab_size, lm.total_tokens, f'{before:.4f} -> {after:.4f}')
 ```
 
 ```text
-[-0.1681 -0.2923] [-0.4911 -0.4483]
-0 2 1.7234 -> 1.2323
+cache  rule      fast    refit
+False  split  -0.0033  -0.0988
+False  merge  -0.0379  +0.3932
+False  shift  -0.1442  -0.1799
+False  grow   -0.1300  -0.2008
+True   split  -0.0142  -0.1193
+True   merge  -0.0385  +0.3937
+True   shift  -0.1403  -0.1634
+True   grow   -0.1390  -0.2079
+grow 2 5 12 1.3859 -> 1.1780
 ```
 
-The fast estimate ranks the second rule first. After recalibration, the first rule saves more (0.4911 BPB). It splits both occurrences of `ab` into `a` and `b`, increasing the training set from 11 to 13 tokens for the same 15 bytes.
+With either cache setting, `fast` ranks `shift` first, while `refit` favors `grow`. Both rules compete for the same two occurrences of `ab | a`, so their deltas cannot be added. Applying `grow` replaces both with ID 4. The vocabulary grows from 4 to 5 and the token count drops from 14 to 12 for the same 19 bytes. With caching enabled, BPB drops by 0.2079.
 
-### 4.2 Fast estimates and recalibration
+### 4.2 Candidate screening and verification
 
-- `exact=False` holds calibrated gates fixed and selects a fast path according to the query order and options:
-  - `order=1, cache=False`: exact [unigram count formula](perturbation_en.md#41-unigram-count-formula).
-  - `order=1, cache=True`: when the entire batch consists of in-vocabulary single-token splits with 2–256 output tokens, the unigram prefix-cache path uses a moment approximation for the delta, including with `loo=1`.
-  - `order=2`: bigram fast path sharing base statistics for in-vocabulary rules within the stream-length limit.
-  - Finite `order>=3`: lightweight index update for in-vocabulary rules.
-  - `order='inf'`: batched perturbation supports either cache setting for LOO scoring. With full training counts it requires `cache=True`.
-- `exact=True` edits a corpus copy per rule, rebuilds the index, and runs full recalibration, matching a fresh `fit()` or rescoring after `replace()`. At order one with the prefix cache off, both modes use the unigram count formula.
-- **Pruning.** Rank the estimates and verify several candidates with `exact=True` because recalibration can change their ranking. Measure joint edits on the edited corpus and evaluate BPB on an independently retokenized held-out set.
+The default `exact=False` prefers fast paths and can fall back to per-rule refits. Check several candidates with `exact=True`, which rebuilds the index and recalibrates the model on a separate corpus copy for each rule. At order one with caching disabled, both modes use an exact count formula. See [Replacement perturbation §1.4](perturbation_en.md#14-evaluation-paths-for-rule-batches) for order-specific conditions, mixed batches, and fallbacks.
 
-**Batch eligibility.** The unbounded fast path accepts mixed batches of splits, merges, equal-length edits and new IDs, with 1–256 tokens on each side. Without the prefix cache, it requires `loo >= 0` and excludes in-vocabulary splits containing the source token on the right. See [Replacement perturbation](perturbation_en.md) for limits and fallback paths.
+Reassess the remaining candidates on the new corpus after each edit. For a sequence of edits, measure the actual total change and evaluate BPB on an independent held-out set tokenized with the new scheme.
 
 ### 4.3 `replace()` and index rebuilding
 
-Use nonempty 1D sequences on both sides. IDs in `old` must belong to the current vocabulary; `new` may introduce IDs. `replace()` selects non-overlapping matches from left to right within each document. It scans the input for matches without rescanning inserted tokens. For example, `[0, 0]` matches only once in `[0, 0, 0]`.
+`replace(old, new)` selects non-overlapping matches from left to right within each document and returns the hit count. Inserted tokens can match only on a subsequent call. For example, `[0, 0]` matches only once in `[0, 0, 0]`.
 
-```python
-from any_gram import AnyGram
-
-train = [[0, 0, 0], [0]]
-with AnyGram().fit(train) as lm:
-    assert lm.replace([0, 0], [1]) == 1
-    assert lm.total_tokens == 3 and lm.vocab_size == 2
-    assert lm.replace([1, 0], [2]) == 1
-    assert lm.total_tokens == 2 and lm.vocab_size == 3
-    print(lm.train_bits())
-```
-
-The two edits produce `[[1, 0], [0]]` and then `[[2], [0]]`. An effective edit immediately updates the token count and vocabulary size. Consecutive edits take effect in order. The next operation requiring an index—such as scoring or saving—rebuilds the index once and recalibrates the model. The vocabulary can grow; unused IDs remain allocated. To remove entries or renumber IDs, update the tokenizer and refit on the corresponding corpus.
+Consecutive edits take effect in call order. Each effective edit updates `total_tokens` and `vocab_size` immediately. The next query or save that needs the index rebuilds it once and recalibrates the model. The vocabulary can grow; unused IDs remain allocated. To remove entries or renumber IDs, update the tokenizer and refit on the corresponding corpus.
 
 ## 5. Prediction and generation
 
@@ -338,7 +341,7 @@ with AnyGram().fit([[0, 1, 2], [1, 0, 2]]) as lm:
 | `True` | Always include the cache parameters, recalibrating them first if needed. |
 | `False` | Save only the base model. Cache parameters already in memory remain available. |
 
-After loading a base-only file, the first query that needs cache parameters, access to `cache_params`, or a call to `save(path, cache=True)` triggers reconstruction. The model recalibrates the cache gates from the stored corpus. Parallel summation order can affect the last few digits. Each query computes document-local statistics from its own prefix. Store the tokenizer and original byte counts separately.
+After loading a base-only file, a query with `cache=True` rebuilds the missing cache parameters from the stored corpus only when it uses a nonempty document prefix. `ntp([])`, `gen([], max_tokens=1)`, and scoring batches with at most one token per document all skip reconstruction. Reading `cache_params` or calling `save(path, cache=True)` also rebuilds missing parameters. Parallel summation order can affect the last few digits. Each query computes document-local statistics from its own prefix. Store the tokenizer and original byte counts separately.
 
 ```python
 from pathlib import Path
@@ -411,8 +414,7 @@ free() -> None
 - For finite `order`, pass an integer from `1` through `2**31 - 1`. For unbounded order, pass `'inf'`, `'infinity'`, positive floating-point infinity, or `None`. `bits`, `bpb`, `train_bits`, and `train_bpb` return a `float` for a single order or a 1D `float64` array in the requested order for a nonempty sequence.
 - `bits(..., token_wise=True)` accepts one order and returns a list of 1D `float64` arrays, one per document. `ppl`, `delta_*`, `ntp`, and `gen` also require a single order. `delta_*` returns a `float64` array with one value per rule. `ntp` returns a `float64` array of length `vocab_size`.
 - `byte_lens` must contain finite nonnegative values with a positive sum whenever tokens are present. An empty test set has zero total bits and PPL 1 by convention.
-- `loo` accepts finite integers and floating-point numbers up to `1`, including NumPy scalars. Booleans are rejected. `cache`, `token_wise`, `exact`, and `verify` accept `bool` or `np.bool_`. The `cache` argument of `save()` also accepts `None`.
-- For direct C ABI calls, the final flag argument of `ag_score_ex` and `ag_score_delete_words_ex` accepts only `0` (base model) or `1` (enable the document-prefix cache).
+- `loo` is a [numeric threshold](#22-document-level-leave-one-out-scoring). `cache`, `token_wise`, `exact`, and `verify` accept `bool` or `np.bool_`. The `cache` argument of `save()` also accepts `None`.
 
 ### Read-only properties
 

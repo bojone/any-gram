@@ -44,7 +44,7 @@ $$
 
 ## 2. Fitting and storage
 
-Each training set runs in a fresh process with pretokenized contiguous `uint32` arrays `(flat, lengths)`. After constructing the model, we time a single `fit()` call that builds the index and jointly calibrates 84 base and 324 cache parameters. Both settings and all query orders share this fit. `VmHWM` is the process high-water mark at the end of fitting, including input and workspace. RSS is the resident process memory after releasing the input arrays.
+Each training set runs in a fresh process with pretokenized contiguous `uint32` arrays `(flat, lengths)`. After constructing the model, we time a single `fit()` call that builds the index and calibrates 84 base and 324 cache parameters in one leave-one-out pass. Both settings and all query orders share this fit. `VmHWM` is the process high-water mark at the end of fitting, including input and workspace. RSS is the resident process memory after releasing the input arrays.
 
 | Training set | `fit()` (s) | VmHWM (MiB) | RSS (MiB) | Base file (MiB) | Default file (MiB) |
 | :--- | ---: | ---: | ---: | ---: | ---: |
@@ -152,7 +152,7 @@ Each batch and setting starts in a fresh process that loads the default file. Ti
 | 300M | 28,977 | 27.72 | 35.57 | 2,735 | 2,749 |
 | 900M | 29,551 | 75.11 | 119.73 | 7,946 | 7,931 |
 
-Increasing the batch from 60 to 28,977 rules on 300M multiplied the candidate count by about 483. Scoring time grew by a factor of 5.41 for Base and 5.56 for Base + Cache. The rules share a corpus scan. Mixing in other rule types may change the computation path for the entire batch; see [Perturbation](perturbation_en.md).
+On 300M, increasing the batch from 60 to 28,977 rules (about 483×) increased scoring time by 5.41× for Base and 5.56× for Base + Cache. Each batch shares one corpus scan across rules, but the two batches use different [accumulator layouts](implementation_en.md#42-shared-computation-in-batch-perturbation-evaluation): sparse for 60 rules ($`24K \lt V`$) and dense for the full batch ($`24K \ge V`$). Mixing in other rule types can also change the [evaluation path for the whole batch](perturbation_en.md#14-evaluation-paths-for-rule-batches).
 
 ![Batch time on 16 threads and error and agreement for 48 rules against fixed gates and per-rule refits](assets/perf_perturbation_overview.svg)
 
@@ -250,34 +250,41 @@ def inference(lm, prefix, cache):
 def bench(train, test, n_bytes, vocab, rules, prefix, threads=2):
     orders = [1, 2, 3, 4, 5, 6, 8, 16, 'inf']
     with TemporaryDirectory() as folder:
-        path = Path(folder) / 'model.agm'
+        base, full = Path(folder) / 'base.agm', Path(folder) / 'full.agm'
+        expected = {}
         with AnyGram(n_threads=threads) as lm:
             t = perf_counter()
             lm.fit(train, vocab_size=vocab)
             print('fit (s):', perf_counter() - t)
-            t = perf_counter()
-            lm.save(path)
-            print('save (s), file (B):', perf_counter() - t, path.stat().st_size)
-            expected = {}
+            for path, mode in ((base, False), (full, None)):
+                t = perf_counter()
+                lm.save(path, cache=mode)
+                print(path.name, 'save (s), file (B):', perf_counter() - t, path.stat().st_size)
             for cache in (False, True):
                 curve = lm.bpb(test, n_bytes, order=orders, cache=cache)
                 expected[cache] = curve[-1]
                 print(cache, 'BPB:', curve.round(6))
-                t = perf_counter()
-                deltas = lm.delta_bits(rules, loo=1, cache=cache)
-                print('delta_bits (s), rules:', perf_counter() - t, len(deltas))
 
-        for verify in (False, True):
-            times = []
-            for _ in range(3):
-                t = perf_counter()
-                with AnyGram.load(path, n_threads=threads, verify=verify) as lm:
-                    times.append((perf_counter() - t) * 1000)
-            print('verify:', verify, 'load (ms):', median(times))
-        with AnyGram.load(path, n_threads=1) as lm:
-            for cache in (False, True):
+        for path, cache in ((base, False), (full, True)):
+            for verify in (False, True):
+                times = []
+                for _ in range(3):
+                    t = perf_counter()
+                    with AnyGram.load(path, n_threads=threads, verify=verify) as lm:
+                        times.append((perf_counter() - t) * 1000)
+                print(path.name, 'verify:', verify, 'load (ms):', median(times))
+            with AnyGram.load(path, n_threads=threads) as lm:
                 actual = lm.bpb(test, n_bytes, cache=cache)
                 np.testing.assert_allclose(actual, expected[cache], rtol=1e-10)
+
+        for cache in (False, True):
+            with AnyGram.load(full, n_threads=threads) as lm:
+                t = perf_counter()
+                deltas = lm.delta_bits(rules, loo=1, cache=cache)
+                print(cache, 'delta_bits (s), rules:', perf_counter() - t, len(deltas))
+
+        with AnyGram.load(full, n_threads=1) as lm:
+            for cache in (False, True):
                 print(cache, 'ntp (us), gen (tok/s):', inference(lm, prefix, cache))
 
 
@@ -285,7 +292,7 @@ train = [[3, 2, 0, 1] * 8, [0, 1, 2, 3], [3, 2, 3]]
 bench(train, [[3, 2, 3, 0]], 6, 4, [([3], [0, 1])], train[0])
 ```
 
-For your own corpus, pass document lists or pairs of contiguous `uint32` arrays as `train` and `test`. `n_bytes` counts the original held-out bytes. The tables use pretokenized arrays, 16 batch threads and separate processes. Compile the shared library first and time individual calls with the repetition counts in each section. See the [Guide](guide_en.md) for input formats.
+This example demonstrates the calls in one process. Pass [document lists or pairs of contiguous `uint32` arrays](guide_en.md) as `train` and `test`. `n_bytes` counts the original held-out bytes. To reproduce the timings, compile the shared library first, use 16 threads for batch tasks, and time each call as specified in its section. In Section 4.1, load the default file in a fresh process for each batch and setting. Timing immediately after `fit()` may reuse the [in-memory position index](implementation_en.md#73-position-index-and-process-memory).
 
 ### 7.2 Recomputing errors from the CSV
 

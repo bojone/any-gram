@@ -14,11 +14,13 @@ This directory holds standalone helper scripts decoupled from the core library.
 
 ### Command-line usage
 
-Run from the repository root and specify a target path that does not yet exist (the script never modifies the source file and refuses to overwrite an existing target):
+Run from the root of the repository or unpacked source distribution and specify a target path that does not yet exist:
 
 ```bash
 python tools/convert_v1.py old.agm new.agm
 ```
+
+The destination filesystem must support hard links, and you must have permission to create them. The converter reads the source without modifying it and saves the new model in a temporary directory under the destination directory. It then calls `os.link()` to create the target atomically. If the target already exists (including a dangling symbolic link) or another process creates it during conversion, the converter reports an error and leaves that entry intact. It cleans up the temporary directory on success or error.
 
 Options:
 

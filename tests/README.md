@@ -8,33 +8,33 @@
 
 ## 1. 运行测试
 
-在含 `pyproject.toml` 的项目根目录执行。单元测试使用 Python 3.8 及以上版本、NumPy 和标准库 `unittest`。请准备支持 C++17 的 `g++`：即使已经有编译好的模型引擎，绑定测试也会单独调用 `g++` 编译一个小型共享库。
+在含 `pyproject.toml` 的项目根目录执行。单元测试使用 Python 3.8+、NumPy 和标准库 `unittest`。绑定测试会用 `CXX`（默认 `c++`）编译一个小型共享库，需准备支持 C++17 的编译器。
 
 ```bash
 python3 -B -m unittest discover -s tests -v
 python3 -B tests/check_docs.py
 ```
 
-[单元测试](test_any_gram.py)包含 8 个测试类、64 个用例，数据均在本地生成。全部通过时输出 `Ran 64 tests` 和 `OK`。脚本接受类名或 `类名.方法名`，例如单独运行 §3.1 的一阶微扰用例：
+[单元测试](test_any_gram.py)包含 8 个测试类、68 个用例，数据均在本地生成。全部通过时输出 `Ran 68 tests` 和 `OK`。脚本接受类名或 `类名.方法名`，例如单独运行 §3.1 的一阶微扰用例：
 
 ```bash
 python3 -B tests/test_any_gram.py TestPerturbation.test_order1_closed_form_analytical_exactness
 ```
 
-[文档检查](check_docs.py)只使用 Python 标准库，执行 11 项自动校验：数学标记、相对链接、锚点、双语文件配对、`_core.cpp` 文件头区段起始行与文档区段引用、版本号一致、禁用内部代号，以及测试数量与参数维度同步。示例输出和图形排版需分别通过运行示例和查看渲染结果确认。
+[文档检查](check_docs.py)只使用 Python 标准库，执行 11 项自动校验：数学标记、相对链接、锚点、双语文件与 Python、C++ 示例配对、`_core.cpp` 文件头区段起始行与文档区段引用、版本号一致、禁用内部代号，以及测试数量与参数维度同步。示例输出和图形排版需分别通过运行示例和查看渲染结果确认。
 
 ### 测试类与覆盖范围
 
 | 验证项目 | 测试类 | 用例数 |
 | :--- | :--- | ---: |
-| 总分、逐词分数、BPB、困惑度、文档重排 | `TestScoring` | 9 |
+| 总分、逐词分数、BPB、困惑度、文档重排 | `TestScoring` | 10 |
 | 下一词概率或采样 | `TestNtpGen` | 2 |
-| 替换前后的代价差（含一阶缓存、通用替换与高频行一致性） | `TestPerturbation` | 20 |
+| 替换前后的代价差（含一阶缓存、通用替换与高频行一致性） | `TestPerturbation` | 21 |
 | 缓存区段、参数隔离、格式迁移与文件损坏 | `TestPersistence` | 8 |
-| 参数校验、输入格式与编辑 | `TestCoreAPI` | 8 |
+| 参数校验、输入格式与编辑 | `TestCoreAPI` | 10 |
 | 共享模型、线程或子进程 | `TestConcurrency` | 3 |
 | 编译缓存和 C 接口 | `TestBindingAndCABI` | 3 |
-| 数值边界与留一/缓存回归检查 | `TestMathAuditRegressions` | 11 |
+| 数值边界与留一/缓存回归检查 | `TestNumericalStability` | 11 |
 
 下文的**两种模式**指基座（`cache=False`）和启用前缀缓存（`cache=True`）。如无特别说明，测试对比 `loo=-1`（完整训练统计）与 `loo=1`（完全覆盖），中间阈值的含义见[使用指南](../docs/guide.md#22-文档级留一评测)。
 
@@ -92,6 +92,8 @@ with AnyGram().fit(docs, vocab_size=5) as lm:
 
 **`test_unbounded_training_walk_and_refits`**
 
+`test_high_branching_and_shared_source_excerpts` 从同一篇文档中提取 18 段首词不同的相邻摘录。词 0 有 80 个不同后继。测试以删去来源文档、沿用原门控的重建模型为参照，逐词核对打分。
+
 在包含空篇、重复篇和长重复片段的语料上，开启前缀缓存，用 `bits(docs, loo=1, cache=True)` 核对拟合后及重载后的无穷阶训练总分。另对基座分别做一次拆分和一次合并，比较批量和逐条调用 `delta_bits(..., exact=True)` 的结果。
 
 **`test_finite_top_counts_across_orders_and_loo_bins`**
@@ -141,6 +143,10 @@ $$
 
 ### 3.2 重校准与快速估计的验证
 
+**`test_bigram_delta_matches_fixed_gate_rebuild`**
+
+对四条规则分别用 `bytes.replace()` 逐篇改写，重建索引后移植原模型的两组门控，再计算二阶总分。对比留一与完整计数、缓存开与关的四种组合，要求共享计数路径的微扰与重建结果相差不超过 $`10^{-10}`$ 比特。
+
 **`test_delta_bits_sign_and_refit_agreement`**
 
 对 80 篇合成文档应用 `[20] → [1, 2]`。在两种模式下，用另一份模型执行 `replace()`，求改写后与改写前的 `train_bits()` 之差。这个差值与 `delta_bits(..., exact=True)` 的绝对误差须在 $`10^{-8}`$ 比特以内。两条路径均使用无穷阶、`loo=1` 和单线程。
@@ -189,7 +195,7 @@ $$
 
 ### 3.3 边界条件与语料评测
 
-空训练折使用均匀分布。例如，语料仅有 `[0, 1, 2]`、词表大小为 4 时，基座留一代价为每词 2 比特。将 `[0, 1]` 合并为 `[3]` 时，代价减少 2 比特；替换为 `[3, 2]` 时，代价差为零。`test_general_empty_training_fold` 的绝对容差为 $`10^{-12}`$ 比特。
+训练折为空时，基座使用均匀分布，前缀缓存仍可利用篇内统计。例如，语料仅有 `[0, 1, 2]`、词表大小为 4 时，基座留一代价为每词 2 比特。将 `[0, 1]` 合并为 `[3]` 时，代价减少 2 比特；替换为 `[3, 2]` 时，代价差为零。`test_general_empty_training_fold` 的绝对容差为 $`10^{-12}`$ 比特。
 
 其余通用替换用例覆盖连续匹配的共享边界、完整右上下文、新后继去重，以及扩词表后的先验概率。评估剪枝效果时，按相同原文和字节数比较不同词表的 BPB，并另行报告每个 token 对应的原文字节数。参见[替换微扰](../docs/perturbation.md)和[基准测试](../docs/benchmarks.md)。
 
@@ -202,10 +208,10 @@ $$
 `ANYGRAM2` 的文件头为 832 字节，格式版本为 `1`，参数模式标记为 `F408`。测试从偏移 832 逐条读取 24 字节的区段目录项，并核对偏移 15 处标志字节的第 4 位（`0x10`）与唯一可选区段 `0x80000200` 是否一致。
 
 - `fit()` 校准 408 个参数：84 个基座参数与 324 个缓存参数。默认保存包含缓存区段。对于只有篇首的查询（空篇或单词文档、`ntp([])`、`gen([], max_tokens=1)`），启用缓存与基座结果相同。
-- `save(path, cache=False)` 省略缓存区段。重载后执行基座查询再默认保存，文件仍只含基座。以 `cache=True` 查询 6、7 阶后再保存，文件恢复缓存区段，且 `train_bits()` 与 `bits(docs, loo=1)` 的差值四舍五入到小数点后 10 位为零。
+- `save(path, cache=False)` 省略缓存区段。重载后执行基座查询及没有可用前缀的缓存查询，再默认保存，文件仍只含基座。以 `cache=True` 查询 6、7 阶后再保存，文件恢复缓存区段，且 `train_bits()` 与 `bits(docs, loo=1)` 的差值四舍五入到小数点后 10 位为零。
 - 对只有空篇和单词文档的语料，调用 `replace()` 增加篇长后，默认保存仍应包含缓存区段。
 
-**`test_save_load_roundtrip_and_no_compact_kwarg`**
+**`test_save_load_roundtrip`**
 
 调用默认 `save(path)` 后，分别按 `verify=False` 和 `verify=True` 加载。要求词表大小和训练 token 数相同，缓存参数逐项相等，两种模式的评测总分差小于 $`10^{-11}`$ 比特，训练留一总分差小于 $`10^{-10}`$ 比特。
 
@@ -238,7 +244,7 @@ $$
 
 **`test_convert_v1`**
 
-0.2.0 的加载器拒绝直接打开 0.1.3 的 `ANYGRAM1` 文件。测试验证[转换工具](../tools/convert_v1.py)对 2/4 字节 token 流、64 位布局、空文档、覆盖保护和损坏文件的处理。对转换结果与直接 `fit()` 的模型，逐项比较基座和缓存参数、两种模式的评测分数、训练留一分数与下一词分布。一阶专用旧文件仅含词频，转换工具应拒绝转换。
+0.2.0 的加载器拒绝直接打开 0.1.3 的 `ANYGRAM1` 文件。测试验证[转换工具](../tools/convert_v1.py)对 2/4 字节 token 流、64 位布局、空文档、并发创建与悬空符号链接的覆盖保护和损坏文件的处理。对转换结果与直接 `fit()` 的模型，逐项比较基座和缓存参数、两种模式的评测分数、训练留一分数与下一词分布。一阶专用旧文件仅含词频，转换工具应拒绝转换。
 
 **`test_schema_and_cache_flags`**
 
@@ -252,11 +258,13 @@ $$
 
 | 测试方法 | 检查内容 |
 | :--- | :--- |
-| `test_version_api_surface_and_diagnostics` | 版本号（`0.2.0`）、公开名称、只读的 `vocab_size` 与 `total_tokens`，以及 `base_params` 的形状 `(7, 4, 3)` 和有限性。 |
-| `test_cache_signatures_and_defaults` | 核对 10 个公开方法的参数顺序。打分、预测、生成和微扰默认 `cache=False`；保存签名为 `save(path, cache=None)`。 |
+| `test_version_and_model_properties` | 版本号（`0.2.0`）、公开名称、只读的 `vocab_size` 与 `total_tokens`，以及 `base_params` 的形状 `(7, 4, 3)` 和有限性。 |
+| `test_public_api_signatures` | 核对 10 个公开方法的参数顺序。打分、预测、生成和微扰默认 `cache=False`；保存签名为 `save(path, cache=None)`。 |
 | `test_constructor_validation_unfitted_and_freed_errors` | 构造参数与 `n_threads` 的取值范围；未拟合及 `free()` 后，访问参数、打分、预测、编辑、微扰和保存等操作应抛出 `RuntimeError`。 |
 | `test_single_vocab_empty_corpus_and_repeated_expanding_replace` | 空训练集显式指定词表时返回均匀分布；单词项词表的预测代价为零；连续替换使词表大小从 4 变为 5 再到 8，并核对命中数和 token 数。 |
 | `test_pack_edge_cases_int32_zero_copy_loo_and_bpb` | 两个列表组成的元组按两篇文档读取；两个一维 NumPy 数组组成的元组表示 `(flat, lengths)`。用 `np.shares_memory` 检查连续 `uint32` 和非负 `int32` 数组的复用，并检查负 ID、`loo` 类型和 `byte_lens`。 |
+| `test_matrix_inputs_and_alignment` | 检查二维输入的篇长、步幅、空行、字节序、对齐和缓冲区复用。 |
+| `test_validation_before_consuming_inputs` | 核对选项校验先于迭代器消费，检查 NumPy 标量类型和混入布尔值的 ID 序列。 |
 
 ### 5.2 线程与进程
 
@@ -275,9 +283,9 @@ $$
 
 **`test_binding_readonly_fallback_flock_and_shlex_cxx`**
 
-在临时目录中将模拟包目录设为只读，检查是否回退到 `$XDG_CACHE_HOME/any-gram`，并用 `CXX='g++ -O3'` 编译小型共享库。加载后调用加法函数，检查 `20 + 22 = 42`。在有 `fcntl` 的平台上，另一路测试模拟 `flock` 返回 `ENOLCK`，用复制已有共享库的方式检查回退流程。
+将模拟包目录设为只读，验证程序能在 `$XDG_CACHE_HOME/any-gram` 编译并复用动态库。编译命令附带 `-O3`，在子进程中调用加法函数核对 `20 + 22 = 42`，子进程退出后再清理文件。在有 `fcntl` 的平台上，另模拟 `flock` 返回 `ENOLCK`，通过指向已有动态库的符号链接验证回退流程。
 
-如果失败在目录选择，检查当前用户能否写入只读目录。如果失败在 `TemporaryDirectory` 的清理阶段并提示 `Directory not empty`，检查 `TMPDIR` 所在的文件系统。部分 FUSE 挂载盘会把仍被加载的共享库暂存为隐藏文件。这种情况下将 `TMPDIR` 指向本机可写、可加载共享库的临时目录，再运行该用例。
+运行该用例的用户应受目录只读权限约束，临时目录应允许加载动态库。
 
 **`test_bytepiece_trainer_callbacks`**
 
@@ -289,7 +297,7 @@ $$
 
 **`test_c_abi_null_pointers_and_exports`**
 
-核对 Python 绑定的 18 个原生符号及参数个数，其中 13 个供 `AnyGram` 使用，5 个供 BytePiece 训练器调用。参数个数查询须分别返回 84 和 324。逐一测试 10 个返回错误消息的接口在收到空指针时是否触发 `ValueError`。另检查已停用的符号不可用，且非法替换 ID 导致操作失败后，训练总分与操作前一致。
+将 C++ 源码中 `ag_*` 导出声明与 18 个绑定符号对照，核对参数个数。门控个数须分别为 84 和 324。对 10 个返回错误消息的接口逐一检查空指针。非法 ID 和缺失的篇长数组须触发 `ValueError`，并保持原训练总分。
 
 ## 6. 原生代码检查
 

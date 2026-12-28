@@ -2,7 +2,7 @@
 
 # 使用指南与 API 参考
 
-[安装](#1-安装与环境检查) · [训练与评测](#2-训练与评测) · [语料输入](#3-语料输入) · [替换与剪枝](#4-替换与剪枝) · [预测与生成](#5-预测与生成) · [保存与加载](#6-保存与加载) · [接口速查](#7-接口速查)
+[安装](#1-安装与环境检查) · [训练与评测](#2-训练与评测) · [语料输入](#3-语料输入) · [序列替换与语料编辑](#4-序列替换与语料编辑) · [预测与生成](#5-预测与生成) · [保存与加载](#6-保存与加载) · [接口速查](#7-接口速查)
 
 `AnyGram` 接收按文档分组的整数 token ID。训练、查询和语料编辑使用同一套 ID 映射，分词与解码由外部分词器负责。各节 Python 示例可独立运行。
 
@@ -40,7 +40,7 @@ python -c "import any_gram as ag; print(ag.__version__); print(ag.AnyGram().fit(
 
 ### 2.1 模型拟合与评测指标
 
-`fit()` 构建紧凑后缀索引，并在一次全语料文档级留一扫描中校准 **408** 个门控参数：84 个基座折扣门控和 324 个文档前缀缓存门控。无穷阶目标联合校准其中的 397 个门控（84 个基座门控和 313 个高阶缓存门控），独立的一阶目标校准其余 11 个缓存门控。校准从内置先验出发，收集各门控的归因并做一次投影不动点更新。这一步不保证目标单调改善或更新后达到驻点。
+`fit()` 构建后缀索引，在一次文档级留一扫描中校准基座与文档前缀缓存的 408 个门控参数。拟合一次后，可在查询时选择 `order` 和 `cache`。校准目标和单步更新见[算法原理](algorithm.md)。
 
 `vocab_size` 需覆盖训练和查询时的全部 ID。示例词表为 `春 → 0`、`风 → 1`、`雨 → 2`、`雪 → 3`；即使训练集未出现「雪」，仍指定 `vocab_size=4`。测试集「春风」和「春雨风」共 5 个 token、15 个 UTF-8 字节。
 
@@ -80,7 +80,7 @@ $$
 
 ### 2.2 文档级留一评测
 
-数值参数 `loo` 控制文档级留一评测（leave-one-out，LOO）。负数表示使用完整训练集；取 `[0, 1]` 内的阈值时，每篇查询至多从训练统计中扣除一篇文档，词表和已校准的门控保持固定。
+`loo` 是文档级留一评测（leave-one-out，LOO）的数值阈值，接受不大于 `1` 的有限整数或浮点数（含 NumPy 标量），拒绝布尔值。负数使用完整训练集；取 `[0, 1]` 内的阈值时，每篇查询至多从训练统计中扣除一篇文档，词表和已校准的门控保持固定。
 
 | 评测任务 | 调用方式 | 训练统计 |
 | :--- | :--- | :--- |
@@ -114,7 +114,8 @@ from any_gram import AnyGram
 with AnyGram().fit([[0, 1, 2, 3], [4, 5]], vocab_size=7) as lm:
     query = [[1, 2, 6, 6]]
     assert lm.bits(query, loo=0.5) == lm.bits(query, loo=0)
-    assert lm.bits(query, loo=1) == lm.bits(query, loo=-1)
+    assert lm.bits(query, loo=0.5001) == lm.bits(query, loo=1) == lm.bits(query)
+    assert lm.bits(query, loo=0.5) != lm.bits(query)
     assert lm.bits([[1, 2]], loo=1) > lm.bits([[1, 2]])
 ```
 
@@ -151,10 +152,10 @@ cache=True: 0.555534
 | 形式 | 文档边界 | 适用场景 |
 | :--- | :--- | :--- |
 | 嵌套序列或文档迭代器 | 每个元素是一维整数序列，单篇写作 `[doc]` | 短语料或变长文档 |
-| 二维 NumPy 数组 | 每一行是一篇文档 | 等长文档 |
-| `(flat, lengths)` | 两个一维 NumPy 数组，分别保存全部 ID 和每篇的 token 数 | 分词器批量输出或内存映射数组 |
+| 二维整型 `ndarray` | 每一行是一篇文档 | 等长文档 |
+| `(flat, lengths)` | 两个一维整型 `ndarray`，分别保存全部 ID 和每篇的 token 数 | 分词器批量输出或内存映射数组 |
 
-打包输入须满足 `sum(lengths) == len(flat)`。两个 NumPy 数组组成的二元组按打包形式解析；两篇独立文档应写作 `[a, b]`。第 2 节测试集的各项数据如下：
+两个 NumPy 数组组成的二元组按打包形式解析，须满足 `sum(lengths) == len(flat)`。两篇独立文档可写作 `[a, b]`，等长时也可传入 `np.stack([a, b])`。第 2 节测试集的各项数据如下：
 
 ```text
 docs       = [[0, 1], [0, 2, 1]]
@@ -164,7 +165,7 @@ lengths    = [2, 3]
 byte_lens  = [6, 9]
 ```
 
-`lengths = np.diff(offsets)`。当 `flat` 和 `lengths` 是 C 连续的 `uint32` 或非负 `int32` 数组时，Python 可把这两个缓冲区直接传给 C++。建模时仍需要内存存放索引、内部语料和临时数组。文档迭代器会先在内存中打包；每次取下一篇前，当前篇的 token 已复制到打包缓冲区，因此生成器可以反复填充并 `yield` 同一个数组。
+`lengths = np.diff(offsets)`。对于二维 ID 矩阵或打包形式的 `flat`、`lengths`，若数组对齐、C 连续且类型为 `uint32` 或非负 `int32`，可直接复用其数据缓冲区。二维输入另行生成篇长数组。建模时仍需分配索引、内部语料和临时数组。文档迭代器会先在内存中打包；每次取下一篇前，当前篇的 token 已复制到打包缓冲区，因此生成器可以反复填充并 `yield` 同一个数组。
 
 ### BytePiece 与内存映射输入
 
@@ -203,77 +204,79 @@ with TemporaryDirectory() as folder:
 
 这里的 ID 由 BytePiece 分配，与第 2 节的四词词表不同。若分词结果已经是连续数组，可直接使用 `lm.fit(pack(train), vocab_size=tok.vocab_size)`，省去写文件的步骤。
 
-## 4. 替换与剪枝
+## 4. 序列替换与语料编辑
 
-### 4.1 替换规则与损失增量
+一条 `p → q` 规则 `(old, new)` 把连续的 `p` 个 token 换成 `q` 个。两侧均为非空一维 ID 序列。`old` 来自当前词表，`new` 可引入新 ID。扩词（Grow）与剪枝（Prune）是同一操作的两个方向：把一串词合成新词，或把一个词拆回已有词。比较分词方案时，调用者须保证两侧解码出的字节完全相同。
 
-`delta_bits()` 对每条规则独立计算训练集总比特数的变化，按输入顺序返回结果。计算期间训练语料保持不变。例如，词表为 `a → 0`、`b → 1`、`ab → 2`、`ba → 3` 时，拆分 `ab` 的规则为 `([2], [0, 1])`。
+`delta_bits()` 按输入顺序返回每条规则引起的训练集总比特数变化（改写后减改写前）。`delta_bpb()` 再除以整份训练集的原文字节数。**负值表示节省。每条候选都从同一份语料独立评估，只有 `replace()` 才执行改写。**
 
-$$
-\Delta L_r = L(\text{after rule } r) - L(\text{before}), \qquad
-\Delta\mathrm{BPB}_r = \frac{\Delta L_r}{B}.
-$$
+### 4.1 混合批次：估计、复核与执行
 
-**负数表示节省比特。** `delta_bpb()` 的分母是整份训练集的原文字节数。用它比较分词方案时，规则两侧应能解码成相同的原文。模型只接收 ID，这一条件由分词器保证。
+训练原文为 `baaba`、`baaabab`、`ba`、`babaa`，共 19 字节。初始词表只有 ID 0～3，解码表另列候选新词 `aba`（ID 4）。以下在无穷阶、`loo=1` 下比较拆分、合并、调整边界和扩词，最后按启用缓存时的复核结果选择一条规则。
 
 ```python
 import numpy as np
 from any_gram import AnyGram
 
-pieces = [b'a', b'b', b'ab', b'ba']
-train = [[2, 1], [2, 3], [0, 1, 3], [0, 1, 0, 1]]
-size = sum(len(pieces[w]) for doc in train for w in doc)
-rules = [([2], [0, 1]), ([3], [1, 0])]
+pieces = [b'a', b'b', b'ab', b'ba', b'aba']
+train = [[1, 0, 2, 0], [3, 0, 2, 0, 1], [1, 0], [3, 3, 0]]
+names = ['split', 'merge', 'shift', 'grow']
+rules = [
+    ([2], [0, 1]),     # ab -> a | b
+    ([1, 0], [3]),     # b | a -> ba
+    ([2, 0], [0, 3]),  # ab | a -> a | ba
+    ([2, 0], [4]),     # ab | a -> aba
+]
 
-with AnyGram().fit(train) as lm:
-    before = lm.train_bpb(size)
-    estimate = lm.delta_bpb(rules, size)
-    refit = lm.delta_bpb(rules, size, exact=True)
-    print(estimate.round(4), refit.round(4))
-    best = int(np.argmin(refit))
-    if refit[best] < 0:
+def decode(ids):
+    return b''.join(pieces[i] for i in ids)
+
+assert all(decode(x) == decode(y) for x, y in rules)
+B = sum(len(decode(doc)) for doc in train)
+with AnyGram().fit(train, vocab_size=4) as lm:
+    refit = {}
+    print('cache  rule      fast    refit')
+    for cache in (False, True):
+        fast = lm.delta_bpb(rules, B, loo=1, cache=cache)
+        refit[cache] = lm.delta_bpb(rules, B, loo=1, cache=cache, exact=True)
+        for name, a, b in zip(names, fast, refit[cache]):
+            print(f'{cache!s:5}  {name:5}  {a:+.4f}  {b:+.4f}')
+
+    best = int(refit[True].argmin())
+    if refit[True][best] < 0:
+        before = lm.train_bpb(B, loo=1, cache=True)
         hits = lm.replace(*rules[best])
-        after = lm.train_bpb(size)
-        print(best, hits, f'{before:.4f} -> {after:.4f}')
+        after = lm.train_bpb(B, loo=1, cache=True)
+        assert np.isclose(after - before, refit[True][best])
+        print(names[best], hits, lm.vocab_size, lm.total_tokens, f'{before:.4f} -> {after:.4f}')
 ```
 
 ```text
-[-0.1681 -0.2923] [-0.4911 -0.4483]
-0 2 1.7234 -> 1.2323
+cache  rule      fast    refit
+False  split  -0.0033  -0.0988
+False  merge  -0.0379  +0.3932
+False  shift  -0.1442  -0.1799
+False  grow   -0.1300  -0.2008
+True   split  -0.0142  -0.1193
+True   merge  -0.0385  +0.3937
+True   shift  -0.1403  -0.1634
+True   grow   -0.1390  -0.2079
+grow 2 5 12 1.3859 -> 1.1780
 ```
 
-快速估计把第二条规则排在首位。重校准后，第一条规则的收益更高（BPB 降低 0.4911）。它将两处 `ab` 拆成 `a` 和 `b`，训练集从 11 个 token 增至 13 个，原文长度仍为 15 字节。
+两种缓存设置下，快速估计（`fast`）均把 `shift` 排在首位，重拟合（`refit`）后 `grow` 最优。两条规则竞争相同的两处 `ab | a`，各自的增量不能相加。执行 `grow` 后，两处都换成 ID 4，词表从 4 扩到 5，token 数从 14 降到 12，原文仍为 19 字节。启用缓存时 BPB 降低 0.2079。
 
-### 4.2 快速估计与重校准
+### 4.2 候选规则的筛选与复核
 
-- `exact=False` 固定已校准的门控参数，按查询阶数与开关选用专用快速路径：
-  - `order=1, cache=False`：直接使用精确的[一阶计数公式](perturbation.md#41-一阶计数公式)。
-  - `order=1, cache=True`：整批均为词表内单 token 拆分（右侧长度 2～256）时，用矩近似估计一阶前缀缓存增量。即使 `loo=1`，结果也是近似值。
-  - `order=2`：语料流长度在限制内时，对词表内规则使用共享基座统计的二阶专用路径。
-  - 有限阶 `order>=3`：对词表内规则执行轻量索引更新。
-  - `order='inf'`：留一评测时，基座与启用缓存的模型均支持批量微扰；使用完整训练统计时，批量微扰要求 `cache=True`。
-- `exact=True` 对每条规则在语料副本上执行改写、重建索引并重新校准，结果与对改写后语料重新 `fit()` 或 `replace()` 后重打分一致。一阶且关闭前缀缓存时，`exact=False` 与 `exact=True` 均使用一阶计数公式。
-- **剪枝策略**：先按估计值排序，再用 `exact=True` 复核多条候选规则，以免因排序变化错过收益更高的规则。多条规则联合应用后，需重新测量实际增量，并在重新分词的独立留出集上评测 BPB。
+默认 `exact=False` 优先使用快速路径，条件不满足时可回退到逐条重拟合。用 `exact=True` 复核多条候选，在各自的语料副本上重建索引并重新校准。一阶且关闭缓存时，两种模式均用精确计数公式。各阶条件、混合批次与回退规则见[替换微扰 §1.4](perturbation.md#14-批量规则的计算路径)。
 
-**批量计算条件。** 无穷阶快速路径支持拆分、合并、等长替换和引入新 ID，允许混合批次，规则两侧长度各为 1～256。关闭前缀缓存时要求 `loo >= 0`，且词表内拆分的右侧不能含源词。容量限制与回退路径见[替换微扰](perturbation.md)。
+每次执行后，应在新语料上重评其余候选。若连续应用多条规则，需测量改写后的实际总增量，并在按新方案分词的独立留出集上评测 BPB。
 
 ### 4.3 `replace()` 与索引重建
 
-两侧都用非空的一维序列。`old` 中的 ID 必须在当前词表内，`new` 可引入新 ID。`replace()` 在每篇文档中从左到右选取互不重叠的匹配，本次写入的 token 留到下一次调用时再参与匹配。例如 `[0, 0, 0]` 中的 `[0, 0]` 只匹配一次。
+`replace(old, new)` 在每篇文档中从左到右选取互不重叠的匹配，返回命中次数。本次写入的 token 到下一次调用才参与匹配。例如 `[0, 0, 0]` 中的 `[0, 0]` 只匹配一次。
 
-```python
-from any_gram import AnyGram
-
-train = [[0, 0, 0], [0]]
-with AnyGram().fit(train) as lm:
-    assert lm.replace([0, 0], [1]) == 1
-    assert lm.total_tokens == 3 and lm.vocab_size == 2
-    assert lm.replace([1, 0], [2]) == 1
-    assert lm.total_tokens == 2 and lm.vocab_size == 3
-    print(lm.train_bits())
-```
-
-两次改写后的语料依次为 `[[1, 0], [0]]`、`[[2], [0]]`。命中并实际改写后，训练集的 token 数和词表大小立即更新。连续改写按调用顺序生效，下一次查询或保存时集中重建索引并重新校准。词表可扩展，已空出的 ID 保留。若还要删掉词表项或重新编号，需同步更新分词器并据此重新训练。
+连续编辑按调用顺序生效。实际改写后，`total_tokens` 和 `vocab_size` 立即更新，下一次需要索引的查询或保存操作才集中重建索引并重新校准。词表可扩展，已空出的 ID 保留。要移除词表项或重新编号，需同步更新分词器并重新训练。
 
 ## 5. 预测与生成
 
@@ -338,7 +341,7 @@ with AnyGram().fit([[0, 1, 2], [1, 0, 2]]) as lm:
 | `True` | 一定写入缓存参数，必要时先重新校准 |
 | `False` | 仅保存基座，内存中的缓存参数仍可使用 |
 
-从基座文件加载后，首次需要缓存参数的查询、读取 `cache_params` 或调用 `save(path, cache=True)` 会触发重建。模型用文件中的训练语料重新校准缓存参数。并行求和的次序可能影响结果的浮点末位。每次查询的篇内统计由当前前缀重新计算。分词器及原文字节数需另行保存。
+从基座文件加载后，`cache=True` 的查询在实际用到非空文档前缀时才从内置训练语料重建缓存参数。`ntp([])`、`gen([], max_tokens=1)` 和每篇至多含一个 token 的打分都无需重建。读取 `cache_params` 或调用 `save(path, cache=True)` 也会补齐缺失的参数。并行求和的次序可能影响结果的浮点末位。每次查询的篇内统计由当前前缀重新计算。分词器及原文字节数需另行保存。
 
 ```python
 from pathlib import Path
@@ -411,8 +414,7 @@ free() -> None
 - `order` 接受 `1` 至 `2**31 - 1` 的整数表示有限阶，或用 `'inf'`、`'infinity'`、正无穷浮点数、`None` 表示无穷阶。`bits`、`bpb`、`train_bits`、`train_bpb` 在单阶时返回 `float`，非空阶数序列返回按给定顺序排列的 `float64` 一维数组。
 - `bits(..., token_wise=True)` 只接受单阶，返回数组列表，每篇一个 `float64` 一维数组。`ppl`、`delta_*`、`ntp`、`gen` 也只接受单阶。`delta_*` 返回每条规则一个值的 `float64` 数组，`ntp` 返回长度为 `vocab_size` 的 `float64` 数组。
 - `byte_lens` 取有限非负值，有 token 时总字节数必须为正。空测试集总比特数为 0，PPL 按约定为 1。
-- `loo` 接受不大于 `1` 的有限整数或浮点数，包括 NumPy 数值标量，拒绝布尔值。`cache`、`token_wise`、`exact`、`verify` 使用 `bool` 或 `np.bool_`。`save()` 的 `cache` 还接受 `None`。
-- 若直接调用 C ABI，`ag_score_ex` 和 `ag_score_delete_words_ex` 的末尾标志参数只接受 `0`（仅基座）或 `1`（启用文档前缀缓存）。
+- `loo` 是[数值阈值](#22-文档级留一评测)。`cache`、`token_wise`、`exact`、`verify` 使用 `bool` 或 `np.bool_`。`save()` 的 `cache` 还接受 `None`。
 
 ### 只读属性
 

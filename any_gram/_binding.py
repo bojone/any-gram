@@ -12,7 +12,6 @@ import shlex
 import shutil
 import subprocess
 import sys
-import sysconfig
 import tempfile
 
 try:
@@ -43,18 +42,6 @@ def _so_name(source):
     return f'_core.{plat}.{h12}.so'
 
 
-def _prebuilt_path(source):
-    pkg_dir = source.parent
-    ext_suffix = sysconfig.get_config_var('EXT_SUFFIX')
-    candidates = [pkg_dir / f'_core{ext_suffix}'] if ext_suffix else []
-    candidates += [pkg_dir / '_core.so', pkg_dir / '_core.pyd']
-    src_mtime = source.stat().st_mtime
-    for candidate in candidates:
-        if candidate.exists() and candidate.stat().st_mtime >= src_mtime:
-            return candidate
-    return None
-
-
 def _cache_dirs(source_dir):
     dirs = [source_dir]
     xdg = os.environ.get('XDG_CACHE_HOME', '').strip()
@@ -81,9 +68,6 @@ def _is_writable_dir(path):
 
 
 def _resolve_target(source):
-    prebuilt = _prebuilt_path(source)
-    if prebuilt is not None:
-        return prebuilt, False
     so_name = _so_name(source)
     candidates = _cache_dirs(source.parent)
     for directory in candidates:

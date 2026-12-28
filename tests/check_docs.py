@@ -14,9 +14,9 @@ Enforced checks:
   5. No unescaped ``|`` inside inline math on Markdown table rows.
   6. All relative Markdown links/images and HTML ``<a href>`` / ``<img src>`` paths
      and ``#anchor`` targets exist (GitHub-compatible Chinese + English slugs).
-  7. Strict 1:1 bilingual file symmetry (``*.md`` <-> ``*_en.md``).
+  7. Bilingual file pairs and matching Python and C++ examples.
   8. ``any_gram/_core.cpp`` top Section Map matches body chapter banners with zero
-     start-line drift, and section citations in docs refer to valid sections.
+     line-range drift, and section citations in docs refer to valid sections.
   9. Global version consistency across ``pyproject.toml``, ``any_gram/__init__.py``,
      ``README.md``, ``README_en.md``, and ``docs/CHANGELOG.md``.
  10. Internal development codename guard across all ``*.md`` and ``tests/test_any_gram.py``.
@@ -33,16 +33,11 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 _CM_PUNCT_RE = re.compile(r'\\([!"#$%&\'()*+,\-./:;<=>?@\[\\\]^_`{|}~])')
 
-# Constructed via concatenation so this linter never self-matches its own rules.
-_FORBIDDEN_PATTERNS: list[tuple[re.Pattern[str], str]] = [
-    (re.compile(r'any-gram-' + r'mle', re.IGNORECASE), 'internal package codename'),
-    (re.compile('旧' + r'\s*0\.2\.0'), 'internal historical-version reference'),
-    (re.compile(r'(?<![A-Za-z0-9_])V' + '7' + r'(?![A-Za-z0-9_])'), 'internal dev milestone tag'),
-    (re.compile(r'(?<![A-Za-z0-9_])V' + '8' + r'(?![A-Za-z0-9_])'), 'internal dev milestone tag'),
-    (re.compile(r'\bold' + r'\s+0\.2\.0\b', re.IGNORECASE), 'internal historical-version reference'),
-    (re.compile(r'\bR' + r'C\d+\b'), 'internal release-candidate tag'),
-    (re.compile('预' + '发布|' + r'\bpre' + r'release\b', re.IGNORECASE), 'internal prerelease reference'),
-    (re.compile(r'\bAG' + r'MLE1\b'), 'internal format magic codename'),
+_FORBIDDEN_PATTERNS = [
+    (re.compile(r'any-gram-mle|\bAGMLE1\b', re.I), 'internal codename'),
+    (re.compile(r'旧\s*0\.2\.0|\bold\s+0\.2\.0\b', re.I), 'internal historical-version reference'),
+    (re.compile(r'(?<![A-Za-z0-9_])V[78](?![A-Za-z0-9_])|\bRC\d+\b'), 'internal milestone'),
+    (re.compile(r'预发布|\bprerelease\b', re.I), 'internal prerelease reference'),
 ]
 
 
@@ -280,78 +275,55 @@ def check_markdown_file(path: Path, anchor_cache: dict[Path, set[str]]) -> list[
 
 
 def check_bilingual_symmetry(md_files: list[Path]) -> list[str]:
-    """Rule 7: every *.md must have a matching *_en.md partner."""
-    errs: list[str] = []
-    rel_set = {p.relative_to(ROOT) for p in md_files}
-    for rel in sorted(rel_set):
-        if rel.name.endswith('_en.md'):
-            zh = rel.with_name(rel.name[:-6] + '.md')
-            if zh not in rel_set:
-                errs.append(f'{rel}:1: missing Chinese partner {zh}')
-        else:
-            en = rel.with_name(rel.stem + '_en.md')
-            if en not in rel_set:
-                errs.append(f'{rel}:1: missing English partner {en}')
+    """Rule 7: pair the documents and compare their runnable examples."""
+    def examples(path):
+        return re.findall(r'^```(python|cpp)\n(.*?)\n```', path.read_text(encoding='utf-8'), re.M | re.S)
+
+    errs = []
+    for p in md_files:
+        english = p.stem.endswith('_en')
+        peer = p.with_name(p.stem[:-3] + '.md' if english else p.stem + '_en.md')
+        if not peer.is_file():
+            errs.append(f'{p.relative_to(ROOT)}:1: missing translation {peer.name}')
+        elif not english and examples(p) != examples(peer):
+            errs.append(f'{p.relative_to(ROOT)}:1: Python or C++ examples differ from {peer.name}')
     return errs
 
 
 def check_core_navigation() -> list[str]:
-    """Rule 8: _core.cpp top Section Map matches body banners with zero start-line drift."""
+    """Rule 8: verify the section map and citations against the source."""
     core_path = ROOT / 'any_gram' / '_core.cpp'
     rel = core_path.relative_to(ROOT)
     src = core_path.read_text(encoding='utf-8')
     lines = src.splitlines()
     errs: list[str] = []
 
-    header_end = 0
-    for i, line in enumerate(lines):
-        if line.startswith('#include') or line.startswith('#ifndef'):
-            header_end = i
-            break
-    header_lines = lines[:header_end]
-
-    toc_entries: list[tuple[str, int, int]] = []  # (id, listed_start, toc_line)
-    for idx, line in enumerate(header_lines, 1):
-        m = re.match(r'^//\s+\[(\d+[a-z]?)\]\s+L(\d+)(?:-(\d+|end))?\b', line)
-        if m:
-            toc_entries.append((m.group(1), int(m.group(2)), idx))
-
-    body_chapters: list[tuple[str, int]] = []  # (id, banner_start_line)
-    valid_labels: set[str] = set()
+    sections = []
+    toc = []
+    valid_labels = set()
     for idx, line in enumerate(lines, 1):
-        m_ch = re.match(r'^// \[(\d+[a-z]?)\] .+$', line)
-        if m_ch:
-            sec_id = m_ch.group(1)
-            prev_is_rule = idx >= 2 and lines[idx - 2].startswith('// ===')
-            start_ln = idx - 1 if prev_is_rule else idx
-            body_chapters.append((sec_id, start_ln))
-            valid_labels.add(sec_id)
+        entry = re.match(r'^//\s+\[(\d+[a-z]?)\]\s+L(\d+)-(\d+)\s+(.+)$', line)
+        if entry:
+            toc.append((idx, entry[1], int(entry[2]), int(entry[3]), entry[4]))
             continue
-        m_sub = re.match(r'^\s*// (?:---- )?\[(\d+[a-z]?\.\d+)\] .+$', line)
-        if m_sub:
-            valid_labels.add(m_sub.group(1))
+        banner = re.match(r'^\s*// (?:---- )?\[(\d+[a-z]?(?:\.\d+)?)\] (.+)$', line)
+        if not banner:
+            continue
+        label, title = banner.groups()
+        if label in valid_labels:
+            errs.append(f'{rel}:{idx}: duplicate section [{label}]')
+        valid_labels.add(label)
+        if '.' not in label:
+            start = idx - 1 if idx >= 2 and lines[idx - 2].startswith('// ===') else idx
+            sections.append((label, start, title))
 
-    if not toc_entries:
-        errs.append(f'{rel}:1: missing top Section Map in _core.cpp')
-        return errs
-
-    toc_ids = [item[0] for item in toc_entries]
-    body_ids = [item[0] for item in body_chapters]
-    if len(set(toc_ids)) != len(toc_ids):
-        errs.append(f'{rel}:1: duplicate section id in top Section Map')
-    if len(set(body_ids)) != len(body_ids):
-        errs.append(f'{rel}:1: duplicate section banner in _core.cpp body')
-    if toc_ids != body_ids:
-        errs.append(
-            f'{rel}:1: Section Map ids {toc_ids} disagree with body banners {body_ids}'
-        )
-    else:
-        for (sec_id, listed_start, toc_ln), (_, actual_start) in zip(toc_entries, body_chapters):
-            if listed_start != actual_start:
-                errs.append(
-                    f'{rel}:{toc_ln}: Section Map [{sec_id}] lists L{listed_start}, '
-                    f'actual banner starts at L{actual_start}'
-                )
+    if not toc or len(toc) != len(sections):
+        errs.append(f'{rel}:1: expected {len(sections)} entries in the Section Map, got {len(toc)}')
+    for i, (entry, section) in enumerate(zip(toc, sections)):
+        label, start, title = section
+        end = sections[i + 1][1] - 1 if i + 1 < len(sections) else len(lines)
+        if entry[1:] != (label, start, end, title):
+            errs.append(f'{rel}:{entry[0]}: expected Section Map entry [{label}] L{start}-{end} {title}')
 
     for topic in ('implementation', 'perturbation'):
         for suffix in ('', '_en'):
@@ -425,7 +397,6 @@ def check_forbidden_terms(md_files: list[Path]) -> list[str]:
     return errs
 
 
-
 def check_test_and_param_sync(md_files: list[Path]) -> list[str]:
     """Rule 11: check the test count and the public gate arrays in both guides."""
     errs: list[str] = []
@@ -460,7 +431,9 @@ def check_test_and_param_sync(md_files: list[Path]) -> list[str]:
 
 
 def main() -> int:
-    md_files = sorted(p for p in ROOT.rglob('*.md') if '.git' not in p.parts)
+    md_files = sorted(ROOT.glob('*.md'))
+    for folder in ('docs', 'tests', 'tools'):
+        md_files.extend(sorted((ROOT / folder).rglob('*.md')))
     anchor_cache: dict[Path, set[str]] = {}
     errs: list[str] = []
 

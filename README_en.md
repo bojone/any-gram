@@ -24,11 +24,11 @@
 
 </div>
 
-**any-gram** is a statistical language modeling library. A single call to `fit()` builds a shared index for all orders, from unigrams to unbounded context. The base model uses interpolated Modified Kneser–Ney counts. At query time, an optional document-prefix cache adapts predictions to tokens and sequences already seen in the current document.
+**any-gram** is a statistical language modeling library. A single call to `fit()` builds a shared index for all orders, from unigrams to unbounded context. The numeric `loo` threshold controls document-level leave-one-out scoring. To compare tokenizations, you can evaluate splits, merges, boundary shifts, and new tokens in one batch. See the [sequence replacement example](docs/guide_en.md#4-sequence-replacement-and-corpus-editing).
 
 ## Quickstart
 
-Requirements: Linux or macOS, Python 3.8+, and NumPy 1.20+. If no prebuilt shared library is available, the first model construction or load invokes a C++17 compiler (`g++` or `clang++`) to compile the native core in parallel and caches the result.
+Requirements: Linux or macOS, Python 3.8+, and NumPy 1.20+. The first model construction or load compiles the native core with a C++17 compiler (`g++` or `clang++`). Later calls reuse the shared library cached for the same platform and source code.
 
 Install or upgrade from PyPI:
 
@@ -68,15 +68,15 @@ order    base  +cache
 ## Core features
 
 - **Any-order queries.** With `order=n`, the base model uses at most `n-1` preceding tokens. The default `order='inf'` uses all matching suffixes. `bits()` and `bpb()` accept multiple orders in one call.
-- **Leave-one-out and overlap filtering.** A negative `loo` uses the full corpus. A threshold in `[0, 1]` excludes one matching training document per query. Use `loo=1` for whole documents and fully covered excerpts, or a lower threshold for partial overlap. See the [guide](docs/guide_en.md#22-document-level-leave-one-out-scoring).
+- **Leave-one-out and overlap filtering.** External scoring defaults to `loo=-1`; negative values use the full training corpus. Training scores and replacement deltas default to `loo=1`, excluding one copy of each document in turn. For external queries a threshold in `[0, 1]` excludes at most one matching training document per query. Use `1` for whole documents and fully covered excerpts, or a lower threshold for partial overlap. See the [guide](docs/guide_en.md#22-document-level-leave-one-out-scoring).
 - **Document-prefix cache.** `cache=True` uses token frequencies in the observed document prefix at every order. Higher-order queries also use within-document suffix matches of up to 64 tokens. The cache updates after each prediction, resets at document boundaries, and works with leave-one-out scoring.
 - **Prediction and generation.** `ntp()` returns the full next-token distribution. `gen()` supports greedy decoding and temperature sampling. `bits(..., token_wise=True)` returns per-token negative log probabilities in bits.
-- **Replacement perturbation.** `delta_bits()` and `delta_bpb()` report changes in total bits and BPB for each candidate rule. Negative values indicate savings. The API supports fast all-order batch estimates, per-rule refits with `exact=True`, corpus edits with `replace()`, and native BytePiece C callbacks. See [Replacement perturbation](docs/perturbation_en.md).
-- **Single-file storage.** `save(path)` writes the training corpus, index, and available gate parameters to an `.agm` file. `AnyGram.load()` opens it via a read-only memory map. `save(path, cache=False)` omits the cache parameters. The loaded model recalibrates them from the stored corpus on first use.
+- **General sequence replacement.** `delta_bits()` and `delta_bpb()` evaluate each `p → q` rule independently on the same training corpus. Negative values indicate savings. Growing and pruning a vocabulary follow the same steps: estimate a batch, check individual candidates with `exact=True`, and apply the selected rule with `replace()`. See [Replacement perturbation](docs/perturbation_en.md).
+- **Single-file storage.** `save(path)` writes the training corpus, index, and available gate parameters to an `.agm` file. `AnyGram.load()` opens it via a read-only memory map. `save(path, cache=False)` omits the cache parameters, which the loaded model can rebuild from the stored corpus on demand.
 
 ## Algorithm
 
-The **hierarchical gated model** uses two sets of parameters to weight the contributions of different statistics:
+The **hierarchical gated model** uses interpolated Modified Kneser–Ney counts and two sets of parameters to weight the contributions of different statistics:
 
 - **Base discounts (84).** Finite-order top layers use raw counts; backoff layers count distinct left neighbors. The `7 × 4 × 3` discount bins depend on order, row total, and successor count. Orders eight and above share discounts but retain separate match statistics.
 - **Document-prefix cache (324).** Higher-order queries use 313 gates to combine within-document token frequencies and suffix matches. Another 11 gates adjust unigram predictions using within-document frequencies.

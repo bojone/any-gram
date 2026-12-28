@@ -8,33 +8,33 @@ This manual describes the tests and acceptance criteria for any-gram 0.2.0. The 
 
 ## 1. Run the tests
 
-Work from the project root containing `pyproject.toml`. The unit tests use Python 3.8 or later, NumPy, and the standard library's `unittest`. Have a C++17-capable `g++` available: the binding test compiles a small shared library with `g++` even when the model engine is already built.
+From the project root containing `pyproject.toml`, run the following commands with Python 3.8+, NumPy, and a C++17 compiler. The binding test compiles a small shared library with `CXX` (default `c++`).
 
 ```bash
 python3 -B -m unittest discover -s tests -v
 python3 -B tests/check_docs.py
 ```
 
-The [unit tests](test_any_gram.py) comprise 64 cases in eight classes. All test data are generated locally. A successful run ends with `Ran 64 tests` and `OK`. The script accepts a class name or `ClassName.method_name`, as in this example for the unigram perturbation case in §3.1:
+The [unit tests](test_any_gram.py) comprise 68 cases in eight classes. All test data are generated locally. A successful run ends with `Ran 68 tests` and `OK`. The script accepts a class name or `ClassName.method_name`, as in this example for the unigram perturbation case in §3.1:
 
 ```bash
 python3 -B tests/test_any_gram.py TestPerturbation.test_order1_closed_form_analytical_exactness
 ```
 
-The [documentation checker](check_docs.py) uses only the Python standard library and enforces 11 automated rules: math markup, relative links, anchors, bilingual file pairs, `_core.cpp` header section lines and doc citations, version consistency, forbidden internal tags, and test-count / parameter-shape synchronization. Check example outputs and figure layout separately by running the examples and inspecting the rendered pages.
+The [documentation checker](check_docs.py) uses only the Python standard library and enforces 11 automated rules: math markup, relative links, anchors, bilingual file pairs and matching Python and C++ examples, `_core.cpp` header section lines and doc citations, version consistency, forbidden internal tags, and test-count / parameter-shape synchronization. Check example outputs and figure layout separately by running the examples and inspecting the rendered pages.
 
 ### Test classes and coverage
 
 | Coverage | Test class | Cases |
 | :--- | :--- | ---: |
-| Totals, per-token costs, BPB, perplexity, and document order | `TestScoring` | 9 |
+| Totals, per-token costs, BPB, perplexity, and document order | `TestScoring` | 10 |
 | Next-token probabilities or sampling | `TestNtpGen` | 2 |
-| Cost differences after replacement (including order-1 cache, general rules, and frequent-row parity) | `TestPerturbation` | 20 |
+| Cost differences after replacement (including order-1 cache, general rules, and frequent-row parity) | `TestPerturbation` | 21 |
 | Cache section, parameter isolation, migration, and damaged files | `TestPersistence` | 8 |
-| Argument checks, input format, or edits | `TestCoreAPI` | 8 |
+| Argument checks, input format, or edits | `TestCoreAPI` | 10 |
 | Sharing a model, threads, or child processes | `TestConcurrency` | 3 |
 | Compilation cache or C interface | `TestBindingAndCABI` | 3 |
-| Boundary and numerical LOO/cache regression checks | `TestMathAuditRegressions` | 11 |
+| Boundary and numerical LOO/cache regression checks | `TestNumericalStability` | 11 |
 
 The **two modes** are the base model (`cache=False`) and the prefix cache (`cache=True`). Unless otherwise specified, tests compare `loo=-1` (full counts) and `loo=1` (full coverage). See the [guide](../docs/guide_en.md#22-document-level-leave-one-out-scoring) for intermediate thresholds.
 
@@ -92,6 +92,8 @@ If only BPB differs, check the original byte count in the denominator. For discr
 
 **`test_unbounded_training_walk_and_refits`**
 
+`test_high_branching_and_shared_source_excerpts` scores 18 excerpts of a single document with 80 distinct successors of token 0. It compares each token cost with an index rebuilt without the source, retaining the original gates. The excerpts have different first tokens.
+
 On a corpus with empty documents, duplicate documents, and a long repeated pattern, check unbounded training totals with the prefix cache against `bits(docs, loo=1, cache=True)` both after fitting and after reloading. For the base model, compare batched and individual `delta_bits(..., exact=True)` calls for one split and one merge.
 
 **`test_finite_top_counts_across_orders_and_loo_bins`**
@@ -141,6 +143,10 @@ A batch of 1,025 distinct merges, one split and one duplicate crosses the 1,024-
 
 ### 3.2 Validation of recalibration and fast estimation
 
+**`test_bigram_delta_matches_fixed_gate_rebuild`**
+
+For order 2, apply each of four rules with `bytes.replace()` in each document. Rebuild the index, copy both gate arrays from the original model and rescore. Under both `loo` and `cache` settings the shared-count delta must match within $`10^{-10}`$ bits.
+
 **`test_delta_bits_sign_and_refit_agreement`**
 
 Apply `[20] → [1, 2]` to 80 synthetic documents. In each mode, use `replace()` on a separate model and subtract the original `train_bits()` from the new total. The difference must agree with `delta_bits(..., exact=True)` within $`10^{-8}`$ bits. Both paths use unbounded order, `loo=1`, and one thread.
@@ -189,7 +195,7 @@ Mix 10 in-vocab split rules and 7 merge/general $`p\to q`$ rules in a single `de
 
 ### 3.3 Boundary cases and corpus evaluation
 
-An empty training fold uses a uniform distribution. If the corpus contains just `[0, 1, 2]` and the vocabulary has four entries, each token costs 2 bits under leave-one-out base scoring. Merging `[0, 1]` into `[3]` saves 2 bits; replacing it with `[3, 2]` leaves the total unchanged. `test_general_empty_training_fold` uses an absolute tolerance of $`10^{-12}`$ bits.
+With an empty training fold the base distribution is uniform, while the prefix cache can still use local counts. If the corpus contains just `[0, 1, 2]` and the vocabulary has four entries, each token costs 2 bits under leave-one-out base scoring. Merging `[0, 1]` into `[3]` saves 2 bits; replacing it with `[3, 2]` leaves the total unchanged. `test_general_empty_training_fold` uses an absolute tolerance of $`10^{-12}`$ bits.
 
 Other general replacement cases cover shared boundaries between consecutive matches, the complete right context, distinct new successors, and priors after vocabulary growth. To evaluate pruning, compare BPB on the same source text with the same byte count and report original bytes per token separately. See [Perturbation](../docs/perturbation_en.md) and [Benchmarks](../docs/benchmarks_en.md).
 
@@ -202,10 +208,10 @@ Other general replacement cases cover shared boundaries between consecutive matc
 An `ANYGRAM2` file has an 832-byte header, format version `1`, and parameter schema `F408`. The test reads the 24-byte directory entries starting at offset 832 and checks that bit 4 (`0x10`) of the flags byte at offset 15 agrees with the presence of the only optional section, `0x80000200`.
 
 - `fit()` calibrates 408 parameters: 84 base and 324 cache parameters. The default save includes the cache section. At document starts (empty or single-token documents, `ntp([])`, and `gen([], max_tokens=1)`), both modes give identical results.
-- `save(path, cache=False)` omits the cache. After reloading, base queries followed by a default save still produce a base-only file. Queries at orders 6 and 7 with `cache=True` rebuild the cache, which then appears in the saved file. The difference between `train_bits()` and `bits(docs, loo=1)` must round to zero at ten decimal places.
+- `save(path, cache=False)` omits the cache. After reloading, base queries and queries with no usable prefix followed by a default save still produce a base-only file. Queries at orders 6 and 7 with `cache=True` rebuild the cache, which then appears in the saved file. The difference between `train_bits()` and `bits(docs, loo=1)` must round to zero at ten decimal places.
 - Fit empty and single-token documents, then lengthen a document with `replace()`. Saving with the defaults must still include the cache section.
 
-**`test_save_load_roundtrip_and_no_compact_kwarg`**
+**`test_save_load_roundtrip`**
 
 Call default `save(path)`, then load with `verify=False` and `verify=True`. Vocabulary size, training token count, and cache parameters must match. For both modes, evaluation totals must differ by less than $`10^{-11}`$ bits and leave-one-out training totals by less than $`10^{-10}`$ bits.
 
@@ -238,7 +244,7 @@ Start with a valid model file and vary one field at a time to separate structura
 
 **`test_convert_v1`**
 
-The 0.2.0 loader rejects 0.1.3 `ANYGRAM1` files. The [converter](../tools/convert_v1.py) is tested with 2- and 4-byte token streams, 64-bit layouts, empty documents, overwrite protection, and damaged inputs. Compare the converted model against a direct `fit()` for both parameter arrays, evaluation and leave-one-out training totals, and next-token probabilities in both modes. The converter must reject unigram-only files that store just token frequencies.
+The 0.2.0 loader rejects 0.1.3 `ANYGRAM1` files. The [converter](../tools/convert_v1.py) is tested with 2- and 4-byte token streams, 64-bit layouts, empty documents, protection against concurrent file creation and dangling symlinks, and damaged inputs. Compare the converted model against a direct `fit()` for both parameter arrays, evaluation and leave-one-out training totals, and next-token probabilities in both modes. The converter must reject unigram-only files that store just token frequencies.
 
 **`test_schema_and_cache_flags`**
 
@@ -252,11 +258,13 @@ For both base-only and cache-bearing files, toggle reserved bit `0x80` or cache 
 
 | Test | What it checks |
 | :--- | :--- |
-| `test_version_api_surface_and_diagnostics` | Version (`0.2.0`), public names, read-only `vocab_size` and `total_tokens`, and finite `base_params` of shape `(7, 4, 3)`. |
-| `test_cache_signatures_and_defaults` | Argument order on ten public methods. Scoring, prediction, generation, and perturbation default to `cache=False`; saving uses `save(path, cache=None)`. |
+| `test_version_and_model_properties` | Version (`0.2.0`), public names, read-only `vocab_size` and `total_tokens`, and finite `base_params` of shape `(7, 4, 3)`. |
+| `test_public_api_signatures` | Argument order on ten public methods. Scoring, prediction, generation, and perturbation default to `cache=False`; saving uses `save(path, cache=None)`. |
 | `test_constructor_validation_unfitted_and_freed_errors` | Constructor arguments and the range of `n_threads`; parameter access, scoring, prediction, edits, perturbation, and saving raise `RuntimeError` before fitting and after `free()`. |
 | `test_single_vocab_empty_corpus_and_repeated_expanding_replace` | An empty corpus with explicit vocabulary yields a uniform distribution. A one-entry vocabulary costs zero bits. Successive edits grow the vocabulary from 4 to 5 to 8, with match and token counts checked. |
 | `test_pack_edge_cases_int32_zero_copy_loo_and_bpb` | A tuple of lists denotes two documents; a pair of 1D NumPy arrays denotes `(flat, lengths)`. `np.shares_memory` checks buffer reuse for contiguous `uint32` and nonnegative `int32` arrays. Other cases cover negative IDs, `loo` types, and `byte_lens`. |
+| `test_matrix_inputs_and_alignment` | Check matrix rows, strides, empty rows, byte order, alignment, and buffer reuse. |
+| `test_validation_before_consuming_inputs` | Reject invalid options before advancing iterators. Check NumPy scalar types and mixed Boolean IDs. |
 
 ### 5.2 Threads and processes
 
@@ -275,9 +283,9 @@ The parent fits and scores with four threads before using `fork`. The child fits
 
 **`test_binding_readonly_fallback_flock_and_shlex_cxx`**
 
-Make a temporary package directory read-only, check fallback to `$XDG_CACHE_HOME/any-gram`, and compile a small library with `CXX='g++ -O3'`. Load it and verify `20 + 22 = 42`. On platforms with `fcntl`, a separate check simulates `flock` returning `ENOLCK` and substitutes a copy of the existing library for compilation.
+Make a temporary package directory read-only and verify that the compiler uses `$XDG_CACHE_HOME/any-gram`. Append `-O3` to the compiler command and check `20 + 22 = 42` in a subprocess so the shared library is released before cleanup. On platforms with `fcntl`, a separate test simulates `flock` returning `ENOLCK` and links the existing library to the new cache path.
 
-If directory selection fails, check whether your user can write to the read-only directory. If `TemporaryDirectory` cleanup fails with `Directory not empty`, check the filesystem under `TMPDIR`. Some FUSE mounts retain loaded shared libraries as hidden files. In that case, point `TMPDIR` to a writable local temporary directory that allows shared library loading, then run this test again.
+The test requires a user subject to the read-only directory permissions and a temporary filesystem that permits loading shared libraries.
 
 **`test_bytepiece_trainer_callbacks`**
 
@@ -289,7 +297,7 @@ Exercise the BytePiece 1.0.1 trainer interface using `ag_fit_trainer` to create 
 
 **`test_c_abi_null_pointers_and_exports`**
 
-Verify the names and arities of the 18 native symbols bound by Python: 13 for `AnyGram` and five trainer callbacks for BytePiece. The parameter-count queries must return 84 and 324. Pass null pointers to each of the ten functions that return error messages and check for `ValueError`. The test also checks that retired symbols are absent and that a failed replacement with an out-of-range ID preserves the training total.
+Compare the exported `ag_*` declarations in the C++ source with all 18 bound symbols and check their arities. The two gate counts must be 84 and 324. Exercise null-pointer checks for all ten error-returning functions. Invalid IDs and missing document lengths must raise `ValueError` and preserve the training score.
 
 ## 6. Native checks
 

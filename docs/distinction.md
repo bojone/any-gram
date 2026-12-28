@@ -119,7 +119,9 @@ print(f'P(Y | AB) = {10**logp:.6f}, bits = {-logp / log10(2):.6f}')
 
 ### 4.3 数据与复算
 
-训练和留出原文均来自[中英文维基百科](https://huggingface.co/datasets/wikimedia/wikipedia)和 [CodeParrot Clean](https://huggingface.co/datasets/codeparrot/codeparrot-clean)，每域约占三分之一字节。每档从各域预留的 8 MB 之后取完整训练文档，再顺序取约等量的留出文档，过滤重复。六组均核对了训练与留出的完整 token 序列，整篇重合数为 0。分词采用 BytePiece 0.9.3 从左到右编码。本页和[性能基准](benchmarks.md)的分词与留出划分不同。
+语料来自[中英文维基百科](https://huggingface.co/datasets/wikimedia/wikipedia)和 [CodeParrot Clean](https://huggingface.co/datasets/codeparrot/codeparrot-clean)，三域字节数大致相等。每档跳过各域预留的前 8 MB，取完整训练文档，再顺序取约等量的留出文档并去重。BytePiece 0.9.3 从左到右编码后，六组训练集与各自留出集的整篇 token 序列重合数均为 0。
+
+**与[性能基准](benchmarks.md)的区别。** 本页 CSV 的 `train_bytes` 按训练文档原始文本的 UTF-8 字节数求和；基准页先做 NFC 规范化。96 MB 档两者均为 96,151,981 B；300 MB 和 900 MB 档的原始文本分别比规范化后多 3 B 和 39 B。本页每档另取留出集，基准页三档共用一份留出集和一个分词器。
 
 - **KenLM 0.3.0**：将十进制 ID 按篇写成一行，用 `lmplz -o 6 --discount_fallback` 训练，同一 ARPA 分别导出 `probing` 和量化 `trie`（`-q 8 -b 8 -a 64`）。每篇从 `<s>` 开始，按 `BaseFullScore` 的以 10 为底的对数概率换算为比特。
 - **any-gram 0.2.0**：每行拟合一次，用 `bits(..., loo=-1)` 从空前缀开始打分。仅末个分数列设置 `cache=True`。
