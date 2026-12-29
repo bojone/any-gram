@@ -2,9 +2,9 @@
 
 # 代码实现与存储格式
 
-any-gram 的 Python 接口通过 C ABI 调用 C++17 核心。每个模型句柄对应一个 `Session`，由它管理训练语料、后缀索引与门控参数。`fit()` 用一次文档级留一扫描校准 **408 个门控**：84 个基座折扣门控和 324 个文档前缀缓存门控。`replace()` 一旦改写语料，立即将新词流和文档长度存入 `PendingWords`，到下一次需要索引时再重建并校准。
+Python 接口通过 C ABI 调用 C++17 内核。每个模型句柄对应一个 `Session`，负责管理训练语料、后缀索引与门控参数。`fit()` 建立索引并校准模型。`replace()` 改写语料后，`PendingWords` 暂存新的词流和篇长。下一次需要索引时，`Session` 根据当前语料重建索引并重新校准。
 
-概率模型、分层门控及单遍投影不动点校准推导见[算法原理](algorithm.md)，批量规则的微扰计算见[替换微扰](perturbation.md)。`.agm` 文件头、段目录及校验规则见[第 5 节](#5-模型文件格式)。
+[算法原理](algorithm.md)给出分层门控模型与单遍驻点校准的推导。[替换微扰](perturbation.md)说明如何批量评估候选规则。[第 5 节](#5-模型文件格式)列出 `.agm` 的文件头、段目录及校验规则。
 
 ## 1. 模型生命周期与接口层
 
@@ -28,7 +28,7 @@ with TemporaryDirectory() as folder:
         print(restored.total_tokens, restored.vocab_size)  # 11 6
 ```
 
-1. **建模与查询。** `fit()` 构建紧凑后缀索引，以通用 16 位先验为起点，在全语料上做单遍投影不动点校准。所得 `FittedState` 支持所有查询阶数。示例中的 `cache=True` 让打分器利用当前文档中已读的前缀。
+1. **建模与查询。** `fit()` 构建紧凑后缀索引，从内置初值出发，在全语料上执行单遍驻点校准。所得 `FittedState` 支持任意阶查询。示例中的 `cache=True` 让打分器利用当前文档中已读的前缀。
 2. **编辑语料。** 第一次替换将两个 `0, 1` 各合并为 `3`。`Session::apply` 将改写后的词流和篇长存入 `PendingWords`，释放旧索引，清空训练分数缓存。第二次直接在新词流上拆分 `3`。引入新 ID `4, 5` 使词表扩至 6。暂存期间的等长替换可原地写入，变长替换在首次命中时才分配输出，并整段复制未改写的区间。未命中时返回 0；两侧相同时只统计非重叠匹配次数。
 3. **重建与保存。** 示例中首次需要新索引的操作是 `save(path)`。`Session::fitted()` 对连续两次编辑只重建一次索引，从同一先验重新校准全部 408 个门控，随后将语料、索引和门控一起写入 `.agm` 文件。
 4. **加载模型。** `load()` 以只读内存映射（`mmap`）访问大数组，映射成功后立即关闭文件描述符。加载器检查文件布局，读取并校验全部 408 个门控，重建派生表后恢复 `FittedState`。基座和前缀缓存查询直接使用文件中的参数。
@@ -63,7 +63,7 @@ with TemporaryDirectory() as folder:
 | `[2]` | 并行仅重复后缀索引：`EdgeStore`、`FlatNode`、`ColdNode12`/`ColdNode16W`、`Pair2Store`、`PackedRep`、`PackedPos<5>`/`PackedPos<6>`、`parallel_sa_lcp_bwt`、`count_suffix_states`、`fill_suffix_tree`、`build_hld`、`build_weiner_links` |
 | `[3]` | 84 参数 4 分档折扣索引与基座辅助函数：`Discounts` |
 | `[4]` | 在线文档前缀缓存：`PatriciaTrie`、`TrieCursor` 及 Turbo 微扰桥接辅助结构 |
-| `[4b]` | `namespace gated`：408 个门控的参数布局、`kSchemaTag`、通用 16 位先验 `kInitU16`、`eval_token`、`eval_ord1_cache` 与投影不动点更新 `update` |
+| `[4b]` | `namespace gated`：408 个门控的参数布局、`kSchemaTag`、16 位初值表 `kInitU16`、`eval_token`、`eval_ord1_cache` 与投影不动点更新 `update` |
 | `[5]` | `ModelBase` 与 `CompactModel<IdxT>`：`[5.1]` 紧凑布局、`[5.2]` 一阶边区间、分位桶与反向位图、`[5.3]` 节点与边访问器、`[5.4]` `ExclTable`/`Cursor`、`[5.5]` LOO 遍历与 `raw_buckets`、`[5.6]` 打分辅助函数、`[5.7]` 采样与前缀游标、`[5.8]` 门控校准与打分、`[5.9]` 预测与生成、`[5.10]` 语料改写、存取与热冷重排、`[5.11]` `build_model` |
 | `[6]` | 批量微扰：`[6.1]` `Unigram`、行与边的累加槽、`TaggedSink`、`FastWriteCache`；`[6.2]` 至 `[6.7]` `PerturbTurboBase<IdxT>` 的共享状态、查边、桥接与全局结算；`[6.8]` `PerturbTurboEngine<IdxT>` 的逐词计算与局部扫描；`[6.9]` 基座与缓存的统一流式扫描（`scan_corpus_impl`）、`BigramDeltaEngine`、`dispatch_unigram_cache_gains` 与 `AG_PART` 显式实例化切分 |
 | `[7]` | `Session` 状态机（`std::variant<FittedState, PendingWords>`）、`build_index`、`load_model_dispatch`、拟合流程与 `extern "C"` 接口 |
@@ -200,18 +200,26 @@ with TemporaryDirectory() as folder:
 
 这项预算仅控制位置查找表，`cache=True` 控制的是**文档前缀缓存**；位置表本身绝不写入 `.agm` 文件。
 
-## 3. 索引构建与单遍投影不动点校准
+## 3. 索引构建与单遍驻点校准
 
 ### 3.1 低峰值构建流程
 
 `[5.11]` 中的 `build_model` 按以下四个阶段构建索引。每个阶段尽量复用前一阶段的数组，在数据用完后立即归还内存。
 
 1. **紧缩后缀排序（`SaElemT` / `PackedPos<5>`）。** 反转含分隔符的词流，使原串的公共后缀变成公共前缀。`parallel_sa_lcp_bwt` 对反转流排序，得到 `sa`、`lcp` 和 `bwt`。在 64 位索引下，后缀数组元素使用 5 字节的 `PackedPos<5>`（`SaElemT<uint64_t>`，完整覆盖 $`\lt 2^{40}`$ 语料长度），相比 8 字节 `uint64_t` 节省 37.5% 内存。
-2. **两遍建树。** `scan_suffix_states<CountOnly>` 用单调栈遍历后缀。第一遍 `count_suffix_states` 按首符号分桶，并行统计状态数，确定各桶偏移 `chunk_base` 和最大树深 `max_depth`。第二遍 `fill_suffix_tree` 将 `st_link` 与状态属性直接填入预分配的数组，复用 `lcp` 缓冲区存放 `leaf_parent`。临时 `CompactArr` 中，`st_len` 和 `st_occ` 的主数组用 `uint16_t`；`st_cstar` 在 `V <= 512` 时用 `uint8_t`（如 `byte96M`），否则用 `uint16_t`。超界项存入有序溢出表 `OvTable`。
-3. **3 数组就地重链剖分（`build_hld`）。** 当 `max_depth > 512` 时，`build_hld` 仅为深树构建用于最近公共祖先查询的重链剖分。实现先在 `hld_top` 中就地统计子节点度数，配合 `sz` 与 `heavy` 共 3 个数组自底向上求子树规模与重儿子，随即释放 `sz` 再写入链顶编号。
-4. **正向转移恢复与紧缩重排（`PackedPos<6>` + `perm32`）。** `build_weiner_links` 用 `EdgeHeadT<IdxT>` 记录每个显式状态的出边写游标：64 位索引下为 6 字节 `PackedPos<6>`，并将内联标志 `kInlineBit` 置在 bit 40（`1ULL << 40`），在 6 字节内保留完整的 $`\lt 2^{40}`$ 目标编号空间。启用 `PackedRep` 时，令 $`p=M-1-\mathrm{sa}[r]`$，将 `leaf_parent[r]` 写入 `rep_at_pos[p]`。在反转流中向左扩展一个符号，对应原语料位置从 $`p`$ 移到 $`p+1`$。因此，写入各块的出边时可直接按位置读取父状态，提前释放 `leaf_parent`。未启用位置表时，仍按后缀排名查找父状态。随后的 `repack_hot_nodes` 分离热节点与冷节点并重映射全部引用：只要显式节点数 $`S \le 2^{32}-1`$（即便在 64 位索引下也是常态），重排映射即采用 4 字节 `perm32`（`uint32_t`）而非 8 字节，并按页调用 `madvise(MADV_DONTNEED)` 逐段归还已消耗的旧数组页。
+2. **两遍建树。** `scan_suffix_states<CountOnly>` 用单调栈遍历后缀。第一遍 `count_suffix_states` 按首符号分桶，并行统计状态数，确定各桶偏移 `chunk_base` 和最大树深 `max_depth`。第二遍 `fill_suffix_tree` 将 `st_link` 与状态属性填入预分配的数组，复用 `lcp` 缓冲区存放 `leaf_parent`。
 
-### 3.2 单遍投影不动点校准
+   临时数组 `CompactArr` 将超界项放入有序溢出表 `OvTable`。`st_len` 和 `st_occ` 的主数组均用 `uint16_t`；`st_cstar` 在 `V <= 512` 时用 `uint8_t`，否则用 `uint16_t`。
+
+3. **重链剖分。** 仅当 `max_depth > 512` 时，`build_hld` 才为最近公共祖先查询构建重链。它先在 `hld_top` 中统计子节点数，配合 `sz` 与 `heavy` 自底向上求子树大小和重儿子。释放 `sz` 后，将链顶编号写回 `hld_top`。
+
+4. **恢复正向转移并重排。** `build_weiner_links` 用 `EdgeHeadT<IdxT>` 记录各显式状态的出边写游标。64 位索引采用 6 字节的 `PackedPos<6>`，内联标志 `kInlineBit` 占第 40 位（从 0 起），低 40 位存放目标编号。
+
+   启用 `PackedRep` 时，令 $`p=M-1-\mathrm{sa}[r]`$，将 `leaf_parent[r]` 写入 `rep_at_pos[p]`。在反转流中向左扩展一个符号，对应原语料位置从 $`p`$ 移到 $`p+1`$。这样可先释放 `leaf_parent`，再按位置查父状态并写出边。未启用位置表时，按后缀排名查找父状态。
+
+   `repack_hot_nodes` 将冷热节点分开存放并重映射全部引用。只要显式节点数 $`S\le 2^{32}-1`$，重排表就使用 4 字节的 `perm32`，即使语料索引为 64 位。重排过程中用 `madvise(MADV_DONTNEED)` 分批归还已读完的旧数组页。
+
+### 3.2 单遍驻点校准
 
 索引建成后，`fit()` 通过 `[5.8]` 的文档级留一扫描累积归因量，再由 `[4b]` 的 `gated::update` 一次更新所有坐标。
 
@@ -219,11 +227,11 @@ with TemporaryDirectory() as folder:
 
 | 分段 | 偏移 | 数量 | 含义与分桶结构 |
 | :--- | ---: | ---: | :--- |
-| 基座折扣门控 | `0..83` | `84` | `7` 阶（$`2\dots 7`$ 及 $`\ge 8`$）$`\times 4`$ 续接分档 $`\times 3`$ 频次档（`base_params` 按 `x * (1 + j % 3)` 还原为折扣值） |
+| 基座折扣门控 | `0..83` | `84` | 7 个阶数档 × 4 个行总数档 × 3 个后继计数档。`base_params` 按 `x * (1 + j % 3)` 还原绝对折扣 |
 | 高阶前缀缓存门控 | `84..396` | `313` | `24` 个词频混合门控 $`\pi_0`$（4 $`b_{\text{ref}}`$ 档 $`\times`$ 6 `u0` 档）+ `5` 个词频超额门控 $`\phi_0`$ + `280` 个后缀缓存门控 $`\pi_{\text{suf}}`$（5 个倍频深度带 $`\times`$ 7 $`b_{\text{ref}}`$ 档 $`\times`$ 8 `(Z, U)` 档）+ `4` 个近因门控 $`\psi_{\text{rec}}`$ |
 | 独立一阶缓存门控 | `397..407` | `11` | `order=1, cache=True` 专用：`6` 个 $`\pi_0^{(1)}`$（`u0` 档 `0..5`）+ `5` 个 $`\phi_0^{(1)}`$（`u0` 档 `1..5`），与高阶解耦 |
 
-编译期内置的通用先验表 `kInitU16` 含 408 个 16 位整数，共 816 字节。各项经 `default_param(j) = clip_coord(j, (kInitU16[j] + 0.5) / 65536)` 解码，同时作为单遍投影不动点校准的求值起点与居中 Beta 先验中心 `center[j]`。
+内置初值表 `kInitU16` 含 408 个 16 位无符号整数，共 816 字节。`default_param(j)` 按 `clip_coord(j, (kInitU16[j] + 0.5) / 65536)` 解码。解码值同时用作归因计算的起点和居中 Beta 先验的众数 `center[j]`。初值表的学习与复现见[工具说明](../tools/README.md#复现内置初值)。
 
 **单遍全语料 LOO 扫描。** `em_tree_loo_estep` 将至少含两个 token 的文档按 `(长度降序, 文档号升序)` 排序后并行遍历一次。处理文档 $`d`$ 时，基座统计扣除整篇 $`d`$，缓存只读取当前词之前的篇内前缀。文首词用于初始化缓存，从第二个词开始同时计算两套归因：无穷阶从留一续接分布出发，一阶从留一词频分布出发。
 
@@ -263,7 +271,9 @@ $$
 
 ### 4.2 批量微扰的共享计算
 
-`delta_bits()` 按输入顺序依次写入每条规则的左、右两侧，得到连续的词 ID 数组和起止偏移表。例如 `[([3], [1, 2]), ([4], [2, 1])]` 对应 `ids = [3, 1, 2, 4, 2, 1]`、`offsets = [0, 1, 3, 4, 6]`。C++ 的 `Rule` 在本次调用期间直接借用这些区间。`Batch` 对规则去重并记录写回槽位。`CandidateIndex` 直接引用右侧序列，按普通拆分的右侧总长度分配前缀、后缀、相邻词对和桥接统计。混合批次中，通用替换在这四张表中占用的区间长度为零。
+`delta_bits()` 按输入顺序将各条规则的两侧写入连续数组，用偏移表划分区间。例如 `[([3], [1, 2]), ([4], [2, 1])]` 对应 `ids = [3, 1, 2, 4, 2, 1]`、`offsets = [0, 1, 3, 4, 6]`。C++ 的 `Rule` 在本次调用期间直接引用这些区间。`Batch` 对规则去重并记录结果的写回位置。
+
+`CandidateIndex` 引用右侧序列，按普通拆分的右侧总长度分配前缀、后缀、相邻词对和桥接统计。混合批次中，通用替换在这四张表中都占零长度区间。
 
 `exact=False` 时，`Session::delta_bits` 按阶数、`loo`、`cache` 和规则形状选择快速路径；这些路径复用原模型已校准的门控。完整条件见[替换微扰 §1.4](perturbation.md#14-批量规则的计算路径)。
 
@@ -274,7 +284,9 @@ $$
 3. **有限阶轻量索引。** 对 `order >= 3` 的词表内规则，以及训练流超出二阶共享表长度上限的词表内二阶规则，逐条改写语料，构建轻量索引，使用原模型的门控计算改写后的分数。
 4. **独立 11 门控一阶缓存路径（`dispatch_unigram_cache_gains`）。** 对 `order == 1, cache=True` 的词表内单 token 拆分（长度 2–256），固定 11 个一阶缓存门控，用矩近似估计增量。留一时对命中篇和篇长占总词数至少 $`1/32`$ 的未命中篇按实际留一折修正；较短的未命中篇沿用全局分母。该比例仅用于选择修正范围，不是增量误差界。`order == 1, cache=False` 则直接走 `Unigram::dispatch_loo` / `Unigram::gain_no_loo` 精确计数公式。
 
-除关闭前缀缓存的一阶计数公式外，当 `exact=True` 或没有可用的快速路径时，引擎对每条规则改写语料副本、完整重建索引并从通用 16 位先验重校准。线程池只在一层分配工作：若并发规则数较少且单次重建语料足够大，则串行处理各条规则、把整个线程池交给每次重建；否则将不同规则分给不同线程并行处理。
+除关闭缓存的一阶计数公式外，`exact=True` 和不适用快速路径的规则都要逐条重拟合。每次重拟合在语料副本上执行替换，重建索引，并从内置初值重新校准门控。
+
+线程池只在一个层级并行。规则少而单次重建规模大时，逐条执行，每次重建使用整个线程池。其余情况将不同规则分配给不同线程。
 
 对于无穷阶批量拆分，许多规则会查同一条边、经过相同的回退路径，或向同一统计量写入贡献。下面三个结构分别减少这些重复工作：
 
@@ -436,7 +448,9 @@ with TemporaryDirectory() as folder:
 **C ABI。** `_core.cpp` 以 `AG_API` 导出 `extern "C"` 函数，其他符号通过 `-fvisibility=hidden` 隐藏。
 
 - **Python 绑定。** `ag_new` 与 `ag_load` 创建句柄，`ag_free` 释放句柄。`ag_bits`、`ag_next_probs`、`ag_generate` 和 `ag_delta_bits` 用布尔参数 `use_cache` 选择是否启用文档前缀缓存。`ag_save` 接受会话句柄和文件路径。经 `checked()` 包装的函数捕获 `std::exception`，返回线程局部错误串，由 Python 的 `errcheck` 转为 `ValueError`。
-- **BytePiece 原生训练器。** 训练器通过 `get_lib()` 取得共享库，调用 `ag_fit_trainer` 拟合模型，用 `ag_free` 释放句柄。BytePiece 1.0.1 通过 `ag_score_loo` 评测增长阶段的候选词表，通过 `ag_score_delete_words` 取得剪枝阶段的拆分收益和出现次数。两者均使用基座。对应的扩展接口 `ag_score_ex` 和 `ag_score_delete_words_ex` 另接受参数 `options`，取值为 `0`（基座）或 `1`（基座加文档前缀缓存）。拆分规则直接引用训练器传入的数组，出现次数取自根节点的词频表。剪枝收益为替换前减替换后，即 `left + right = -delta_bits`。
+- **BytePiece 原生训练器。** 训练器通过 `get_lib()` 取得共享库，调用 `ag_fit_trainer` 拟合模型，用 `ag_free` 释放句柄。BytePiece 1.0.1 在增长阶段用 `ag_score_loo` 给候选词表打分，在剪枝阶段用 `ag_score_delete_words` 取得拆分收益和出现次数。两者都使用基座。
+
+  扩展接口 `ag_score_ex` 和 `ag_score_delete_words_ex` 另接受 `options=0`（基座）或 `options=1`（基座加文档前缀缓存）。拆分规则直接引用训练器传入的数组，出现次数取自根节点词频表。剪枝收益按替换前减替换后计算，因此 `left + right = -delta_bits`。见[词表剪枝实验](benchmarks.md#5-bytepiece-词表剪枝)。
 
 ### 6.2 内存共享与并发控制
 
@@ -486,7 +500,7 @@ with TemporaryDirectory() as folder:
 
 按[第 5.5 节](#55-文件大小计算与校验示例)的对齐规则，三组模型均含 128 B 固定头和 10 项目录（240 B 补齐到 256 B），首段从偏移 384 开始。第 10 段存放全部 408 个门控，恰占 51 个 64 B 块。`900M` 各段填充合计 350 B，文件大小为 `2,892,607,810 − 477,024 + 128 + 256 + 350 + 3,264 = 2,892,134,784` B。
 
-下表按实测数组长度计算文件大小，最后一列以训练 token 数 `N` 为分母。
+下表按段目录计算的体积与 `save()` 写出的文件长度逐字节相符。最后一列为文件字节数除以训练 token 数 `N`。
 
 | 语料 | 各段填充（B） | 文件大小（B） | 每 token 字节数 |
 | :--- | ---: | ---: | ---: |
@@ -500,8 +514,8 @@ with TemporaryDirectory() as folder:
 
 | 语料 | 位置索引字节数 | 位置索引估算 | 拟合峰值 `VmHWM` | 稳态 `VmRSS` |
 | :--- | :--- | ---: | ---: | ---: |
-| `96M` | `3M + Q` | 92.88 | 735.05 | 441.39 |
-| `300M` | `3M + 2Q` | 295.15 | 2,134.33 | 975.47 |
-| `900M` | `4M + Q` | 1,141.43 | 6,536.26 | 2,806.91 |
+| `96M` | `3M + Q` | 92.88 | 712.07 | 440.31 |
+| `300M` | `3M + 2Q` | 295.15 | 1,885.97 | 945.50 |
+| `900M` | `4M + Q` | 1,141.43 | 5,885.50 | 2,806.05 |
 
 `96M` 的位置索引在 256 MiB 预算内，`fit()` 后可常驻内存。`300M` 和 `900M` 的估算值均超过 256 MiB 且不超过 2,048 MiB，`fit()` 在单遍校准结束后释放 `transient_rep`。位置索引不写入 `.agm`。拟合峰值还包括输入和临时工作区，加载后实际驻留内存取决于访问的文件页与查询工作区。

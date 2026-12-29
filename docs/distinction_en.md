@@ -2,7 +2,7 @@
 
 # Comparing language model engines
 
-Finding a passage, ranking decoder candidates, and evaluating tokenizations all use corpus statistics. An unseen trigram illustrates how each engine uses context. Six experiments on mixed Chinese, English, and code data then compare prediction costs and model sizes for KenLM and any-gram.
+This page compares how infini-gram, KenLM and any-gram use corpus statistics for different tasks. Sections 2 and 3 illustrate counting, backoff and within-document adaptation with a trigram absent from training. Section 4 compares held-out prediction costs and model sizes for KenLM and any-gram on six combinations of mixed Chinese, English and code data and vocabularies.
 
 [1. Use cases](#1-choosing-an-engine) · [2. Counts](#2-three-ways-to-count-the-same-context) · [3. Worked example](#3-checking-per-token-costs) · [4. Results](#4-matched-corpus-results) · [Measurements CSV](assets/engine_comparison.csv)
 
@@ -20,7 +20,7 @@ The five training documents are `ABX`, `ABX`, `ABX`, `CBY`, and `DBY`. Each lett
 
 The table shows counts before discounting and interpolation. Raw counts measure occurrences. Continuation counts measure distinct left neighbors, treating the start of a document as one possible neighbor. The document prefix contains only tokens read before prediction.
 
-| Source | Context | X | Y | Reason |
+| Source | Context | X | Y | Basis for the counts |
 | :--- | :---: | ---: | ---: | :--- |
 | Raw training counts | `AB` | 3 | 0 | Three copies of `ABX` and no `ABY`. |
 | Raw training counts | `B` | 3 | 2 | `BX` occurs three times and `BY` twice. |
@@ -65,7 +65,7 @@ with AnyGram().fit([list(d) for d in train], vocab_size=256) as lm:
     print(lm.bpb([doc], len(doc), order=[2, 3, 'inf']))
 ```
 
-The costs for the two occurrences of `Y` are at indices `2` and `5`. The any-gram 0.2.0 trigram base uses `4.010118` bits both times. With caching, the costs are `4.014768` and `1.082375` bits. Whole-document bits per byte (BPB), the sum over all six positions divided by 6, falls from `2.468889` to `1.954191`. The final line prints base BPB at orders two, three, and infinity, in that order.
+The two occurrences of `Y` are at indices `2` and `5`. The trigram base uses `AB` at both positions and assigns each `Y` a cost of `3.649678` bits. With caching, the first `Y` costs `3.655768` bits. By the second occurrence the prefix already contains `ABY`, and the cost falls to `1.069636` bits. BPB for the whole document falls from `2.319747` to `1.869367`. The last line reports base BPB at orders two, three and infinity.
 
 ### 3.2 KenLM: recover a backoff probability from the ARPA file
 
@@ -92,28 +92,28 @@ Here the two values are `-0.30103` and `-0.40939963`, giving `P(Y | AB) = 0.1947
 
 ## 4. Matched-corpus results
 
-**At order six, the two engines score similarly on the mixed evaluation sets.** Across six experiments, the order-six any-gram base scored 0.09% to 0.39% lower BPB than KenLM-6 `probing`. Switching the same any-gram base from order six to unbounded order reduced BPB by a further 0.19% to 1.38%. At unbounded order, enabling the document-prefix cache reduced BPB by 21.64% to 27.74%.
+Across the six mixed held-out sets, the order-six any-gram base scored **0.13% to 0.42%** lower BPB than KenLM-6 `probing`. Switching the same any-gram model from order six to unbounded order reduced base BPB by another 0.19% to 1.37%. Enabling the document-prefix cache at unbounded order reduced BPB by a further 21.61% to 27.72%.
 
 ### 4.1 Held-out BPB
 
-Each row uses the same training set, held-out set, vocabulary, and document boundaries across engines. `k` means a thousand entries and `∞` denotes `order='inf'`. The first two scores are for KenLM-6 and the next three for any-gram 0.2.0. Lower BPB is better. The final column gives the relative reduction from the unbounded base in the same row, using unrounded scores.
+Compare the five BPB values within each row: training and held-out sets, vocabulary and document boundaries are fixed. The first two scores come from KenLM-6 and the next three from any-gram 0.2.0. `k` denotes thousands of vocabulary entries and `∞` denotes `order='inf'`. The last column gives the relative reduction from enabling the cache at unbounded order, computed before rounding.
 
 | Training · vocab | probing | trie-q8 | Base 6 | Base ∞ | ∞ + cache | Cache reduction |
 | :--- | ---: | ---: | ---: | ---: | ---: | ---: |
-| 900 MB · 100k | 1.7237 | 1.7244 | 1.7170 | 1.7087 | 1.3319 | 22.05% |
-| 900 MB · 16k | 1.6600 | 1.6601 | 1.6564 | 1.6335 | 1.2800 | 21.64% |
-| 300 MB · 50k | 1.9031 | 1.9037 | 1.9003 | 1.8937 | 1.3685 | 27.73% |
-| 300 MB · 16k | 1.8525 | 1.8534 | 1.8507 | 1.8379 | 1.3280 | 27.74% |
-| 96 MB · 50k | 1.9287 | 1.9285 | 1.9261 | 1.9223 | 1.4517 | 24.48% |
-| 96 MB · 16k | 1.8503 | 1.8503 | 1.8486 | 1.8411 | 1.3930 | 24.34% |
+| 900 MB · 100k | 1.7237 | 1.7244 | 1.7165 | 1.7083 | 1.3319 | 22.03% |
+| 900 MB · 16k | 1.6600 | 1.6601 | 1.6556 | 1.6329 | 1.2799 | 21.61% |
+| 300 MB · 50k | 1.9031 | 1.9037 | 1.8998 | 1.8934 | 1.3685 | 27.72% |
+| 300 MB · 16k | 1.8525 | 1.8534 | 1.8496 | 1.8371 | 1.3279 | 27.72% |
+| 96 MB · 50k | 1.9287 | 1.9285 | 1.9256 | 1.9221 | 1.4517 | 24.47% |
+| 96 MB · 16k | 1.8503 | 1.8503 | 1.8478 | 1.8406 | 1.3929 | 24.32% |
 
-Each training size has its own held-out set. Compare engines within a row and vocabularies within a training size. Rankings can also change by domain. For `300 MB · 50k`, order-six Chinese BPB was 2.3010 for KenLM `probing` and 2.3036 for the any-gram base, reversing the ranking on the mixed set.
+Each training scale has its own held-out set. Hold scale fixed to compare vocabularies, and hold both scale and vocabulary fixed to compare engines. Rankings can differ by domain: on Chinese at `300 MB · 50k`, the sixth-order BPB is 2.3010 for KenLM `probing` and 2.3035 for the any-gram base model.
 
 ### 4.2 Domain scores and file sizes
 
 ![900 MB, 100k: Chinese, English and code BPB and single-file sizes for two KenLM-6 layouts, the any-gram base at order six and infinity, and the unbounded model with caching](assets/engine_comparison.svg)
 
-- **Cache gains vary by domain.** On `900 MB · 100k`, enabling the cache reduced unbounded-order code BPB from 1.2945 to 0.7515, a 41.94% reduction. Chinese and English BPB fell by about 17% and 13%, respectively.
+- **Domain results.** On the `900 MB · 100k` model, caching reduced unbounded-order code BPB from 1.2938 to 0.7515, a 41.92% reduction. The reductions for Chinese and English were 17.23% and 12.97%, respectively.
 - **Vocabulary affects storage.** At `900 MB · 100k`, the any-gram model file occupied 1.684 GB, less than the 2.362 GB KenLM `trie-q8` file. Switching to a 16k vocabulary lengthened the training stream from 167 million to 239 million tokens. The model file then occupied 2.397 GB, exceeding the 2.148 GB `trie-q8` file. One GB here is a billion bytes.
 - **Persistence and queries.** `save(path)` stores the training corpus, suffix index and all 408 gates. The order-six base, unbounded base and unbounded prefix-cache queries share one file. Document-local statistics reset at each boundary.
 
@@ -127,7 +127,7 @@ Each training size has its own held-out set. Compare engines within a row and vo
 - **any-gram 0.2.0**: Fit once per row and score from an empty prefix with `bits(..., loo=-1)`. Only the final score column uses `cache=True`.
 - **Scoring scope**: Both engines charge only source tokens, with no extra prediction of `</s>`. Each experiment has 12 to 54 held-out positions with IDs absent from training (`unseen_positions`). KenLM maps them to `<unk>`; any-gram smooths individual IDs in the declared vocabulary.
 
-The [data CSV](assets/engine_comparison.csv) has 30 rows. `layout` identifies the KenLM file layout or any-gram query mode. `file_bytes` reports measured KenLM sizes and any-gram sizes calculated from the [file layout](implementation_en.md#5-model-file-format). All three any-gram modes share one size per corpus and vocabulary. Each domain has a measured prediction cost in `*_bits` and a UTF-8 byte count before tokenization in `*_bytes`. Run this code from the project root to recompute the table with weighting by source bytes:
+The [per-domain CSV](assets/engine_comparison.csv) contains 30 rows. `layout` identifies the KenLM file layout or any-gram query mode. `file_bytes` gives the measured file size. Each group of three any-gram rows uses a single [model file](implementation_en.md#5-model-file-format). The `*_bits` columns give the prediction cost for each domain, and `*_bytes` gives the UTF-8 byte count before tokenization. Run the following code from the project root to recompute aggregate BPB:
 
 ```python
 import csv

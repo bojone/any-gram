@@ -4,14 +4,14 @@
 
 ## [0.2.0]
 
-**Fit once for any-order scoring and general sequence replacement.** `fit()` builds a suffix index and calibrates 408 gates in one leave-one-document-out pass. At query time, `order` selects unigram through unbounded order, the numeric `loo` threshold controls leave-one-out scoring, and `cache=True` enables the document-prefix cache. Vocabulary growth (Grow) and pruning (Prune) share the same candidate evaluation and corpus editing API.
+Version 0.2.0 separates fitting from the choice of query order. After one call to `fit()`, the same model supports unigram, finite-order and unbounded-order queries, with an optional document-prefix cache. Tokenizer growth and pruning share a sequence replacement API for evaluating candidates in batches and applying selected edits.
 
 ### Upgrading from 0.1.3
 
 - **Scoring and generation.** Use `bits(docs)` for total bits and `bits(docs, token_wise=True)` for per-token costs grouped by document. `train_bits()` and `train_bpb()` score the stored training corpus directly. `ntp()` returns the next-token distribution and `gen()` generates a continuation. Methods that accept multiple orders evaluate each distinct order once and return results in input order. See the [API reference](guide_en.md#7-api-reference).
 - **Leave-one-out scoring.** `loo` accepts finite numbers up to `1` and rejects booleans. Negative values use the full corpus. Thresholds in `[0, 1]` exclude at most one training document per query by exact document match or unique-span coverage. External scores default to `-1`, training scores and replacement deltas to `1`. See [Leave-one-out scoring](guide_en.md#22-document-level-leave-one-out-scoring).
 - **Corpus input.** Each row of a 2D integer `ndarray` is a document. A tuple of two 1D NumPy arrays denotes `(flat, lengths)`. Aligned, C-contiguous `uint32` or nonnegative `int32` arrays allow input buffer reuse. See [Corpus input](guide_en.md#3-corpus-input).
-- **Model files.** `load()` reads `ANYGRAM2`. Run `python tools/convert_v1.py old.agm new.agm` to refit and save a model from the token stream in an `ANYGRAM1` file. Legacy unigram-only files store only frequencies and require refitting from the original corpus.
+- **Model migration.** `load()` reads `ANYGRAM2`. From the source root, run `python tools/convert_v1.py old.agm new.agm` to recover the documents from `ANYGRAM1`, refit and save. Legacy unigram-only files contain only frequencies and require the original corpus for refitting. See the [conversion tool](../tools/README_en.md#command-line-usage).
 
 ### Sequence replacement and corpus editing
 
@@ -20,8 +20,9 @@
 
 ### Calibration and storage
 
-- The unbounded-order objective jointly calibrates 84 base discount gates and 313 higher-order cache gates. A separate unigram objective calibrates the other 11 cache gates. All orders can use within-document frequencies; higher orders also match within-document suffixes up to the requested order's context length. Successor counts determine the next position's longest match, allowing the cache to skip comparisons inside compressed edges. See [Algorithm](algorithm_en.md).
-- [Offline meta-learning](../tools/README_en.md) optimizes the shared initial gates for held-out prediction after one calibration step. `tools/meta_init.py` exports the 408 entries as a 16-bit table.
+- **Hierarchical gated model.** The base uses 84 discount parameters. With `cache=True`, all orders use within-document frequencies. Orders two and above also use successor counts for matching suffixes in the document. The cache updates after prediction and resets at document boundaries.
+- **One-pass stationary calibration.** After building the suffix index, `fit()` calibrates all 408 gates in one leave-one-document-out pass. The unbounded-order objective jointly calibrates the base and 313 higher-order cache gates. A separate unigram objective calibrates the other 11. See [Algorithm](algorithm_en.md).
+- **Reproducible initialization.** `tools/reproduce_init.py` follows the [published recipe](../tools/README_en.md#reproducing-the-built-in-table) to rebuild tasks from raw data and check every entry of the built-in table. `tools/meta_init.py` can learn initial values on custom tasks and export a 16-bit integer table.
 - `save(path)` atomically writes the training corpus, index and all 408 calibrated gates to one `.agm` file. `load()` uses a read-only memory map and checks the file layout and parameter bounds. `verify=True` adds a full-file checksum and extra index checks. See [Saving and loading](guide_en.md#6-saving-and-loading).
 
 ---

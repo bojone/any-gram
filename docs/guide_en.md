@@ -4,7 +4,7 @@
 
 [Setup](#1-installation-and-setup) · [Training and evaluation](#2-training-and-evaluation) · [Corpus input](#3-corpus-input) · [Sequence replacement and corpus editing](#4-sequence-replacement-and-corpus-editing) · [Prediction and generation](#5-prediction-and-generation) · [Saving and loading](#6-saving-and-loading) · [API reference](#7-api-reference)
 
-`AnyGram` accepts integer token IDs grouped by document. Training, queries, and edits use the same ID mapping. Tokenization and decoding are external to the model. Each Python example runs independently.
+`AnyGram` takes integer token IDs grouped by document. A tokenizer converts between text and IDs. Use the same mapping for training, scoring and editing. Each Python example runs independently.
 
 | API | Operation | Return value |
 | :--- | :--- | :--- |
@@ -31,16 +31,16 @@ To install from source, run `pip install .` in the project root containing `pypr
 The distribution name is `any-gram` and the import name is `any_gram`. Run the following command outside the source tree to check the installed version and native build environment:
 
 ```bash
-python -c "import any_gram as ag; print(ag.__version__); print(ag.AnyGram().fit([[0], [1]]))"
+python -c "import any_gram as ag; print(ag.__version__); print(ag.AnyGram().fit([[0], [1]]).total_tokens)"
 ```
 
-The first call to `AnyGram()` or `AnyGram.load()` compiles `_core.cpp` if no suitable shared library is available. Set `CXX` to select the compiler. The binary is cached by platform and source fingerprint, preferably in the package directory. If that directory is read-only, the loader tries the user cache, then a temporary directory. Time this initial compilation separately.
+The expected output is `0.2.0` followed by `2`. On the first model construction or load, the library compiles the C++17 core if it cannot find a binary matching the platform and source fingerprint. Set `CXX` to choose the compiler. The loader prefers the package directory for the binary, then the user cache and a temporary directory. Measure initial compilation separately from fitting or loading.
 
 ## 2. Training and evaluation
 
 ### 2.1 Model fitting and evaluation metrics
 
-`fit()` builds the suffix index and calibrates 408 base and document-prefix cache gates in one leave-one-document-out pass. Fit once and select `order` and `cache` at query time. See [Algorithm](algorithm_en.md) for the objectives and the single calibration step.
+`fit()` builds the suffix index, then calibrates all 408 base and cache gates in one leave-one-document-out pass. Set `order` and `cache` at query time to compare settings on the same model. See [Algorithm](algorithm_en.md).
 
 `vocab_size` must cover every ID used in training and queries. The example vocabulary maps `春 → 0`, `风 → 1`, `雨 → 2`, `雪 → 3` (spring, wind, rain, snow). It requires `vocab_size=4` even though 雪 is absent from training. The test documents 春风 and 春雨风 contain five tokens and 15 UTF-8 bytes in total.
 
@@ -76,7 +76,7 @@ $$
 
 - **BPB** supports comparisons across tokenizations of the same text with identical document boundaries and byte count $`B`$. The total `15` and the per-document lengths `[6, 9]` are equivalent inputs for `byte_lens`.
 - **PPL** supports comparisons under a fixed tokenization. Both metrics use the total corpus loss. An unweighted mean of document-level scores generally differs from the corpus score.
-- **Query order** is set by `order`. At finite order `n`, the base model uses at most `n-1` preceding tokens. `'inf'` uses all matching suffixes, including implicit spans longer than 64 layers. Order selection is based on held-out scores.
+- **Query order.** Finite order `n` uses at most `n-1` preceding tokens as context. The default `order='inf'` uses all matching suffixes. When you pass multiple orders, the results follow the input order.
 
 ### 2.2 Document-level leave-one-out scoring
 
@@ -91,7 +91,11 @@ The numeric `loo` threshold controls document-level leave-one-out (LOO) scoring.
 | Partial overlap | `lm.bits(docs, loo=0.5)` | Exclude the best match if it covers at least half the query |
 | Any positive overlap | `lm.bits(docs, loo=0)` | Require at least one unique match unless the document matches exactly |
 
-**Matching rule.** An exact whole-document match takes priority, including when the training corpus contains multiple copies. Otherwise, consider contiguous token sequences that occur exactly once in the entire training corpus. Group the matching spans by source document. Each query position counts at most once per source. Select the source covering the most positions, preferring the earlier training document on a tie. Coverage must be positive and at least `loo` times the query length. If no source qualifies, scoring uses the full corpus.
+**Matching external documents**
+
+1. Check for an exact whole-document match. If several copies exist, exclude one.
+2. Otherwise find contiguous spans in the query that occur exactly once in the training corpus. Group them by source document and count the union of the query positions covered by each source.
+3. Select the source covering the most positions. Break ties by training order. Coverage is the number of covered positions divided by the query length; it must be positive and at least `loo`. If no source qualifies, use the full corpus.
 
 For example, train on `[[0, 1, 2, 3], [4, 5]]`. The query `[1, 2, 6, 6]` has two covered positions out of four. At `loo=0.5` the scorer excludes all of `[0, 1, 2, 3]` and scores the four query tokens. At `loo=1` it keeps both documents. For the excerpt `[1, 2]`, coverage is 100%, so `loo=1` excludes the first document. Matching uses the entire query regardless of `order`. The prefix cache uses only the preceding query tokens.
 
@@ -121,9 +125,9 @@ with AnyGram().fit([[0, 1, 2, 3], [4, 5]], vocab_size=7) as lm:
 
 ### 2.3 Document-prefix cache
 
-Queries use the base model by default (`cache=False`). Set `cache=True` on the same fitted model to use token frequencies and suffix matches from the current document prefix. Scoring predicts each token before adding it to the cache and resets the cache at each document boundary. This causal information remains available during LOO scoring.
+With `cache=False`, the scorer uses the base distribution. With `cache=True`, it adjusts that distribution using document-local counts. It predicts each token before adding the observed token to the cache and clears the cache at document boundaries. Leave-one-out scoring removes training counts while retaining the observed query prefix.
 
-The cache uses the same query order as the base. At order `n` it matches suffixes of up to `n-1` tokens. At `order='inf'` it uses every matching suffix with an observed successor in the document. Token frequencies cover the entire prefix. Dedicated gates let `order=1` queries use these frequencies too. At the start of a document the prefix is empty, so both settings give the same predictive distribution for batches with at most one token per document, `ntp([])`, and `gen([], max_tokens=1)`.
+Token frequencies cover the entire observed prefix, even at `order=1`. Higher orders also use the successors of matching suffixes in that prefix. At order `n` the longest such suffix has `n-1` tokens at most. At `'inf'` all matching suffixes with observed successors contribute. The prefix is empty at a document start, so both settings use the same distribution for `ntp([])` and `gen([], max_tokens=1)`.
 
 ```python
 from any_gram import AnyGram
@@ -208,7 +212,7 @@ BytePiece assigns the IDs here, so they differ from the four-token vocabulary in
 
 A `p → q` rule `(old, new)` replaces `p` consecutive tokens with `q` tokens. Both sides are nonempty 1D sequences of IDs. `old` uses the current vocabulary; `new` can introduce IDs. Growing and pruning a vocabulary are opposite directions of the same operation: merge a sequence into a new token (Grow), or split a token into existing ones (Prune). To compare tokenizations, ensure both sides decode to identical bytes.
 
-`delta_bits()` returns the change in total training bits (after minus before) for each rule in input order. `delta_bpb()` divides these changes by the original byte count of the entire training corpus. **Negative values mean savings. Each candidate is evaluated independently on the same corpus. Only `replace()` applies an edit.**
+`delta_bits()` returns one change in training cost per rule in input order: bits after the edit minus bits before it. `delta_bpb()` divides these changes by the original byte count. **Negative values indicate savings.** Each rule is evaluated independently on the same corpus. Apply a chosen edit with `replace()`.
 
 ### 4.1 Mixed batch: estimate, verify, and apply
 
@@ -268,7 +272,9 @@ With either cache setting, `fast` ranks `shift` first, while `refit` ranks `grow
 
 ### 4.2 Candidate screening and verification
 
-The default `exact=False` prefers fast paths and can fall back to per-rule refits. Check several candidates with `exact=True`, which rebuilds the index and recalibrates the model on a separate corpus copy for each rule. At order one with caching disabled, both modes use an exact count formula. See [Replacement perturbation §1.4](perturbation_en.md#14-evaluation-paths-for-rule-batches) for order-specific conditions, mixed batches, and fallbacks.
+Screen a large batch with the default `exact=False`, then check leading candidates and deltas near zero with `exact=True`. In the example, verification changes both the sign of `merge` and the ranking of the top two candidates.
+
+Verification rebuilds the index and recalibrates the model separately for each rule. At order one without caching, counts and lengths suffice, so both modes use the exact count formula. See [Replacement perturbation §1.4](perturbation_en.md#14-evaluation-paths-for-rule-batches) for fast paths and fallbacks.
 
 Reassess the remaining candidates on the new corpus after each edit. For a sequence of edits, measure the actual total change and evaluate BPB on an independent held-out set tokenized with the new scheme.
 
@@ -297,7 +303,9 @@ with AnyGram().fit(train, vocab_size=4) as lm:
     print(lm.gen(prefix, max_tokens=5, temperature=0.8, seed=42, cache=True))
 ```
 
-- `prefix=()` starts from the smoothed global unigram frequency distribution. With `temperature=0`, each step picks the most probable token, breaking ties by smallest ID. At a positive temperature $`T`$, sample from normalized weights $`p_i^{1/T}`$. `T=1` uses the original distribution. When tiny probabilities risk underflow, `gen()` applies temperature in log space, so these tokens can still be sampled at high temperatures. `ntp()` floors such probabilities at the smallest positive `float64`, so applying temperature to its output can give different weights. An integer `seed` lets you repeat a sampling experiment in the same environment.
+- **Prefix.** An empty `prefix=()` starts from smoothed global unigram frequencies.
+- **Greedy decoding.** With `temperature=0`, each step selects the most probable token, breaking ties by smallest ID.
+- **Temperature sampling.** For $`T \gt 0`$, sampling uses normalized weights $`p_i^{1/T}`$. `T=1` uses the original distribution. An integer `seed` makes the experiment repeatable in the same environment. When probabilities risk underflow, `gen()` applies temperature in log space. `ntp()` floors very small values at the smallest positive `float64`, so applying temperature to its output can give different weights.
 - To learn when to stop, append a dedicated end token to each training document and pass `eos_token=eos_id` at generation time. Generation stops after emitting that ID and includes it in the result. `max_tokens` caps the number of new tokens.
 
 <details>
@@ -410,7 +418,7 @@ free() -> None
 | :--- | :--- | :--- |
 | `vocab_size` | `int` or `None` | Current vocabulary size, `None` before fitting |
 | `total_tokens` | `int` | Token count of the current training corpus, 0 before fitting |
-| `base_params` | `float64[7, 4, 3]` | 84 base discount gates |
+| `base_params` | `float64[7, 4, 3]` | 84 absolute discounts, indexed by order, row total and successor count |
 | `cache_params` | `float64[324]` | 324 prefix-cache gates (313 higher-order gates and 11 `order=1` gates) |
 
-Array properties return copies. See [Algorithm](algorithm_en.md) for the meaning of each dimension.
+Array properties return copies. The last axis of `base_params` corresponds to counts of `1`, `2` and `3` or more. Divide the columns by `1`, `2` and `3`, respectively, to recover the normalized gates stored in the file. See [Algorithm §2.2](algorithm_en.md#22-unified-hierarchical-gating-and-base-parameterization).

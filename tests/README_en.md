@@ -2,7 +2,7 @@
 
 # Test suite and validation methods
 
-This manual describes the tests and acceptance criteria for any-gram 0.2.0. The suite checks scoring, prediction, generation, and replacement perturbations with and without the prefix cache. It also covers persistence, interface validation, concurrency, and migration from 0.1.3.
+This page describes the tests and acceptance criteria for any-gram 0.2.0. Numerical tests check predictive distributions, token costs and aggregate scores. Replacement tests use both fixed-gate and per-rule refit references. Other tests cover persistence, migration, API contracts, concurrent access and native bindings.
 
 [1. Run the tests](#1-run-the-tests) · [2. Scoring and generation](#2-scoring-and-generation) · [3. Perturbation](#3-perturbation) · [4. Model files](#4-model-files) · [5. Interfaces and concurrency](#5-interfaces-and-concurrency) · [6. Native checks](#6-native-checks)
 
@@ -15,13 +15,19 @@ python3 -B -m unittest discover -s tests -v
 python3 -B tests/check_docs.py
 ```
 
-The [unit tests](test_any_gram.py) comprise 79 cases in eight classes. All test data are generated locally. A successful run ends with `Ran 79 tests` and `OK`. The script accepts a class name or `ClassName.method_name`, as in this example for the unigram perturbation case in §3.1:
+The [unit test suite](test_any_gram.py) contains 79 cases in eight classes. It uses locally generated corpora and the bundled initialization recipe. A complete pass ends with `Ran 79 tests` and `OK`. The script accepts a class name or `ClassName.method_name`, as in this example for the unigram perturbation case in §3.1:
 
 ```bash
 python3 -B tests/test_any_gram.py TestPerturbation.test_order1_closed_form_analytical_exactness
 ```
 
-The [documentation checker](check_docs.py) uses only the Python standard library and enforces 11 automated rules: math markup, relative links, anchors, bilingual file pairs and matching Python and C++ examples, `_core.cpp` header section lines and doc citations, version consistency, forbidden internal tags, and test-count / parameter-shape synchronization. Check example outputs and figure layout separately by running the examples and inspecting the rendered pages.
+The [documentation checker](check_docs.py) uses only the Python standard library. It checks math markup, relative links and anchors, bilingual documents and paired examples, source section references, version numbers, test counts and parameter dimensions. Run the examples to verify their output and inspect the rendered pages for figures and equations.
+
+### Pre-release checks
+
+1. Run the commands above from the source tree. Also run `ANY_GRAM_FORCE_64=1 python3 -B -m unittest discover -s tests -v` to exercise the wide index. See [Benchmarks §2.2](../docs/benchmarks_en.md#22-large-corpora-and-index-widths) for index selection on large corpora.
+2. The release workflow checks the documentation, runs `python -m build` and installs the same wheel in each test environment. It extracts `tests/` and `tools/` from the source distribution. Outside the source tree, `python -I -B` checks the import path, fits a model, generates tokens and runs the suite.
+3. The workflow covers Python 3.8–3.14 on Linux x86-64 and Python 3.12 on Linux ARM64, Intel macOS and Apple Silicon. Each environment builds the core with its local C++17 compiler on first use. See [Section 6](#6-native-checks) for native memory and thread checks.
 
 ### Test classes and coverage
 
@@ -36,7 +42,7 @@ The [documentation checker](check_docs.py) uses only the Python standard library
 | Compilation cache or C interface | `TestBindingAndCABI` | 3 |
 | Boundary and numerical LOO/cache regression checks | `TestNumericalStability` | 12 |
 
-The **two modes** are the base model (`cache=False`) and the prefix cache (`cache=True`). Unless otherwise specified, tests compare `loo=-1` (full counts) and `loo=1` (full coverage). See the [guide](../docs/guide_en.md#22-document-level-leave-one-out-scoring) for intermediate thresholds.
+The **two modes** below are the base model (`cache=False`) and the model with a prefix cache (`cache=True`). Unless stated otherwise, tests compare full training counts (`loo=-1`) with leave-one-document-out counts (`loo=1`). For external queries, `loo=1` requires an exact match or full coverage by unique spans. See the [user guide](../docs/guide_en.md#22-document-level-leave-one-out-scoring).
 
 Boundary checks cover the following invariants:
 
@@ -147,6 +153,8 @@ Apply each rule to a separately loaded model and compare the change in `train_bi
 A batch of 1,025 distinct merges, one split and one duplicate crosses the 1,024-rule boundary for multi-token matches. The reference recomputes each leave-one-out probability directly from the rewritten documents. Both `exact` settings must agree within $`10^{-11}`$ bits.
 
 ### 3.2 Validation of recalibration and fast estimation
+
+To check count updates, the reference rebuilds the index on the edited corpus and retains the original gates. To check `exact=True`, the reference also recalibrates. Correlation and sign agreement thresholds are regression criteria for the specific cases below. See [Benchmarks §4.2](../docs/benchmarks_en.md#42-checking-48-individual-rules) for errors on corpus data.
 
 **`test_bigram_delta_matches_fixed_gate_rebuild`**
 

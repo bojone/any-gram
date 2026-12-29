@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="1000" height="392" viewBox="0 0 1000 392" role="img" aria-labelledby="title desc">
   <title id="title">Held-out bits per byte by domain and model file size</title>
-  <desc id="desc">900 MB of training text, 100k BytePiece vocabulary. With unbounded order, enabling the prefix cache reduces code BPB from 1.2945 to 0.7515, a larger relative reduction than for Chinese or English.</desc>
+  <desc id="desc">900 MB of training text, 100k BytePiece vocabulary. With unbounded order, enabling the prefix cache reduces code BPB from 1.2938 to 0.7515, a larger relative reduction than for Chinese or English.</desc>
   <style>
     text { font-family: 'DejaVu Sans', sans-serif; font-size: 16px; fill: #1c304d; font-variant-numeric: tabular-nums; }
     .title { font-size: 21px; font-weight: bold; }
@@ -59,39 +59,39 @@
   <g transform="translate(0 216)">
     <text x="24">any-gram · 6</text>
     <rect x="236" y="-12" width="110" height="12" rx="3" class="guide"/>
-    <rect x="236" y="-12" width="105.607" height="12" rx="3" class="base"/>
-    <text x="420" text-anchor="end">2.1121</text>
+    <rect x="236" y="-12" width="105.589" height="12" rx="3" class="base"/>
+    <text x="420" text-anchor="end">2.1118</text>
     <rect x="448" y="-12" width="110" height="12" rx="3" class="guide"/>
-    <rect x="448" y="-12" width="86.042" height="12" rx="3" class="base"/>
-    <text x="632" text-anchor="end">1.7208</text>
+    <rect x="448" y="-12" width="86.029" height="12" rx="3" class="base"/>
+    <text x="632" text-anchor="end">1.7206</text>
     <rect x="660" y="-12" width="110" height="12" rx="3" class="guide"/>
-    <rect x="660" y="-12" width="65.908" height="12" rx="3" class="base"/>
-    <text x="844" text-anchor="end">1.3182</text>
+    <rect x="660" y="-12" width="65.863" height="12" rx="3" class="base"/>
+    <text x="844" text-anchor="end">1.3173</text>
     <text x="976" text-anchor="end">1.684</text>
   </g>
   <g transform="translate(0 262)">
     <text x="24">any-gram · ∞</text>
     <rect x="236" y="-12" width="110" height="12" rx="3" class="guide"/>
-    <rect x="236" y="-12" width="105.563" height="12" rx="3" class="base"/>
-    <text x="420" text-anchor="end">2.1113</text>
+    <rect x="236" y="-12" width="105.550" height="12" rx="3" class="base"/>
+    <text x="420" text-anchor="end">2.1110</text>
     <rect x="448" y="-12" width="110" height="12" rx="3" class="guide"/>
-    <rect x="448" y="-12" width="86.014" height="12" rx="3" class="base"/>
-    <text x="632" text-anchor="end">1.7203</text>
+    <rect x="448" y="-12" width="86.006" height="12" rx="3" class="base"/>
+    <text x="632" text-anchor="end">1.7201</text>
     <rect x="660" y="-12" width="110" height="12" rx="3" class="guide"/>
-    <rect x="660" y="-12" width="64.724" height="12" rx="3" class="base"/>
-    <text x="844" text-anchor="end">1.2945</text>
+    <rect x="660" y="-12" width="64.688" height="12" rx="3" class="base"/>
+    <text x="844" text-anchor="end">1.2938</text>
     <text x="976" text-anchor="end">1.684</text>
   </g>
   <g transform="translate(0 308)">
     <text x="24">any-gram · ∞ + cache</text>
     <rect x="236" y="-12" width="110" height="12" rx="3" class="guide"/>
-    <rect x="236" y="-12" width="87.342" height="12" rx="3" class="cache"/>
-    <text x="420" text-anchor="end">1.7468</text>
+    <rect x="236" y="-12" width="87.368" height="12" rx="3" class="cache"/>
+    <text x="420" text-anchor="end">1.7474</text>
     <rect x="448" y="-12" width="110" height="12" rx="3" class="guide"/>
-    <rect x="448" y="-12" width="74.862" height="12" rx="3" class="cache"/>
-    <text x="632" text-anchor="end">1.4972</text>
+    <rect x="448" y="-12" width="74.853" height="12" rx="3" class="cache"/>
+    <text x="632" text-anchor="end">1.4971</text>
     <rect x="660" y="-12" width="110" height="12" rx="3" class="guide"/>
-    <rect x="660" y="-12" width="37.577" height="12" rx="3" class="cache"/>
+    <rect x="660" y="-12" width="37.574" height="12" rx="3" class="cache"/>
     <text x="844" text-anchor="end">0.7515</text>
     <text x="976" text-anchor="end">1.684</text>
   </g>

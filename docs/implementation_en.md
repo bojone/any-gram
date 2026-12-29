@@ -2,9 +2,9 @@
 
 # Implementation and storage format
 
-The Python interface calls the C++17 core through a C ABI. Each model handle refers to a `Session` that manages the training corpus, suffix index, and gate parameters. `fit()` calibrates **408 gates** in one leave-one-document-out pass: 84 base discount gates and 324 document-prefix cache gates. When `replace()` changes the corpus, it stages the new token stream and document lengths in `PendingWords`. The next operation that needs the index triggers a rebuild and recalibration.
+The Python interface calls the C++17 core through a C ABI. Each model handle refers to a `Session` that manages the training corpus, suffix index and gates. `fit()` builds the index and calibrates the model. After `replace()` edits the corpus, `PendingWords` holds the updated tokens and document lengths. The next operation that needs an index rebuilds it from the current corpus and recalibrates the model.
 
-[Algorithm](algorithm_en.md) derives the probability model, hierarchical gating, and one-pass projected fixed-point calibration. [Replacement perturbations](perturbation_en.md) covers batch rule evaluation. [Section 5](#5-model-file-format) specifies the `.agm` header, section directory, and validation rules.
+[Algorithm](algorithm_en.md) derives the hierarchical gated model and one-pass stationary calibration. [Replacement perturbation](perturbation_en.md) describes batch rule evaluation. [Section 5](#5-model-file-format) specifies the `.agm` header, section directory and validation rules.
 
 ## 1. Model lifecycle and interface layers
 
@@ -28,7 +28,7 @@ with TemporaryDirectory() as folder:
         print(restored.total_tokens, restored.vocab_size)  # 11 6
 ```
 
-1. **Fit and query.** `fit()` builds the compact suffix index and runs one pass of projected fixed-point calibration over the corpus from the universal 16-bit prior. The resulting `FittedState` supports every query order. In the example, `cache=True` lets the scorer use the prefix already read in the current document.
+1. **Fit and query.** `fit()` builds the compact suffix index and runs one-pass stationary calibration over the corpus from the built-in initial values. The resulting `FittedState` supports every query order. In the example, `cache=True` lets the scorer use the observed prefix of the current document.
 2. **Edit the corpus.** The first replacement merges two occurrences of `0, 1` into `3`. `Session::apply` stages the rewritten stream and document lengths in `PendingWords`, releases the old index, and clears cached training scores. The next call splits `3` on that staged stream. Introducing IDs `4, 5` grows the vocabulary to 6. Equal-length edits on the staged stream run in place. Length-changing edits allocate output on the first match and copy untouched spans in bulk. A miss returns 0; identical sides only count non-overlapping matches.
 3. **Rebuild and save.** In the example, `save(path)` is the first call that needs the new index. `Session::fitted()` rebuilds it once for both edits and recalibrates all 408 gates from the same prior. The writer then stores the corpus, index and gates in one `.agm` file.
 4. **Load.** `load()` maps large arrays read-only via `mmap` and closes the file descriptor immediately. It checks the layout, reads and validates all 408 gates, and rebuilds derived tables to restore `FittedState`. Base and prefix-cache queries use the saved parameters directly.
@@ -63,7 +63,7 @@ The numbers below refer to the section map at the top of [`_core.cpp`](../any_gr
 | `[2]` | Parallel repeat-only suffix index: `EdgeStore`, `FlatNode`, `ColdNode12`/`ColdNode16W`, `Pair2Store`, `PackedRep`, `PackedPos<5>`/`PackedPos<6>`, `parallel_sa_lcp_bwt`, `count_suffix_states`, `fill_suffix_tree`, `build_hld`, `build_weiner_links` |
 | `[3]` | 84-parameter 4-bin discount layout and base layer helpers: `Discounts` |
 | `[4]` | Online document-prefix cache: `PatriciaTrie`, `TrieCursor`, and Turbo perturbation split/bridge helpers |
-| `[4b]` | `namespace gated`: 408-gate layout, `kSchemaTag`, universal 16-bit prior `kInitU16`, `eval_token`, `eval_ord1_cache`, and the projected fixed-point step `update` |
+| `[4b]` | `namespace gated`: 408-gate layout, `kSchemaTag`, 16-bit initialization table `kInitU16`, `eval_token`, `eval_ord1_cache`, and the projected fixed-point step `update` |
 | `[5]` | `ModelBase` and `CompactModel<IdxT>`: `[5.1]` compact layout, `[5.2]` root-1 edge ranges, quantile buckets, and reverse bitmap, `[5.3]` node and edge accessors, `[5.4]` `ExclTable`/`Cursor`, `[5.5]` LOO batch walks and `raw_buckets`, `[5.6]` scoring helpers, `[5.7]` sampling and prefix cursors, `[5.8]` gate calibration and scoring, `[5.9]` prediction and generation, `[5.10]` corpus rewriting, persistence, and hot/cold repacking, `[5.11]` `build_model` |
 | `[6]` | Batched perturbations: `[6.1]` `Unigram`, row and edge accumulators, `TaggedSink`, and `FastWriteCache`; `[6.2]` through `[6.7]` shared state, edge lookup, bridging, and global settlement in `PerturbTurboBase<IdxT>`; `[6.8]` per-token kernels and local scans in `PerturbTurboEngine<IdxT>`; `[6.9]` unified streaming scan for base and cache (`scan_corpus_impl`), `BigramDeltaEngine`, `dispatch_unigram_cache_gains`, and `AG_PART` explicit instantiation splits |
 | `[7]` | `Session` state machine (`std::variant<FittedState, PendingWords>`), `build_index`, `load_model_dispatch`, fitting, and the `extern "C"` interface |
@@ -200,18 +200,26 @@ A full build uses the following budgets to decide whether to build the two table
 
 This budget governs only position lookup tables; `cache=True` controls the **document-prefix cache**. Position tables are never written to `.agm` files.
 
-## 3. Index construction and one-pass projected fixed-point calibration
+## 3. Index construction and one-pass stationary calibration
 
 ### 3.1 Low-peak build pipeline
 
 `build_model` in `[5.11]` constructs the index in four stages. Each stage reuses arrays from earlier stages where possible and releases them after their last use.
 
 1. **Packed suffix sorting (`SaElemT` / `PackedPos<5>`).** Reverse the delimited stream so common suffixes become common prefixes. `parallel_sa_lcp_bwt` sorts this reversed stream into `sa`, `lcp`, and `bwt`. On 64-bit indices, suffix-array elements use 5-byte `PackedPos<5>` (`SaElemT<uint64_t>`, covering lengths $`\lt 2^{40}`$), saving 37.5% relative to 8-byte `uint64_t`.
-2. **Two-pass tree construction.** Both passes use the monotone stack in `scan_suffix_states<CountOnly>`. First, `count_suffix_states` counts states in parallel by first-symbol bucket, computes the offsets `chunk_base`, and records `max_depth`. Then `fill_suffix_tree` writes `st_link` and state attributes into preallocated arrays and reuses the `lcp` buffer for `leaf_parent`. The temporary `CompactArr` buffers for `st_len` and `st_occ` use `uint16_t` primary arrays. For `st_cstar` the primary array uses `uint8_t` when `V <= 512` (as in `byte96M`) and `uint16_t` otherwise. Overflow entries go into a sorted `OvTable`.
-3. **3-array in-place heavy-light decomposition (`build_hld`).** When `max_depth > 512`, `build_hld` builds heavy-light chains for LCA queries using only three arrays: child degrees are counted in place inside `hld_top`, bottom-up subtree sizes and heavy children use `sz` and `heavy`, and `sz` is freed before writing chain tops back into `hld_top`.
-4. **Forward transition recovery and compact repacking (`PackedPos<6>` + `perm32`).** `build_weiner_links` tracks per-state edge cursors in `EdgeHeadT<IdxT>`: on 64-bit indices this is 6-byte `PackedPos<6>`, placing `kInlineBit` at bit 40 (`1ULL << 40`) to preserve the full $`\lt 2^{40}`$ destination address space in 6 bytes. When `PackedRep` is active, the builder writes `leaf_parent[r]` to `rep_at_pos[p]`, where $`p=M-1-\mathrm{sa}[r]`$. Prepending one symbol in the reversed stream advances the original corpus position from $`p`$ to $`p+1`$. The builder can therefore release `leaf_parent` before writing each chunk’s edges and look up parent states by position. Without the position table, it looks them up by suffix rank. `repack_hot_nodes` then separates hot and cold states and remaps all references using a 4-byte `perm32` (`uint32_t`) permutation array whenever $`S \le 2^{32}-1`$ (the common case even on 64-bit indices), releasing consumed source pages incrementally with `madvise(MADV_DONTNEED)`.
+2. **Two-pass tree construction.** Both passes use the monotone stack in `scan_suffix_states<CountOnly>`. First, `count_suffix_states` counts states in parallel by first-symbol bucket, computes the offsets `chunk_base` and records `max_depth`. Then `fill_suffix_tree` writes `st_link` and state attributes into preallocated arrays and reuses the `lcp` buffer for `leaf_parent`.
 
-### 3.2 One-pass projected fixed-point calibration
+   The temporary `CompactArr` buffers store overflows in a sorted `OvTable`. The primary arrays for `st_len` and `st_occ` use `uint16_t`. For `st_cstar` the primary array uses `uint8_t` when `V <= 512` and `uint16_t` otherwise.
+
+3. **Heavy-light decomposition.** When `max_depth > 512`, `build_hld` builds chains for lowest common ancestor queries. It counts children in `hld_top` and computes subtree sizes and heavy children bottom up in `sz` and `heavy`. It then frees `sz` and writes the chain heads back into `hld_top`.
+
+4. **Recover forward transitions and repack.** `build_weiner_links` records each explicit state’s outgoing edge cursor in `EdgeHeadT<IdxT>`. With a 64-bit index it uses a six-byte `PackedPos<6>`. Bit 40 (counting from zero) holds `kInlineBit`, leaving the low 40 bits for the destination ID.
+
+   With `PackedRep`, set $`p=M-1-\mathrm{sa}[r]`$ and store `leaf_parent[r]` in `rep_at_pos[p]`. Prepending a symbol in the reversed stream advances the original position from $`p`$ to $`p+1`$. The builder can release `leaf_parent` and look up parents by position when writing edges. Without the position table it uses suffix ranks.
+
+   `repack_hot_nodes` separates hot and cold nodes and remaps all references. When the explicit node count satisfies $`S\le 2^{32}-1`$, the permutation table uses four-byte `perm32` entries even with a 64-bit corpus index. The builder releases consumed source pages in batches with `madvise(MADV_DONTNEED)`.
+
+### 3.2 One-pass stationary calibration
 
 Once the index is ready, `fit()` accumulates attributions in the leave-one-document-out pass in `[5.8]`. `gated::update` in `[4b]` then updates all coordinates in one step.
 
@@ -219,11 +227,11 @@ Once the index is ready, `fit()` accumulates attributions in the leave-one-docum
 
 | Slice | Offsets | Count | Role and binning |
 | :--- | ---: | ---: | :--- |
-| Base discount gates | `0..83` | `84` | `7` orders ($`2\dots 7`$ and $`\ge 8`$) $`\times 4`$ continuation bins $`\times 3`$ frequency bins (`base_params` rescales via `x * (1 + j % 3)`) |
+| Base discount gates | `0..83` | `84` | 7 order bins × 4 row-total bins × 3 successor-count bins. `base_params` recovers absolute discounts as `x * (1 + j % 3)` |
 | Higher-order cache gates | `84..396` | `313` | `24` unigram mix gates $`\pi_0`$ (4 $`b_{\mathrm{ref}}`$ bins $`\times`$ 6 `u0` bins) + `5` unigram excess gates $`\phi_0`$ + `280` suffix cache gates $`\pi_{\mathrm{suf}}`$ (5 octave depth bands $`\times`$ 7 $`b_{\mathrm{ref}}`$ bins $`\times`$ 8 `(Z, U)` bins) + `4` recency gates $`\psi_{\mathrm{rec}}`$ |
 | Decoupled order-1 cache gates | `397..407` | `11` | Dedicated to `order=1, cache=True`: `6` $`\pi_0^{(1)}`$ (`u0` bins `0..5`) + `5` $`\phi_0^{(1)}`$ (`u0` bins `1..5`), decoupled from higher orders |
 
-The compile-time table `kInitU16` holds 408 unsigned 16-bit integers (816 bytes). It defines the universal prior via `default_param(j) = clip_coord(j, (kInitU16[j] + 0.5) / 65536)`. It serves as both the single evaluation point and the centered Beta prior anchor `center[j]`.
+The built-in table `kInitU16` stores 408 unsigned 16-bit integers (816 bytes). `default_param(j)` decodes each entry as `clip_coord(j, (kInitU16[j] + 0.5) / 65536)`. The result is both the initial value for attribution and the mode `center[j]` of the centered Beta prior. See [Tools](../tools/README_en.md#reproducing-the-built-in-table) for training and reproducing the table.
 
 **Single full-corpus LOO pass.** `em_tree_loo_estep` sorts documents containing at least two tokens by `(length desc, doc_id asc)` and traverses them once in parallel. For document $`d`$, the base counts exclude all of $`d`$, while the cache sees only its prefix before the current token. The first token initializes the cache. From the second token onward, the two sets of attributions use different starting distributions in the same fold: continuation counts for unbounded order and token frequencies for order 1.
 
@@ -263,7 +271,9 @@ At the top layer of a finite-order query, `raw_buckets` reads the raw count buck
 
 ### 4.2 Shared computation in batch perturbation evaluation
 
-`delta_bits()` packs the left and right sides of each rule in input order into a contiguous token buffer and an offset table. For example, `[([3], [1, 2]), ([4], [2, 1])]` gives `ids = [3, 1, 2, 4, 2, 1]` and `offsets = [0, 1, 3, 4, 6]`. The C++ `Rule` borrows these spans for the call. `Batch` deduplicates rules and records output slots. `CandidateIndex` references the replacement spans directly and sizes the prefix, suffix, adjacent-pair and bridge tables by the total destination length of ordinary splits. In a mixed batch each general replacement occupies an empty range in all four tables.
+`delta_bits()` packs both sides of each rule in input order into a contiguous token array with offsets. For example, `[([3], [1, 2]), ([4], [2, 1])]` gives `ids = [3, 1, 2, 4, 2, 1]` and `offsets = [0, 1, 3, 4, 6]`. The C++ `Rule` borrows these spans for the call. `Batch` deduplicates rules and records the output slots.
+
+`CandidateIndex` references the replacement spans and sizes the prefix, suffix, adjacent-pair and bridge tables by the total destination length of ordinary splits. In a mixed batch each general replacement occupies an empty range in all four tables.
 
 With `exact=False`, `Session::delta_bits` selects a fast path by order, `loo`, `cache`, and rule shape. These paths reuse the original model’s calibrated gates. See the [dispatch table](perturbation_en.md#14-evaluation-paths-for-rule-batches) for the full conditions.
 
@@ -274,7 +284,9 @@ With `exact=False`, `Session::delta_bits` selects a fast path by order, `loo`, `
 3. **Lightweight finite-order index.** In-vocabulary rules at `order >= 3` and in-vocabulary bigram rules above the shared-table length limit use a lightweight index. For each rule, the engine rewrites the corpus, builds this index, and scores the result with the original gates.
 4. **Independent 11-gate unigram-cache path (`dispatch_unigram_cache_gains`).** For `order == 1, cache=True` on in-vocabulary single-token splits of length 2–256, the engine fixes the 11 unigram-cache gates and uses a moment approximation for the delta. In LOO mode it applies fold-specific corrections to documents with matches and to unmatched documents containing at least $`1/32`$ of all tokens. Shorter unmatched documents use the global denominator. This fraction selects folds for correction; it does not bound the delta error. At `order == 1, cache=False`, both `exact=False` and `exact=True` use the exact count formulas `Unigram::dispatch_loo` and `Unigram::gain_no_loo`.
 
-Except for the uncached unigram count formula, when `exact=True` or no fast path applies, each rule rewrites a corpus copy and refits the model from the universal 16-bit prior. The thread pool parallelizes one level at a time: if few rules can run concurrently and each rebuild is large, rules run sequentially with the full pool per rebuild; otherwise rules are distributed across threads.
+Except for the uncached unigram count formula, `exact=True` and rules without an applicable fast path require individual refits. Each refit edits a copy of the corpus, rebuilds the index and recalibrates the gates from the built-in initial values.
+
+The thread pool parallelizes one level at a time. With few rules and large rebuilds, it processes the rules sequentially and devotes the entire pool to each rebuild. Otherwise, different threads process different rules.
 
 For unbounded split batches, three structures amortize repeated lookups and writes:
 
@@ -436,7 +448,9 @@ When `n_cpu == 1`, `ANY_GRAM_SINGLE_TU=1` is set, or `CXX` includes `-c`, `-S`, 
 **C ABI.** `_core.cpp` exports `extern "C"` functions with `AG_API` visibility and compiles other symbols with `-fvisibility=hidden`.
 
 - **Python bindings.** `ag_new` and `ag_load` create handles; `ag_free` releases them. `ag_bits`, `ag_next_probs`, `ag_generate`, and `ag_delta_bits` take a Boolean `use_cache` argument to select the document-prefix cache. `ag_save` takes a session handle and file path. Functions wrapped by `checked()` catch `std::exception` and return a thread-local error string that Python’s `errcheck` converts to `ValueError`.
-- **Native BytePiece trainer.** The trainer obtains the library through `get_lib()`, fits with `ag_fit_trainer`, and releases the handle with `ag_free`. BytePiece 1.0.1 calls `ag_score_loo` to evaluate candidate vocabularies during growth and `ag_score_delete_words` to obtain split gains and occurrence counts during pruning. Both use the base model. Their extended counterparts, `ag_score_ex` and `ag_score_delete_words_ex`, take an additional argument: `options=0` (base) or `options=1` (base plus document-prefix cache). Split rules borrow the trainer’s arrays. Counts come from the root frequency table. The pruning gain is the cost before replacement minus the cost after it: `left + right = -delta_bits`.
+- **Native BytePiece trainer.** The trainer obtains the library through `get_lib()`, fits with `ag_fit_trainer` and releases the handle with `ag_free`. During growth BytePiece 1.0.1 calls `ag_score_loo` to score candidate vocabularies. During pruning it calls `ag_score_delete_words` for split gains and occurrence counts. Both use the base model.
+
+  The extended calls `ag_score_ex` and `ag_score_delete_words_ex` also take `options=0` (base) or `options=1` (base plus document-prefix cache). Split rules borrow the trainer’s arrays. Counts come from the root frequency table. Pruning gain subtracts the edited cost from the original cost, so `left + right = -delta_bits`. See the [vocabulary pruning experiment](benchmarks_en.md#5-bytepiece-vocabulary-pruning).
 
 ### 6.2 Memory sharing and concurrency control
 
@@ -486,7 +500,7 @@ For `900M`, the edge array accounts for **44.1%** of the core arrays: `6 × 212,
 
 Under the [alignment rules in §5.5](#55-file-size-calculation-and-verification-example), each model has a 128 B header and 10 directory entries (240 B padded to 256 B). The first section starts at offset 384. The tenth stores all 408 gates in exactly 51 blocks of 64 B. For `900M`, section padding totals 350 B, giving `2,892,607,810 − 477,024 + 128 + 256 + 350 + 3,264 = 2,892,134,784` B.
 
-The table calculates file sizes from measured array lengths. The last column divides each size by the training token count `N`.
+Each byte count computed from the section directory matches the size of the file written by `save()`. The last column divides the file size by the training token count `N`.
 
 | Corpus | Section padding (B) | File size (B) | Bytes per token |
 | :--- | ---: | ---: | ---: |
@@ -500,8 +514,8 @@ During fitting, the [position-to-state table and two-occurrence bitmap in §2.4]
 
 | Corpus | Position index (bytes) | Estimated index size | Peak fit `VmHWM` | Steady-state `VmRSS` |
 | :--- | :--- | ---: | ---: | ---: |
-| `96M` | `3M + Q` | 92.88 | 735.05 | 441.39 |
-| `300M` | `3M + 2Q` | 295.15 | 2,134.33 | 975.47 |
-| `900M` | `4M + Q` | 1,141.43 | 6,536.26 | 2,806.91 |
+| `96M` | `3M + Q` | 92.88 | 712.07 | 440.31 |
+| `300M` | `3M + 2Q` | 295.15 | 1,885.97 | 945.50 |
+| `900M` | `4M + Q` | 1,141.43 | 5,885.50 | 2,806.05 |
 
 The `96M` position index fits within the 256 MiB budget and can remain resident after `fit()`. For `300M` and `900M`, estimates exceed 256 MiB but stay within 2,048 MiB, so `fit()` releases `transient_rep` after one-pass calibration. The position index is omitted from `.agm` files. Peak fitting memory also includes input and temporary workspaces. After loading, resident memory depends on the file pages accessed and query workspaces allocated.

@@ -2,9 +2,9 @@
 
 # Mathematical foundations of any-order language modeling
 
-any-gram 0.2.0 estimates next-token probabilities with interpolated Modified Kneser–Ney (MKN) smoothing. The base model starts from a unigram distribution and updates it along the suffix chain from short to long contexts. With `cache=True`, the document-prefix cache then adjusts the prediction using token frequencies and local matches from the prefix already read.
+The base model in any-gram uses interpolated Modified Kneser–Ney (MKN) smoothing. Given a prefix, it starts from a unigram distribution and incorporates suffix statistics from shortest to longest to predict the next token. With `cache=True`, the document-prefix cache adjusts this distribution using frequencies and sequences observed earlier in the document.
 
-`fit()` calibrates **408 gates**: 84 base gates and 313 cache gates jointly under the unbounded-order objective, and 11 cache gates under a separate unigram objective. Both objectives share one leave-one-document-out pass over the corpus. Each takes one projected fixed-point step from the modes of centered Beta priors. All query orders share the resulting index and calibrated gates.
+This **hierarchical gated model** has 408 parameters. In one leave-one-document-out pass, `fit()` collects statistics for two objectives. The unbounded-order objective jointly calibrates 84 base and 313 higher-order cache gates. The unigram objective calibrates the remaining 11 cache gates. **One-pass stationary calibration** takes one projected fixed-point step from the prior modes using the stationarity equations. All query orders share the index and the calibrated parameters.
 
 | Sections | Topics |
 | :--- | :--- |
@@ -32,13 +32,13 @@ $$
 \ell(P) = \max\Bigl(0,\thinspace -\log_2 \max\bigl(P,\thinspace 10^{-300}\bigr)\Bigr), \qquad \mathcal L = \sum_{d} \sum_{t=0}^{L_d - 1} \ell\bigl(P(w_{d,t} \mid w_{d,0:t})\bigr).
 $$
 
-Given $`N_{\mathrm{eval}}`$ evaluated tokens and $`N_{\mathrm{bytes}}`$ UTF-8 bytes of original text, the two standard evaluation metrics are
+Let $`N_{\mathrm{eval}}`$ count tokens in the evaluation set and $`N_{\mathrm{bytes}}`$ count bytes before tokenization. For positive denominators, perplexity (PPL) and bits per byte (BPB) are
 
 $$
 \mathrm{PPL} = 2^{\mathcal L / N_{\mathrm{eval}}}, \qquad \mathrm{BPB} = \frac{\mathcal L}{N_{\mathrm{bytes}}}.
 $$
 
-Perplexity (`ppl()`) normalizes by token count; bits per byte (`bpb()` / `train_bpb()`) normalizes by original UTF-8 byte length so different tokenizations can be compared on identical raw text. Lower is better for both.
+`ppl()` normalizes by token count, so compare perplexities under the same tokenization. `bpb()` and `train_bpb()` normalize by byte count and can compare different tokenizations of the same data. Lower values are better for both metrics.
 
 #### Example corpus
 
@@ -166,7 +166,7 @@ Section 3.5 derives the product over a full interval of backoff layers. Section 
 
 ## 2. Hierarchical Gated Model and One-Pass Stationary Calibration
 
-One-pass stationary calibration derives an update map from the stationarity conditions of a document-level leave-one-out objective with a prior (MAP). `fit()` applies the map once at the prior center, generally leaving a first-order residual (§2.5). The higher-order objective calibrates both the base and the cache using the final probability after caching. Queries with caching off use the same base discounts.
+The higher-order objective in `fit()` uses unbounded-order probabilities after the prefix cache has adjusted them. Finite-order and uncached queries reuse the resulting base discounts. This section describes the discount parameterization and leave-one-out objectives, derives the calibration step and examines the first-order error from freezing gates.
 
 ### 2.1 Discount estimation criterion
 
@@ -197,16 +197,16 @@ $$
 
 A local distribution may have support on just part of the vocabulary. The unigram base is strictly positive, each nonempty base row has positive backoff weight (proved below), and each cache step retains a positive fraction of its input. Thus in exact arithmetic the final prediction satisfies $`\sum_{y \in \mathcal V} P(y \mid h) = 1`$ and $`P(y \mid h) \gt 0`$. Two tables hold the 408 gates:
 
-| Module | Public attribute | Shape & count | Structure |
+| Component | Public property | Shape and size | Returned values |
 | :--- | :--- | :--- | :--- |
-| Base discount gates | `base_params` | `(7, 4, 3)`, 84 gates | 7 order groups × 4 row-total bins × 3 count tiers (this section) |
-| Prefix-cache gates | `cache_params` | `(324,)`, 324 gates | 313 higher-order suffix/unigram gates + 11 independent `order=1` gates (§6) |
+| Base | `base_params` | `(7, 4, 3)`, 84 values | Absolute discounts by order, row total and successor count |
+| Document-prefix cache | `cache_params` | `(324,)`, 324 values | 313 higher-order gates and 11 independent unigram gates (§6) |
 
-**Base bins and probability-gate reparameterization.** A separate discount for each context would leave rare contexts with little evidence from other documents. The base shares 84 parameters along three axes, exposed as `lm.base_params` with shape `(7, 4, 3)` and zero-based indices:
+**Discount bins.** Rare contexts may have very few observations in other documents. The following three indices select the discount for a successor in a row. Observations in the same bin share a parameter. Array indices start at zero.
 
 | Axis | Groups in array order | Selected by |
 | :--- | :--- | :--- |
-| Order | 2, 3, 4, 5, 6, 7, 8 and above | The layer order $`k=j+1`$ |
+| Order | 2, 3, 4, 5, 6, 7, 8 or higher | Current layer order $`k=j+1`$ |
 | Row total | 1–4, 5–32, 33–256, 257 and above | The total $`Z`$ for the counts used by the layer |
 | Successor count | 1, 2, 3 and above | The positive count $`r_y`$ of this successor |
 
@@ -220,25 +220,25 @@ $$
 
 The public `lm.base_params` array returns the decoded absolute discounts $`d_{k,b,r+1} = (r + 1)\thinspace x_{k,b,r} \in [\eta,\thinspace r + 1 - \eta]`$. The 324 prefix-cache gates are bounded to $`[\epsilon_p,\thinspace 1 - \epsilon_p]`$ with $`\epsilon_p = 10^{-6}`$.
 
-**Proposition (exact mass conservation).** Let $`b_0, b_1, b_2`$ count the successors in a nonempty row with counts 1, 2, and $`\ge 3`$, respectively. By definition $`b_0 + 2 b_1 + 3 b_2 \le Z`$ and $`b_0 + b_1 + b_2 \ge \frac{1}{3}(b_0 + 2 b_1 + 3 b_2)`$. Since $`(r + 1)\thinspace x_{k,b,r} \le (r + 1) - \eta`$, the discounted sum $`S = \sum_{r=0}^{2} b_r (r + 1)\thinspace x_{k,b,r}`$ satisfies
+**Proposition (positive direct and backoff mass).** Let $`b_0,b_1,b_2`$ count the successors with counts of one, two and at least three in a nonempty row. The gate in bin $`r`$ is at most $`1-\eta/(r+1)\le 1-\eta/3`$. Since $`\sum_{r=0}^2 b_r(r+1)\le Z`$, the total discount satisfies
 
 $$
-\frac{S}{Z} \le \frac{(b_0 + 2 b_1 + 3 b_2) - \eta (b_0 + b_1 + b_2)}{Z} \le \left(1 - \frac{\eta}{3}\right)\frac{b_0 + 2 b_1 + 3 b_2}{Z} \le 1 - \frac{\eta}{3} \lt 1
+0 \lt S = \sum_{r=0}^2 b_r(r+1)x_{k,b,r} \le (1-\eta/3)\sum_{r=0}^2 b_r(r+1) \le (1-\eta/3)Z.
 $$
 
-uniformly over all valid rows. Thus $`\gamma = S / Z \in (0, 1)`$ never saturates at 1, every seen successor retains positive direct mass $`R_y = \bigl(r_y - (r + 1)\thinspace x_{k,b,r}\bigr)/Z \gt 0`$, and mass conservation holds identically.
+Hence $`0\lt\gamma=S/Z\lt1`$. Each observed successor has a count of at least $`r+1`$ in its bin and a discount of at most $`r+1-\eta`$, leaving direct mass $`R_y\ge\eta/Z\gt0`$. By the normalization identity in §1.2, the direct and backoff masses sum to one.
 
 ### 2.3 Joint leave-one-out objective and centered Beta prior
 
 Flatten the 84 base gates in row-major order over `(7, 4, 3)` and append the 324 cache gates to form $`p \in \overline{\mathcal B} = \prod_{j=0}^{407} [\varepsilon_j, 1 - \varepsilon_j]`$. Use $`\varepsilon_j = \eta / (1 + (j \bmod 3))`$ for $`0\le j\lt84`$ and $`\varepsilon_j = 10^{-6}`$ for the remaining coordinates.
 
-Each gate $`j`$ has a built-in 16-bit unsigned integer prior $`q_j \in \lbrace 0, \dots, 65535 \rbrace`$, decoded to its bin midpoint:
+The built-in initialization table stores each coordinate as an unsigned 16-bit integer $`q_j\in\lbrace0,\dots,65535\rbrace`$. Projecting the midpoint of its quantization interval onto the allowed range gives
 
 $$
 c_j = \mathrm{clip}_{[\varepsilon_j,\thinspace 1 - \varepsilon_j]}\left(\frac{q_j + 0.5}{65536}\right).
 $$
 
-The prior center is learned offline across corpora. Each task calibrates once on its training documents and scores separate documents at several orders, with and without the cache. The [meta-learning tool](../tools/README_en.md#differentiating-through-one-calibration-step) differentiates through this update. See [Reproducing the built-in table](../tools/README_en.md#reproducing-the-built-in-table) for the tasks, starting point and verification. `fit()` on a new corpus starts from the same fixed table for all inputs.
+The value $`c_j`$ serves both as the starting coordinate for `fit()` and as the mode of the Beta prior below. [Offline meta-learning](../tools/README_en.md#differentiating-through-one-calibration-step) differentiates through the calibration step to minimize held-out prediction cost across tasks. See [Reproducing the built-in table](../tools/README_en.md#reproducing-the-built-in-table) for the tasks, starting table and checksums.
 
 When predicting training document $`d`$, keep the vocabulary fixed and compute the base raw and continuation counts on all other documents (§5). The cache uses only the prefix $`w_{d,0:t}`$ already read in this document. Write $`P_n^{(-d)}`$ for the resulting order-$`n`$ distribution. Two disjoint sets of gates have separate leave-one-out objectives:
 
@@ -257,9 +257,11 @@ $$
 \end{aligned}
 $$
 
-The prior is $`\mathrm{Beta}(1+\kappa c_j,\thinspace 1+\kappa(1-c_j))`$ with mode $`c_j`$ and total pseudocount $`\kappa=2`$. The first token uses the empirical unigram distribution after exclusion, independent of both sets of gates, so attribution starts at the second token of each document. Below, $`\mathcal L_{\mathrm{MAP}}`$ denotes the objective for either set. `train_bits()` reports the data cost in bits for the selected query configuration, subject to the numerical clipping in §1.1.
+Each prior is $`\mathrm{Beta}(1+\kappa c_j,\thinspace 1+\kappa(1-c_j))`$, with mode $`c_j`$ and total pseudocount $`\kappa=2`$. The first token uses the empirical unigram distribution after exclusion, so its probability is independent of the gates. Gradient accumulation can start at the second token in each document. Write $`\mathcal L_{\mathrm{MAP}}`$ for either objective below.
 
-**Single-row derivative.** In an explicit base row $`P(y) = R_y + \gamma q(y)`$, let $`r_{\mathrm{hit}} = \min(r_y, 3) - 1`$, so $`r_{\mathrm{hit}}=-1`$ on a miss. Because $`\gamma = S/Z`$ is never clamped (§2.2), differentiating with respect to gate $`x_r`$ gives
+`train_bits()` reports prediction cost in bits for the requested query settings, using the convention in §1.1. The prior term enters only during calibration.
+
+**Derivative of one row.** In an explicit base row $`P(y)=R_y+\gamma q(y)`$, put $`r_{\mathrm{hit}}=\min(r_y,3)-1`$, which is $`-1`$ on a miss. By §2.2, the backoff weight $`\gamma=S/Z`$ needs no clipping. Holding $`q(y)`$ fixed gives the partial derivative with respect to this occurrence of $`x_r`$:
 
 $$
 \frac{\partial P(y)}{\partial x_r} = \frac{r + 1}{Z}\Bigl(b_r q(y) - \mathbf{1}[r = r_{\mathrm{hit}}]\Bigr).
@@ -289,7 +291,9 @@ $$
 
 Interior coordinates have zero partial derivative by first-order optimality. Coordinates pinned to the same bound have zero parameter derivative. The last term therefore vanishes, so the frozen and refitted objectives have equal first derivatives. If both curves have bounded second derivatives locally, their difference is $`O(s^2)`$.
 
-**Scope.** Here $`J`$ is the penalized joint LOO objective $`-\mathcal L_{\mathrm{MAP}}`$. One fixed-point update from the prior center generally leaves a gradient residual. The first-order error from freezing gates depends on that residual and the parameter displacement. Check the approximation separately when scoring a different objective or when counts cross discount or cache bin boundaries. See [Replacement perturbation](perturbation_en.md).
+**Scope.** For calibration, $`J=-\mathcal L_{\mathrm{MAP}}`$. The single update used in practice generally leaves a stationarity residual. Along a differentiable parameter path, the first-order term omitted by freezing the parameters is exactly the inner product of the gradient and the parameter derivative above.
+
+The evaluation objective in `train_bits()` differs from the calibration objective. Discrete replacements can also change count bins, cache buckets and match positions. The effects of recalibration and fast estimation can be measured separately; see [Replacement perturbation §2.2](perturbation_en.md#22-fixed-parameter-and-refitted-references).
 
 ### 2.5 From token gradients to a single projected fixed-point step
 
@@ -315,10 +319,14 @@ $$
 \frac{\Delta \tilde B_j}{g} - \frac{\Delta \tilde A_j}{1 - g} = W\thinspace (p_{\mathrm{true}} - p_{\mathrm{false}}) = \frac{\partial \ln P_{\mathrm{final}}}{\partial g}.
 $$
 
-An explicit base row $`P_{\mathrm{out}} = R_y + (S/Z) P_{\mathrm{in}}`$ admits the same non-overlapping decomposition per tier $`r \in \lbrace 0, 1, 2 \rbrace`$:
+The derivative for an explicit base row in §2.3 admits the same decomposition into positive and negative parts. Set $`\delta_r=b_r P_{\mathrm{in}}-\mathbf{1}[r=r_{\mathrm{hit}}]`$. After removing the common mass, bin $`r`$ contributes
 
-- When $`r \ne r_{\mathrm{hit}}`$ (including $`r_y = 0`$), only $`\frac{b_r (r + 1) P_{\mathrm{in}}}{Z} x_r`$ depends on $`x_r`$, giving $`\Delta \tilde A = 0`$ and $`\Delta \tilde B = W\thinspace \frac{b_r (r + 1) P_{\mathrm{in}}}{Z} x_r`$.
-- When $`r = r_{\mathrm{hit}}`$, the $`x_r`$-dependent terms are $`\frac{r + 1}{Z}\bigl[(1 - x_r) + x_r (b_r P_{\mathrm{in}})\bigr]`$. Extracting $`\frac{r + 1}{Z}\min(1, b_r P_{\mathrm{in}})`$ and writing $`\delta_r = b_r P_{\mathrm{in}} - 1`$ yields $`\Delta \tilde B = W\thinspace \frac{r + 1}{Z} x_r \delta_r,\thinspace \Delta \tilde A = 0`$ if $`\delta_r \ge 0`$, and $`\Delta \tilde A = W\thinspace \frac{r + 1}{Z}(1 - x_r)(-\delta_r),\thinspace \Delta \tilde B = 0`$ if $`\delta_r \lt 0`$.
+$$
+\Delta\tilde B_r=W\frac{r+1}{Z}x_r\max(\delta_r,0),\qquad
+\Delta\tilde A_r=W\frac{r+1}{Z}(1-x_r)\max(-\delta_r,0).
+$$
+
+A bin without a hit contributes only through backoff, so $`\delta_r\ge0`$. In the hit bin, the discount also reduces the target’s direct mass. Thus $`\delta_r=b_r P_{\mathrm{in}}-1`$ can have either sign.
 
 #### Geometric tails and a local MM bound for implicit uniform spans
 
@@ -398,7 +406,7 @@ $$
 
 **Fixed points and stationarity.** Thus $`T^{\mathrm{clip}}(p)=p`$ holds exactly at the KKT stationary points of the box-constrained maximization problem: each partial derivative is zero in the interior, nonpositive at the lower bound, and nonnegative at the upper bound. Projection can only shorten or zero each coordinate displacement. If $`v=T^{\mathrm{clip}}(p)-p\ne 0`$, then $`\nabla\mathcal L_{\mathrm{MAP}}(p)^\top v\gt0`$. This ensures an increase for sufficiently small positive steps along that direction. A full simultaneous step carries no global monotonicity guarantee.
 
-**One-pass calibration.** For each objective, `fit()` starts at the prior center $`c`$ and takes one simultaneous step $`p^{\mathrm{new}}=T^{\mathrm{clip}}(c)`$. The gradient identity describes the starting point. Checking stationarity at the new parameters requires recomputing the attributions there.
+**One-pass stationary calibration.** For each objective, `fit()` applies one simultaneous update $`p^{\mathrm{new}}=T^{\mathrm{clip}}(c)`$. The gradient identity above applies at the starting point $`c`$. To assess stationarity after the update, recompute the attributions at the new parameters and inspect the projected residual $`T^{\mathrm{clip}}(p^{\mathrm{new}})-p^{\mathrm{new}}`$.
 
 **Permutation invariance.** In exact arithmetic, permuting documents only reorders the summands, leaving the LOO objective, total attributions, and update invariant. Each thread accumulates token contributions in `double`, and the reduction across threads uses `long double`. Document order and thread scheduling can change the grouping of floating-point additions, so numerical checks use tolerances (§7).
 
@@ -425,7 +433,7 @@ A training stream of length $`M`$ has $`M(M+1)/2`$ nonempty substring intervals.
 
 ### 3.1 `endpos` equivalence classes
 
-Concatenate all $`N_{\mathrm{doc}}`$ training documents with a reserved separator $`\mathrm{SEP} = V \notin \mathcal V`$ into one stream of length $`M = N + N_{\mathrm{doc}} + 1`$:
+Assume that the training corpus contains at least one token. Use the reserved separator $`\mathrm{SEP}=V\notin\mathcal V`$ to concatenate the $`N_{\mathrm{doc}}`$ documents into a stream of length $`M=N+N_{\mathrm{doc}}+1`$. See [Implementation §2](implementation_en.md#2-index-structures-and-memory-layout) for the all-empty case.
 
 $$
 T = \mathrm{SEP}\thinspace d_1\thinspace \mathrm{SEP}\thinspace d_2\thinspace \mathrm{SEP}\thinspace \cdots\thinspace d_{N_{\mathrm{doc}}}\thinspace \mathrm{SEP}.
@@ -630,7 +638,7 @@ All candidates share the $`A_j`$. Compute them from long contexts to short, writ
 
 ## 5. Document-level leave-one-out
 
-Document-level leave-one-out scoring fixes the calibrated parameters and vocabulary and excludes the contribution of the document being scored. For example, `Zhou` occurs only in document 4. Excluding this document removes the count of `Zhou sits` when predicting `sits`.
+Document-level leave-one-out scoring fixes the vocabulary and calibrated gates. It removes the counts of each training document only while scoring that document. For example, `Zhou` occurs only in document 4. The count of `Zhou sits` falls to zero when scoring document 4 and includes its contribution again when scoring the other documents.
 
 ### 5.1 `endpos` subset invariance and topological aggregation
 

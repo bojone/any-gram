@@ -2,9 +2,9 @@
 
 # Replacement perturbations: definitions, algorithms, and error analysis
 
-A replacement perturbation measures the change in prediction loss on the training corpus under a single replacement rule. `delta_bits()` reports the change in total bits and `delta_bpb()` the change in bits per byte. Negative values indicate lower loss. Each candidate rule applies independently to the original corpus.
+A replacement delta measures the change in prediction cost on the training corpus after applying one rule. `delta_bits()` measures the change in bits and `delta_bpb()` in bits per byte. Both subtract the original cost from the edited cost, so a negative value indicates savings. Each rule in a batch starts from the same original corpus.
 
-For example, splitting `ab → a b` or merging `a b → ab` alters both prediction positions and global counts, which can affect documents without any match. The unbounded fast path shares one scoring pass over the original corpus across the batch, replays positions near each match, and estimates the effect of count changes elsewhere. Per-rule refitting rebuilds the index on the transformed corpus, recalibrates the model, and scores it directly.
+Splitting `ab → a b`, merging `a b → ab` and moving a boundary `ab c → a bc` all change global counts. Even documents without a match can change in prediction cost. The unbounded-order fast path scores the original corpus once per batch, recomputes costs near matches and estimates changes elsewhere. Refitting each rule separately provides a reference for checking these estimates.
 
 | Topic | Sections |
 | :--- | :--- |
@@ -37,7 +37,7 @@ The per-token cost is $`\ell(P)=\max(0,-\log_2\max(P,10^{-300}))`$. Away from cl
 
 ### 1.2 Fast estimation and recalibration
 
-`fit()` builds the suffix index and calibrates 408 gates in one document-level leave-one-out (LOO) pass over the corpus: 84 for the base model and 324 for the document prefix cache. The unbounded-order objective jointly calibrates 397 gates (84 base and 313 cache). A separate unigram objective calibrates the 11 order-one cache gates. See [Algorithm](algorithm_en.md).
+An edit changes counts and within-document histories. Calling `fit()` on the edited corpus can also change the gates. The two evaluation modes differ in how they handle these effects.
 
 - **Screening (`exact=False`, default).** The order and scoring settings select a fast path that computes or estimates the loss change $`\widehat\Delta`$ with gates fixed. Ineligible cases fall back to per-rule recalibration (§1.4).
 - **Verification (`exact=True`).** Except in the unigram case below, edits a corpus copy for each effective rule, rebuilds the index, and recalibrates the model from scratch (`fit_joint`), measuring $`\Delta_{\mathrm{refit}}`$ directly. Results match both a fresh `fit()` on the edited corpus and rescoring after `replace()`.
@@ -165,7 +165,9 @@ $$
 
 The first term, $`\Delta_{\mathrm{param}}`$, measures gate recalibration. The second measures fast-estimation error at fixed gates. Even with the gate parameters frozen, counts can cross bin boundaries and select different gate values at a position. This effect belongs to $`\Delta_{\mathrm{fix}}`$.
 
-**When can gates be frozen?** First-order cancellation in [Algorithm §2.4](algorithm_en.md) assumes the same smooth objective and a differentiable path of stationary points with a fixed active set. Like `fit()`, recalibration under `exact=True` takes one projected step from the prior center, generally leaving a stationarity residual. `train_bits()` counts only prediction loss, omitting the Beta prior, and the order, LOO, and cache settings can differ from those used for calibration. Recalibration can therefore contribute at first order. [Section 8](#8-fast-estimates-versus-per-rule-refits) shows how to measure it.
+**Conditions for freezing gates.** First-order cancellation in [Algorithm §2.4](algorithm_en.md#24-the-envelope-theorem-and-conditions-for-freezing-parameters) requires identical calibration and evaluation objectives, a smooth perturbation and a differentiable path of stationary points with a fixed set of active bounds.
+
+`exact=True` repeats the one-pass stationary calibration in `fit()`, which can leave a gradient residual. `train_bits()` counts prediction cost alone, whereas calibration also includes the Beta prior. Query order, exclusion and cache settings can differ as well. Thus $`\Delta_{\mathrm{param}}`$ may contain a first-order term. [Section 8](#8-fast-estimates-versus-per-rule-refits) describes how to measure it.
 
 ## 3. From probabilities to bits
 
@@ -583,7 +585,9 @@ The last term accounts for the contribution of each extra type until it ceases t
 
 With prefix sums, each interval sum and each first-occurrence correction take constant work. The whole document also requires scanning, registering pieces, and walking the candidate list `split_doc.active.pool` for the current token.
 
-**Hit correction (`cache_hit_gain_corr`).** At positions 3 and 5 in the diagram, the inserted `a` and `b` also change the count of the target itself. When the target is a replacement piece and $`\Delta c \gt 0`$, `split_doc.active.pool` already identifies the affected candidates. At a position jointly replayed in §5.3, only the post-prediction update of the type count difference remains. At other hits, `cache_hit_gain_corr` re-evaluates `cache_uni_step` at $`(Z_0 + \Delta Z, U_0 + \Delta U, c_0 + \Delta c)`$ (handling `u0_bin` crossings and the $`Z_0 = U_0 \to Z_0 \gt U_0`$ transition), forms $`P'_{\mathrm{pre}} = \max\bigl(0, P + K_{\mathrm{suf}}(p'_{\mathrm{uni}} - p_{\mathrm{uni}})\bigr)`$, and subtracts the linear term already covered by interval summation. With the public sign convention this gives
+**Hit correction (`cache_hit_gain_corr`).** At positions 3 and 5 in the example, the inserted pieces `a` and `b` change the frequency of the token being predicted. The engine first replays right windows jointly as in §5.3, then looks up candidates containing the current piece in `split_doc.active`. For a candidate already replayed at this position, only the first-occurrence adjustment to the distinct count remains, after prediction.
+
+For other hits, `cache_hit_gain_corr` calls `cache_uni_step` with $`(Z_0+\Delta Z,U_0+\Delta U,c_0+\Delta c)`$. This accounts for changes to `u0_bin` and for activation of the excess-frequency term when $`Z_0=U_0`$ becomes $`Z_0\gt U_0`$. Set $`P'_{\mathrm{pre}}=\max(0,P+K_{\mathrm{suf}}(p'_{\mathrm{uni}}-p_{\mathrm{uni}}))`$. Subtracting the linear term covered by the interval sum gives the correction in the public sign convention:
 
 $$
 \Delta_{\mathrm{hit,corr}}=\bigl[\ell(P'_{\mathrm{pre}})-\ell(P)\bigr]-\bigl(g_i\Delta Z-u_i\Delta U\bigr).
@@ -620,15 +624,17 @@ For each document:
         Predict the original token, backoff mass, and b_ref; record the suffix chain
         If caching, query the prefix and compute P, K_suf*pi0, and unigram derivatives
         Pool base sensitivities along the backoff chain (routing hot slots to FP64)
-        For splits: correct piece hits and first occurrences; replay active right windows
-            At a source, stop its old window, close the interval, score the split, and open a window if needed
+        For splits: replay active right windows and mark candidates scored jointly here
+            If caching, visit candidates for the current piece and correct only unreplayed hits
+            On the first occurrence in the original document, adjust distinct counts after prediction
+            At a source token, close the previous interval, score the split and open a window as needed
         For general rules: score the destination at the start, collect source costs token by token
-            Open a right window at block end; at untouched positions apply signed corrections and replay
+            Replay right windows; if caching, handle signed frequency changes and first occurrences outside matches
         Advance prefix sums; if caching, write the original token once
     Close any remaining intervals at the document end
-Combine worker statistics
+Combine worker statistics; share document-start denominator terms by length change and new vocabulary size
 For each effective rule:
-    Collect count changes and estimate the global loss change
+    Correct document-start contributions by document, collect count changes and estimate global effects elsewhere
     Combine local and global terms; flag splits requiring full scoring
 Rebuild the index for each flagged split and rescore at the original gates
 Return after minus before in input order
@@ -653,7 +659,7 @@ Batch evaluation starts at `Session::delta_bits` in [`_core.cpp`](../any_gram/_c
 | Candidate preparation, document scan, and worker reduction | `[6.6]`, `[6.8]`, `[6.9]` | `LooCtx`, `prepare_candidates`, `scan_corpus`, `scan_corpus_impl` |
 | Cache query, replay, and hit correction | `[4b]` | `cache_uni_step`, `cache_query_only`, `cache_replace_step`, `cache_right_step`, `cache_hit_gain_corr` |
 | Interval sums on the cache path | `[6.7]`, `[6.9]` | `ActiveByToken`, `CacheSplits::Cand::close_interval`, `scan_corpus_impl` |
-| Global count effects and loss aggregation | `[6.7]` | `accumulate_global_adjoint`, `finalize_gains` |
+| Document starts, global count changes and final costs | `[6.6]`, `[6.7]` | `FirstWords`, `accumulate_global_adjoint`, `finalize_gains` |
 
 ### 6.3 Validation cases and criteria
 
