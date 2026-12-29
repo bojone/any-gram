@@ -15,7 +15,7 @@ python3 -B -m unittest discover -s tests -v
 python3 -B tests/check_docs.py
 ```
 
-The [unit tests](test_any_gram.py) comprise 72 cases in eight classes. All test data are generated locally. A successful run ends with `Ran 72 tests` and `OK`. The script accepts a class name or `ClassName.method_name`, as in this example for the unigram perturbation case in §3.1:
+The [unit tests](test_any_gram.py) comprise 74 cases in eight classes. All test data are generated locally. A successful run ends with `Ran 74 tests` and `OK`. The script accepts a class name or `ClassName.method_name`, as in this example for the unigram perturbation case in §3.1:
 
 ```bash
 python3 -B tests/test_any_gram.py TestPerturbation.test_order1_closed_form_analytical_exactness
@@ -115,7 +115,7 @@ Shuffle 60 training documents with seeds 101, 202, and 303 and refit with four t
 
 For greedy generation, start from two prefixes and check each new token against `argmax(ntp(prefix))` before appending it. This covers 32 steps per sequence for both modes and the five orders in Section 2.1.
 
-For sampling, fix a prefix and draw one token for each of 10,000 seeds per setting. Let $`\hat p_w`$ be the empirical frequency and $`p_w`$ the `ntp()` probability. At unbounded order with `temperature=1`, total variation distance must satisfy $`\frac{1}{2}\sum_w \vert\hat p_w-p_w\vert\lt0.03`$. The test also checks replay with a fixed seed, different sequences for two chosen seeds, inclusion of the first `eos_token`, `max_tokens=0`, and argument validation.
+For sampling, fix a prefix and draw one token for each of 10,000 seeds per setting. Let $`\hat p_w`$ be the empirical frequency and $`p_w`$ the `ntp()` probability. At unbounded order with `temperature=1`, total variation distance must satisfy $`\frac{1}{2}\sum_w \vert\hat p_w-p_w\vert\lt0.03`$. The test also checks replay with a fixed seed, different sequences for two chosen seeds, inclusion of the first `eos_token`, `max_tokens=0`, and argument validation. Both `ntp()` and `gen()` must reject `str` and `bytes` prefixes, including empty strings and byte strings.
 
 ## 3. Perturbation
 
@@ -198,6 +198,18 @@ On 80 bursty topic documents of length 90 (`V=96`), verify the independent unigr
 - Verify `ntp()` versus `bits(..., token_wise=True)` parity within $`10^{-12}`$ bits at `order=1, cache=True` as well as isolation at `order=2` and `'inf'`, and confirm `cache=True` lowers `order=1` LOO training bits on bursty documents.
 - For 20 splits at `order=1, cache=True` under both `loo` values, the default and explicit `exact=False` deltas must differ by less than $`10^{-11}`$ bits. Pearson correlation between fast and `exact=True` deltas must exceed 0.99, and at least 95% of signs must agree.
 
+**`test_general_prefix_and_source_support`**
+
+Use sources with several distinct predecessors. In the first corpus, shorten a sequence to its proper prefix. In the second, insert a token before every occurrence of the source. With either index width and with caching on or off, the fast estimate, full fixed-gate score difference and refit delta must all be negative in the first case and positive in the second. Repeating the initial token of eight singleton documents also checks that local replay and the global numerator correction do not count the same change twice.
+
+**`test_general_full_target_right_context`, `test_general_adjacent_matches_have_one_boundary`**
+
+For contractions to a proper prefix, test matching and nonmatching right neighbors and overlapping prefixes and suffixes. Each base estimate must be within 3 bits of fixed-gate rescoring. For matches separated by zero, one or two tokens, construct corpora where editing each block or the whole span gives equivalent base deltas, with absolute tolerance $`10^{-10}`$ bits.
+
+**`test_cache_replay_changed_suffix_rows`**
+
+Leaving out the only document gives a uniform global base. Four cases isolate cache replay: repetition within a shared prefix, contraction to a proper prefix, a single-token expansion containing the source, and an affected transition beyond the right window. Each cached estimate must be within 0.2 bits of fixed-gate rescoring.
+
 **`test_general_replacement_perturbation`**
 
 On 120 synthetic documents of length 150 (`V=80`), verify the unbounded unified general replacement perturbation path covering $`2\to 1`$ new-ID and in-vocab merges, $`3\to 1`$, $`2\to 2`$ equal-length edits, $`2\to 3`$ expansions, $`1\to 1`$ bijective renames and merges, $`1\to 2`$ new-ID splits, and self-overlapping rules `aa -> V`. Across both modes, assert finite outputs, batch-versus-single invariance within $`10^{-11}`$ bits, 1-thread versus 4-thread agreement within $`10^{-3}`$ bits, and Pearson correlation above 0.90 against `exact=True`.
@@ -222,7 +234,9 @@ At document starts (empty or single-token documents, `ntp([])` and `gen([], max_
 
 **`test_save_load_roundtrip`**
 
-Call `save(path)`, then load with `verify=False` and `verify=True`. Vocabulary size, training token count, and all 408 parameters must match. For both modes, evaluation totals must differ by less than $`10^{-11}`$ bits and leave-one-out training totals by less than $`10^{-10}`$ bits.
+Save to a 250-byte filename, then load with `verify=False` and `verify=True`. A path containing a null byte must raise `ValueError` on both save and load and leave the original file intact. Using a directory as the target forces a failed replacement; the writer must clean up its temporary file.
+
+Vocabulary size, training token count, and all 408 parameters must match after loading. For both modes, evaluation totals must differ by less than $`10^{-11}`$ bits and leave-one-out training totals by less than $`10^{-10}`$ bits.
 
 Compare `ntp()` and seeded `gen()` results elementwise in both modes. Check `delta_bits()` at orders 1, 2 and infinity. The parallel unbounded fast estimate uses an absolute tolerance of $`10^{-5}`$ bits; the other comparisons, including unbounded refits, use $`10^{-10}`$ bits.
 
@@ -257,7 +271,9 @@ The 0.2.0 loader rejects 0.1.3 `ANYGRAM1` files. The [converter](../tools/conver
 
 **`test_schema_and_required_parameters`**
 
-`ANYGRAM2` format version `2` has a 128-byte header and 24-byte directory entries. Section `0x200` must contain 408 doubles. Corrupting the `F408` schema, reserved bits, parameter tag, width or count, or removing the entire section must raise `ValueError` under both `verify` settings. Test both inclusive endpoints for base and cache gates, reject nonfinite and out-of-range values, and detect in-range edits with `verify=True`. See the [file format](../docs/implementation_en.md).
+`ANYGRAM2` format version `2` has a 128-byte header and 24-byte directory entries. Header bytes `80..87` are written as zero. Default loading ignores their value and saving again restores zeros. Editing these bytes must trigger a checksum mismatch with `verify=True`.
+
+Section `0x200` must contain 408 doubles. Corrupting the `F408` schema, reserved flag bits, header bytes `112..127`, parameter tag, width or count, or removing the entire section must raise `ValueError` under both `verify` settings. Test both inclusive endpoints for base and cache gates, reject nonfinite and out-of-range values, and detect in-range edits with `verify=True`. See the [file format](../docs/implementation_en.md).
 
 ## 5. Interfaces and concurrency
 

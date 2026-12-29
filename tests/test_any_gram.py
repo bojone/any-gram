@@ -1166,7 +1166,40 @@ class TestPerturbation(unittest.TestCase):
             delta = lm.delta_bits(rules, order='inf', cache=False, loo=1, exact=False)
             np.testing.assert_allclose(delta, [-2.0, 0.0, -2.0], rtol=0, atol=1e-12)
 
+    def test_general_prefix_and_source_support(self):
+        cases = [
+            ([[x, 1, 2, 3] for x in range(4, 34)], ([1, 2], [1]), -1),
+            ([[x, 0, 1] for x in range(3, 8)], ([0], [1, 0]), 1),
+        ]
+        for wide in ('0', '1'):
+            for docs, rule, sign in cases:
+                with mock.patch.dict(os.environ, ANY_GRAM_FORCE_64=wide), AnyGram(1).fit(docs) as m:
+                    for cache in (False, True):
+                        with self.subTest(wide=wide, rule=rule, cache=cache):
+                            fixed = m.delta_bits([rule], order=10, cache=cache)[0]
+                            refit = m.delta_bits([rule], exact=True, cache=cache)[0]
+                            fast = m.delta_bits([rule], cache=cache)[0]
+                            self.assertGreater(sign * fixed, 0)
+                            self.assertGreater(sign * refit, 0)
+                            self.assertGreater(sign * fast, 0)
+
+        with AnyGram(1).fit([[0]] * 8, 3) as m:
+            rules = [([0], [0, 0]), ([0], [0, 1, 0])]
+            np.testing.assert_allclose(m.delta_bits(rules), m.delta_bits(rules, order=4), rtol=0, atol=1e-9)
+
     def test_general_full_target_right_context(self):
+        for src, suffix, extra in [
+            ([1, 2], [2, 3], [1, 2, 4]),
+            ([1, 2], [3, 4], [1, 3, 2]),
+            ([1, 2, 1], [3, 4], None),
+        ]:
+            docs = [[x] + src + suffix for x in range(6, 36)]
+            if extra:
+                docs.extend([x] + extra for x in range(36, 66))
+            with self.subTest(src=src, suffix=suffix), AnyGram(1).fit(docs) as m:
+                rules = [(src, [1])]
+                self.assertAlmostEqual(m.delta_bits(rules)[0], m.delta_bits(rules, order=10)[0], delta=3.0)
+
         history = [[3, 2, 6], [4, 2, 5]]
         for suffix in ([], [2]):
             rules = [([0, 1], [w] + suffix) for w in (3, 4)]
@@ -1221,7 +1254,30 @@ class TestPerturbation(unittest.TestCase):
                     df_nl = m1.delta_bits(general_rules, order='inf', loo=-1, cache=True, exact=False)
                     self.assertTrue(np.all(np.isfinite(df_nl)))
 
+    def test_cache_replay_changed_suffix_rows(self):
+        cases = [
+            ([0, 1, 2] * 2, [0, 1, 2], [0, 1, 3, 1, 3]),
+            ([0, 1, 2, 3] * 2, [0, 1], [0]),
+            ([1, 0] * 3, [0], [1, 0]),
+            ([0, 2] + [3] * 9 + [1, 2], [0], [0, 1]),
+        ]
+        for doc, old, new in cases:
+            with self.subTest(old=old, new=new), AnyGram(1).fit([doc], 4) as m:
+                rule = [(old, new)]
+                fixed = m.delta_bits(rule, order=16, cache=True)[0]
+                fast = m.delta_bits(rule, cache=True)[0]
+                self.assertAlmostEqual(fast, fixed, delta=0.2)
+
     def test_general_adjacent_matches_have_one_boundary(self):
+        for gap in ([], [1], [1, 2]):
+            source = [0] + gap + [0]
+            target = [1, 2, 3][len(gap):] + [0]
+            docs = [source, [5, 1, 2, 4], [6, 1, 2, 3], [7, 1, 2, 3]]
+            rules = [([0], target), (source, target + gap + target)]
+            with self.subTest(gap=gap), AnyGram(1).fit(docs, 8) as m:
+                a, b = m.delta_bits(rules)
+                self.assertAlmostEqual(a, b, delta=1e-10)
+
         for src in ([0, 1], [0, 1, 0, 1]):
             docs = [src * 2, [1, 2], [4, 3], [5, 6], [7, 6]]
             # Only 2 has an existing edge from the old tail 1. Both replacements
@@ -1393,7 +1449,7 @@ class TestNtpGen(unittest.TestCase):
                 tv = 0.5 * float(np.abs(counts / n_draws - p_true).sum())
                 self.assertLess(tv, 0.03)
 
-            for bad_pref in ([-1], [V], [[0, 1]], [1.5], [True], 'abc'):
+            for bad_pref in ([-1], [V], [[0, 1]], [1.5], [True], 'abc', '', b'', b'\x01'):
                 with self.assertRaises(ValueError):
                     m.ntp(bad_pref)
                 with self.assertRaises(ValueError):
@@ -1551,13 +1607,25 @@ class TestPersistence(unittest.TestCase):
             }
 
             with tempfile.TemporaryDirectory() as td:
-                path = Path(td) / 'model.agm'
+                path = Path(td) / ('x' * 246 + '.agm')
                 for value in (None, False, True):
                     with self.assertRaises(TypeError):
                         m.save(path, cache=value)
                     with self.assertRaises(TypeError):
                         m.save(path, value)
+                bad = str(path) + '\0suffix'
+                path.write_bytes(b'keep')
+                with self.assertRaises(ValueError):
+                    m.save(bad)
+                self.assertEqual(path.read_bytes(), b'keep')
                 m.save(path)
+                with self.assertRaises(ValueError):
+                    AnyGram.load(bad)
+                blocked = Path(td) / 'blocked'
+                blocked.mkdir()
+                with self.assertRaises(ValueError):
+                    m.save(blocked)
+                self.assertCountEqual(Path(td).iterdir(), [path, blocked])
                 for ver in (False, True):
                     with AnyGram.load(path, n_threads=4, verify=ver) as ml:
                         self.assertEqual(ml.vocab_size, V)
@@ -1585,6 +1653,13 @@ class TestPersistence(unittest.TestCase):
             raw = path.read_bytes()
             start = self.assert_parameter_section(raw)
             entry = 128 + 24 * (len(_sections(raw)) - 1)
+            self.assertEqual(raw[80:88], bytes(8))
+            path.write_bytes(raw[:80] + b'\xff' * 8 + raw[88:])
+            with self.assertRaisesRegex(ValueError, 'checksum mismatch'):
+                AnyGram.load(path, verify=True)
+            with AnyGram.load(path) as loaded:
+                loaded.save(path)
+            self.assertEqual(path.read_bytes(), raw)
 
             def reject(name, data):
                 path.write_bytes(data)

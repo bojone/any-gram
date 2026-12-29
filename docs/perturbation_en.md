@@ -85,7 +85,7 @@ Both branches can run in one batch. The unbounded and unigram-cache fast paths e
 | Query | Path for `exact=False` |
 | :--- | :--- |
 | `order=1, cache=False` | `Unigram` computes the exact closed-form count delta for any rule, including merges and new IDs. |
-| `order=1, cache=True` | Splits on a nonempty corpus use the 11-gate unigram cache (`dispatch_unigram_cache_gains`). The right side may include the source. |
+| `order=1, cache=True` | Use the 11-gate unigram cache (`dispatch_unigram_cache_gains`) on a nonempty corpus when every effective rule has $`p=1, 2\le q\le 256`$ and all destination IDs are below $`V`$. The destination may contain the source. |
 | `order=2` | For in-vocabulary rules and a stream of length $`\le 2^{25}`$ including separators, `BigramDeltaEngine` shares the original bigram statistics to compute exact fixed-gate deltas without building a suffix array. Longer streams use the index rebuild in the next row. |
 | Finite `order >= 3` | For each in-vocabulary rule, rewrite the corpus, rebuild the index with `build_index`, and rescore in full with the original gates. |
 | `order='inf'` | `PerturbTurboEngine<IdxT>` shares one scoring pass across the batch. An active cache supports both negative and nonnegative `loo`; otherwise `loo >= 0` is required. Splits flagged by the overlap check in §4.4 receive a separate index rebuild and a full scoring pass at the original gates. |
@@ -95,7 +95,7 @@ All finite orders support both `loo < 0` and `loo >= 0`. With `exact=True`, ever
 
 For unbounded-order dispatch the cache is active when `cache=True` and at least one **original** document contains two or more tokens. If every original document has at most one token, the fast path omits the cache even for an expanded block. Full rescoring checks the edited lengths again. The fast path requires a nonempty corpus with at least four symbols including separators. `can_run_turbo` checks the document count, maximum document length, index ranges, batch dimensions, and local counts: each token frequency must be below $`2^{30}`$ for a 32-bit index or $`2^{31}`$ for a 64-bit index. Exceeding a limit sends the batch to per-rule recalibration.
 
-**Each edit is independent, and the batch shares one scoring pass.** An in-vocabulary split whose right side contains the source uses the general replacement branch; mixing it with an ordinary split does not change the other rule's result:
+**Each edit is independent, and the batch shares one scoring pass.** On the unbounded fast path, an in-vocabulary split whose destination contains the source uses the general replacement branch. The example compares an ordinary split evaluated alone and in a mixed batch:
 
 ```python
 import numpy as np
@@ -111,7 +111,7 @@ with AnyGram().fit(docs) as lm:
     print(f'{single:.4f}  {mixed[0]:.4f}')
 ```
 
-Both results refer to the same split. The batch falls back to per-rule recalibration only when a side exceeds 256 tokens or a `can_run_turbo` capacity limit is exceeded. Per-rule verification uses `exact=True`.
+Both results refer to the same split. Adding a self-containing rule keeps the batch on the fast path if it still meets the dispatch, corpus and capacity conditions above. Changing the batch size may switch the [accumulator layout](#44-global-estimates-outside-the-local-window) and slightly affect rounding. Use `exact=True` for per-rule verification.
 
 ## 2. Decomposition of the change in loss
 
@@ -277,7 +277,16 @@ $$
 **General replacements.** `gen_score_match` predicts the whole destination at the match start. `GenDoc` accumulates the original costs token by token as the scan advances. The first token at a document start uses the empirical update in §4.1. Later steps estimate surviving and incoming edges along the continuation chain. Matches in the original stream are selected left to right without overlap. Local replay uses two additional approximations for the **training fold**:
 
 - If the source can overlap itself, let $`O`$ and $`m_r`$ be its raw and non-overlapping counts in the full corpus. Given a positive raw count $`o`$ after exclusion, `gen_fold` estimates the fold match count as $`\max(1,\mathrm{round}(o m_r/O))`$. For four all-zero documents of lengths `3, 2, 2, 2`, the source `[0, 0]` has $`O=5,m_r=4`$. Excluding the first document leaves 3 matches; the estimate is 2.
-- With a match in the fold, the original continuation total $`T`$ becomes $`\max(1,T+\texttt{dT\_est})`$, using a change estimated on the full corpus. With no matches, retain $`T`$ and use a uniform base if $`T=0`$. Global aggregation in §4.4 separately tallies observed boundary changes.
+- Except for the self-containing expansions below, a match in the fold changes the continuation total $`T`$ to $`\max(1,T+\texttt{dT\_est})`$, using a change estimated on the full corpus. With no matches, retain $`T`$ and use a uniform base if $`T=0`$. Global aggregation in §4.4 separately tallies observed boundary changes.
+
+**Self-containing expansion of a single token.** Suppose the destination $`v`$ contains the source token $`w`$ and has length at least two. Let $`F(x)`$ and $`L(x)`$ denote the first and last tokens of the edited block for $`x`$. Both equal $`x`$ when $`x\ne w`$, including for a document separator. Let $`E`$ be the bigram support in the training fold, where only the left token may be a separator. When the fold contains a match, the edited support is
+
+$$
+E'=\bigl\lbrace (L(x),F(y)):(x,y)\in E\bigr\rbrace
+\cup\bigl\lbrace (v_{j-1},v_j):1\le j\lt q\bigr\rbrace.
+$$
+
+The continuation total is $`|E'|`$, and the continuation count for $`y`$ is the number of edges ending in $`y`$. For example, after `a → b a`, every `a` follows `b`, so $`c^{\ast\prime}(a)=1`$. For each fold, the engine removes duplicate votes from common predecessors, common successors and internal pairs. The resulting continuation base serves both the matched block and its right window. Longer contexts still use approximate local replay.
 
 **Split case.** Set $`p=1,u_0=w,q=k,v_j=a_j`$, increasing the length by $`s=k-1`$. Suppose $`r`$ distinct predecessors already vote for successor $`a_j`$, the split brings in $`z`$ more predecessor types, and the sets overlap in $`d`$ types. The new continuation count is their union size $`r'=r+z-d`$. The table shows the change for one transfer. Zero counts occupy no discount category:
 
@@ -306,11 +315,18 @@ For example, the split `w → a a b` introduces both `a` and `b` as successors o
 
 For any $`p\to q`$ rule, let the match start at $`e`$, the prediction position be $`i=e+p+t`$, and the intervening $`t`$ tokens be $`R_t`$. Replay stops no later than the next match or the end of the document, with $`0\le t\lt H`$. The horizon is $`H=6`$ without the prefix cache and $`H=8`$ with an active cache. This limits the **number of positions** replayed. The context at each position can still be long.
 
-**Depth alignment for general replacements.** `gen_score_right` keeps contexts through depth $`t`$ and merges the continuation row for $`u R_t`$ into the existing row for $`v R_t`$ at depth $`t+q`$. Only original depths $`l\gt t+p`$ shift to $`l+q-p`$. For example, `a b → c` merges the row for $`a b R_t`$ at depth $`t+2`$ into the row for $`c R_t`$ at depth $`t+1`$ and shortens longer contexts by one token.
+**Depth alignment for general replacements.** `gen_score_right` keeps contexts through depth $`t`$ and merges the continuation row for $`u R_t`$ into the existing row for $`v R_t`$ at depth $`t+q`$. Longer contexts shift from depth $`l`$ to $`l+q-p`$. If the destination is a proper prefix of the source and a left neighbor $`x`$ exists, the engine also merges $`xu R_t`$ with $`xv R_t`$ at depth $`t+q+1`$, retaining successors seen elsewhere. For example, after `a b → a`, an existing `x a c` can still contribute successor `c` to the `x a` row.
 
-For nonempty proper suffixes of the destination, the base replays only lengths $`1\le j\le\min(q-1,32)`$. The incoming row contributes one vote per surviving successor. Suffixes shared by both sides retain their original rows. When both rows being merged have more than 16 in-vocabulary successors in the full corpus, the engine keeps the target counts and estimates the overlap among the other successors.
+For nonempty proper suffixes of the destination, the base replays only lengths $`1\le j\le\min(q-1,32)`$. The incoming row contributes one vote per surviving successor. Shared suffixes normally retain their original rows; a contraction to a proper prefix also needs to account for internal repeats, as described below. When both rows have more than 16 in-vocabulary successors in the full corpus, the engine keeps counts for individually processed successors, including the predicted token, and estimates the overlap among the others.
 
-**Shared prefixes.** Let $`L`$ be the length of the common prefix of the source and destination. When scoring destination position $`j\lt L`$, neither the prefix $`v_{0:j}`$ nor its left context changes, so no match count is injected. When $`j=L\lt p`$, the context $`v_{0:j}`$ equals the source prefix, whose existing row already contains the dying $`u_j`$ edge; the merge removes that edge, adds back its surviving part, and uses zero overlap. When $`L=q\lt p`$ (the destination is a proper prefix of the source), the right-side merge likewise removes the dying $`u_q`$ edge.
+**Shared prefixes.** Let $`L`$ be the common prefix length. At position $`j\lt L`$, the original row already accounts for both the context and the successor. At $`j=L\lt\min(p,q)`$, the same prefix now predicts $`v_j`$. The engine removes the count for $`u_j`$, estimates how many votes survive, and credits the incoming votes to $`v_j`$.
+
+**Contraction to a proper prefix.** If $`L=q\lt p`$, a right-side context may already occur inside the source. Consider `a b c → a`:
+
+- At $`t=0`$, the `a` row loses votes for `b` contributed by `a b c`. Each predecessor votes once, so a vote survives if another `a b` retains that predecessor.
+- At $`t=1`$, reading `b` on the right gives the context `a b`, so the vote to check is for `c`. Reading `d` gives `a d`, whose original row does not contain this internal transition.
+
+`merge_gen_prefix` groups lost successors by the offsets at which the destination suffix and $`R_t`$ match the original block. A fixed predecessor loses its vote when its last occurrence disappears. Counts provide estimates for variable predecessors at the start of the block and their overlap with the incoming set.
 
 **Depth alignment for splits.** With $`p=1,q=k`$, the split branch shifts the source row directly to the full destination depth and inserts bridge rows only at intermediate depths:
 
@@ -357,7 +373,15 @@ Loss changes outside the window can be aggregated by row and edge. In §1.3, for
 
 **Full suffix-chain replay.** To recover each layer's input probability, `CaptureBuf` records the affine transformations along the suffix chain. Replay starts from the continuation base and evaluates $`p_{\mathrm{out}}=a+g p_{\mathrm{in}}`$ from short to long contexts. Sparse mode records attribution frames only for relevant rows and edges while retaining all intervening transformations. Both buffers grow on demand and each worker reuses them across positions.
 
-**Count changes for general replacements.** Tally bigram and trigram frequency changes from the neighbors and internal transitions of each non-overlapping match, together with depth-2 context changes (the last two block tokens before the right neighbor, the first two block tokens before the third, and the last block token plus right neighbor before the next token). Assign the edge shared by adjacent matches to the right side of the earlier block. Combine changes by actual context before checking for zero crossings: a bigram $`(x,y)`$ appearing or disappearing changes $`c^\ast(y)`$, a trigram $`(z,x,y)`$ changes $`c^\ast(xy)`$, and a four-token context $`(w,z,x,y)`$ changes $`c^\ast(zxy)`$. The general branch computes its own unigram changes and shares the calculation for rows, edges, and newly observed successors with the split branch. The four sources of edits and three aggregation steps below are specific to splits.
+**Count changes for general replacements.** The continuation count of a sequence $`s`$ is the number of distinct predecessors. Let $`C`$ denote the original frequency and $`\Delta C`$ the edited frequency minus the original frequency. Sum all changes for the same $`xs`$ before checking whether its count crosses zero:
+
+$$
+\Delta c^\ast(s)=\sum_x\bigl(\mathbf 1[C(xs)+\Delta C(xs)\gt0]-\mathbf 1[C(xs)\gt0]\bigr).
+$$
+
+Bigrams determine the continuation base. Trigrams and four-token sequences determine continuation rows at depths 1 and 2, respectively. Count internal transitions once per offset in the source and destination, weighted by the total number of non-overlapping matches. For transitions crossing a boundary, retain up to three neighboring units on each side. A neighboring match supplies tokens from the source or destination as appropriate. When two matches touch, only the earlier block records transitions across the boundary that end at the first token of the next block. With $`B`$ distinct boundary records, aggregation takes $`O(B+p+q)`$ input records.
+
+General replacements and splits share the loss calculations for the base, rows and edges. For a single-token source, local replay covers every original occurrence. Exclude that token from the global numerator correction even if it also appears in the destination. The four sources of edits and three aggregation steps below are specific to splits.
 
 ![In-vocabulary splits: pool sensitivities on the original sequence, then use four kinds of count changes to estimate the loss outside local replay.](assets/perturbation_emit_settle_en.svg)
 
@@ -451,7 +475,9 @@ Several splits can create new suffixes spanning multiple blocks. This is where s
 
 For general replacements, let $`h`$ count earlier completed matches, set $`s=q-p`$, and replace $`m_x-\mathbf{1}[x=w]`$ in the frequency formula by the net multiplicity $`a_x`$ from §4.1. For suffix replay, `GenMatchHistory` indexes all earlier matches of each rule in the document using a compressed reverse trie. Querying before insertion gives counts and the latest position for the original left context. All depths of a `QueryPath` segment match the same set of historical positions. Restricting that set to occurrences of a rule preserves this equality. The engine records one result per segment and shifts its depth interval by the inserted length during replay. Replay remains approximate because it uses the original match positions.
 
-When source and destination share a prefix of length $`L`$, no match count is injected for $`j\lt L`$. For $`j\le L`$ with $`j\lt p`$, the context count is adjusted by the difference in how often that suffix occurs inside the destination and the source, the distinct successor count drops the dying $`u_j`$, and the recency comparison aligns the match start by $`+j`$. `GenIndex` precomputes these count differences once per rule with a segmented Z-algorithm, so replay reads them in constant time indexed by end position and length.
+When source and destination share a prefix of length $`L`$, no match count is injected for $`j\lt L`$. For suffixes inside the block at $`j\le L`$ and $`j\lt p`$, `GenIndex` uses a segmented Z-algorithm to precompute the difference between their occurrence counts in the destination and source. Replay looks up the difference by end position and length and adjusts the successor support and recency estimate.
+
+**Coalescing consecutive depths.** Two suffixes on one compressed edge of the original trie may need different cache rows after an edit. In `0 1 2 → 0 1 3 1 3`, for example, when predicting the first `3`, each completed match adds one occurrence of the suffix `1` and none of `0 1`. `SegRun` merges consecutive depths only when the adjusted total, number of distinct successors, target count and recency indicator all agree. Each intersection of the resulting segment with an octave interval applies the gate once.
 
 ### 5.3 Replay of both chains in the right-side window
 
@@ -461,7 +487,9 @@ For a split in §4.3 the target position is $`i=e+1+t`$, with $`0\le t\lt8`$ whe
 2. **Bridge layers** (depth $`t+j`$, $`1\le j\le s`$): pool the document successor rows for $`a_{k-j}\cdots a_{k-1}R_t`$ and $`wR_t`$. Here the units are **occurrences in the document**: add counts and totals, compute `union_size` for the distinct successor count, and take the recency hit from the later `ref_pos`.
 3. **Long suffixes**: shift original depth $`d\gt t`$ to $`d+s`$ and evaluate octave bands at the shifted depth range.
 
-For general replacements, align depths $`t+p`$ and $`t+q`$ as in §4.3. Include the full destination row in the merge, shift only original depths greater than $`t+p`$, and reuse shared suffixes. Cache replay covers the entire matched path. The 32-token proper-suffix limit in §4.3 applies only to the base in the general branch.
+For general replacements, align depths $`t+p`$ and $`t+q`$ as in §4.3. Include the full destination row in the merge and shift only original depths greater than $`t+p`$. Cache replay covers the entire matched path. The 32-token proper-suffix limit in §4.3 applies only to the base in the general branch.
+
+**Counts at block boundaries.** For a single-token source, the depth-one cache row uses the first and last token mapping from §4.2. Every occurrence contributes to document counts; only the successor support deduplicates tokens. For contractions to a proper prefix, check the entire context against the removed segment. Consider `a b → a` at the first prediction after the block. The current block has contributed `a → b`, but `a b` has no observed successor yet. The count removed from `a → b` must therefore include the current block.
 
 **Decomposition of the difference between chains.** Hold prefix unigram counts fixed. Write $`b_0,b_1`$ for anchor reference backoff masses before and after updating the global inputs, with corresponding unigram outputs $`r_0,r_1`$. Let $`T_0,T_1`$ represent the original and bridged serial suffix paths. Define
 
@@ -552,6 +580,8 @@ Adding the correction to the linear term recovers the exact unigram loss differe
 
 **General replacements.** At an untouched position after $`h`$ completed matches, $`\Delta Z=(q-p)h`$ and $`\Delta c=a_x h`$ (§4.1). A merge can make both negative, so `cache_hit_gain_corr` accepts signed corrections. For example, if a token occurred only inside earlier merged blocks and now has count zero, its first occurrence outside a block increases $`\Delta U`$ by one after prediction.
 
+**Self-containing expansions.** When a single source token also occurs in the destination, the right window replays the unigram and suffix tiers jointly. Existing occurrences of added tokens outside the window can also affect the score. For example, `a → a b` changes the history of successors to `b`, so a later `b x` in the original text can change the prediction of `x`. The engine looks up affected rules by the previous and current tokens, replaying a rule just once if both match. Each replay subtracts the linear contribution already included in the interval sum. Outside the window, the global input is the original prediction.
+
 **Independent order-one cache.** The `order=1, cache=True` split path updates both the empirical base and prefix counts at piece hits. Only with `loo >= 0` and a nonempty training fold does it apply fold corrections to documents containing the source. Under the same conditions it also corrects unmatched documents containing at least 1/32 of all training tokens (at most 32 documents). Other unmatched documents use a global approximation to denominator changes.
 
 ### 5.5 Discrete bins and the prediction probability floor
@@ -607,7 +637,7 @@ Batch evaluation starts at `Session::delta_bits` in [`_core.cpp`](../any_gram/_c
 | Split blocks and right bridges | `[6.5]`, `[6.8]` | `del_bridge_layer`, `del_score_step`, `del_score_restored` |
 | General replacements: matched blocks and right replay | `[6.4]`, `[6.8]` | `GenIndex`, `GenDoc`, `gen_fold`, `gen_score_match`, `gen_score_right` |
 | General replacements: prefix history and signed corrections | `[4b]`, `[6.9]` | `GenMatchHistory`, `cache_replace_step`, `cache_hit_gain_corr` |
-| Candidate preparation, document scan, and worker reduction | `[6.6]`, `[6.8]` | `LooCtx`, `prepare_candidates`, `scan_corpus`, `scan_corpus_impl` |
+| Candidate preparation, document scan, and worker reduction | `[6.6]`, `[6.8]`, `[6.9]` | `LooCtx`, `prepare_candidates`, `scan_corpus`, `scan_corpus_impl` |
 | Cache query, replay, and hit correction | `[4b]` | `cache_uni_step`, `cache_query_only`, `cache_replace_step`, `cache_right_step`, `cache_hit_gain_corr` |
 | Interval sums on the cache path | `[6.7]`, `[6.9]` | `ActiveByToken`, `CacheSplits::Cand::close_interval`, `scan_corpus_impl` |
 | Global count effects and loss aggregation | `[6.7]` | `accumulate_global_adjoint`, `finalize_gains` |

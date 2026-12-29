@@ -317,7 +317,7 @@ In order, a file contains **a 128-byte fixed header, a section directory, and da
 | `56..63` | `uint64_t` | `n_pair2` | Number of two-occurrence `Pair2` states |
 | `64..71` | `uint64_t` | `corpus_len` | `SEP`-delimited corpus length $`M`$ ($`M - N = D + 1`$ when non-empty) |
 | `72..79` | `uint64_t` | `tot_c1` | Unigram continuation total $`\sum_w c^\ast(w)`$ |
-| `80..87` | `uint64_t` | `n_inline` | Count of inline single-edge states |
+| `80..87` | `uint64_t` | `reserved_inline` | Reserved; writers store `0`. Readers ignore the value. The checksum covers these 8 bytes |
 | `88..95` | `uint64_t` | `checksum` | File checksum built from `xxHash64` blocks (see §5.4) |
 | `96..103` | `uint64_t` | `n_sections` | Number of `SectionEntry` records (`1..256`) |
 | `104..111` | `uint64_t` | `schema_tag` | Layout tag `kSchemaTag`: `0x4634303800000000 \| (84 << 16) \| 324`. The high 32 bits encode `F408`. The checksum covers this field. |
@@ -358,7 +358,9 @@ Each `SectionEntry` holds `tag` and `elem_bytes` (two `uint32_t` fields), then `
 
 ### 5.4 Model serialization and validation on load
 
-1. **Write.** In C++, `write_sections_parallel` creates a temporary file alongside the supplied path, sets its length with `ftruncate`, and divides the data into 32 MiB chunks for up to 16 `pwrite` workers. On Linux it schedules writeback in 128 MiB windows. Only after writing and closing succeed does `rename` atomically replace the supplied path. Python’s `save()` calls `ag_save` in a temporary directory under the destination directory, then atomically replaces the final target with `Path.replace()`.
+Python’s `save()` and `load()` encode the path with `os.fsencode` and raise `ValueError` if it contains a null byte. `save()` then creates any missing parent directories and passes the destination path directly to `ag_save`.
+
+1. **Write.** In C++, `write_sections_parallel` creates a temporary file in the destination directory using a short independent name and `O_CREAT | O_EXCL`, retrying on name collisions. The creation mode is `0644`, subject to the process `umask`. It sets the length with `ftruncate` and divides the data into 32 MiB chunks for up to 16 `pwrite` workers. On Linux it schedules writeback in 128 MiB windows. A single `rename` atomically replaces the destination only after writing and closing succeed. The writer cleans up the temporary file on failure or exception.
 2. **Default load.** `load_model_dispatch` checks the header, schema, layout and dimensions. `load_from_mmap` checks section order, offsets, alignment, element widths and counts, and copies the parameter section into `cfg_.p`. Entry `j` must lie in `[eps, 1 - eps]` with `eps = gated::coord_eps(j)`: `1e-4 / (1 + j % 3)` for base gates and `1e-6` for cache gates. It also checks document separators, node edge ranges, inline destinations and suffix links. For example, each non-root node must satisfy `len(link(v)) < len(v)`, ruling out suffix-link cycles.
 3. **`verify=True`.** This additionally requires a matching checksum and checks edge ordering and values in each row, every `Pair2` coordinate, and the range of corpus symbols. `hash_model_parallel` divides everything after the header, including the directory and padding, into 1 MiB blocks. It computes `xxHash64` with the block index, then combines the block digests with the full 128 B header (including `schema_tag` = `kSchemaTag`) with `checksum` zeroed. The result goes at header offset 88. Use verification to detect corruption and obtain model files from trusted sources.
 

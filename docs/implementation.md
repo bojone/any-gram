@@ -317,7 +317,7 @@ $$
 | `56..63` | `uint64_t` | `n_pair2` | 双现状态数（`Pair2` 条目数） |
 | `64..71` | `uint64_t` | `corpus_len` | 含 `SEP` 语料总长 $`M`$（非空时恒有 $`M - N = D + 1`$） |
 | `72..79` | `uint64_t` | `tot_c1` | 1 阶续接总数 $`\sum_w c^\ast(w)`$ |
-| `80..87` | `uint64_t` | `n_inline` | 节点内联单出边状态数 |
+| `80..87` | `uint64_t` | `reserved_inline` | 保留字段，写入 `0`。加载时忽略其值，校验和覆盖这 8 字节 |
 | `88..95` | `uint64_t` | `checksum` | 用 `xxHash64` 分块计算的文件校验和（见 §5.4） |
 | `96..103` | `uint64_t` | `n_sections` | `SectionEntry` 条目数（`1..256`） |
 | `104..111` | `uint64_t` | `schema_tag` | 布局标签 `kSchemaTag`：`0x4634303800000000 \| (84 << 16) \| 324`，高 32 位编码 `F408`；校验和覆盖此字段 |
@@ -358,7 +358,9 @@ $$
 
 ### 5.4 模型写入与加载校验
 
-1. **写入。** C++ 的 `write_sections_parallel` 在传入路径的同一目录创建临时文件，用 `ftruncate` 设置长度，再将数据切成 32 MiB 的块，由至多 16 个线程调用 `pwrite`。Linux 上按 128 MiB 窗口安排回写。写入和关闭成功后才用 `rename` 原子替换传入路径。Python 的 `save()` 在目标目录下的临时目录中调用 `ag_save`，再用 `Path.replace()` 原子替换最终目标。
+Python 的 `save()` 和 `load()` 用 `os.fsencode` 编码路径，若含空字节则抛出 `ValueError`。`save()` 随后创建缺失的父目录，将目标路径直接传给 `ag_save`。
+
+1. **写入。** C++ 的 `write_sections_parallel` 在目标目录中以独立短名和 `O_CREAT | O_EXCL` 创建临时文件，遇到重名时重试。创建模式为 `0644`，受进程 `umask` 限制。用 `ftruncate` 设置长度后，将数据切成 32 MiB 的块，由至多 16 个线程调用 `pwrite`。Linux 上按 128 MiB 窗口安排回写。写入和关闭成功后才用一次 `rename` 原子替换目标；失败或抛出异常时清理临时文件。
 2. **默认加载。** `load_model_dispatch` 校验文件头、模式标记、布局和维度。`load_from_mmap` 检查段顺序、偏移、对齐、元素宽度和数量，将参数段复制到 `cfg_.p`。第 `j` 项必须位于闭区间 `[eps, 1 - eps]`，其中 `eps = gated::coord_eps(j)`：基座为 `1e-4 / (1 + j % 3)`，缓存为 `1e-6`。加载器还检查文档分隔位置、节点边区间、内联目标和后缀链接等。例如，非根节点必须满足 `len(link(v)) < len(v)`，从而排除后缀链接环。
 3. **`verify=True`。** 除上述检查外，要求校验和存在且吻合，并检查各行出边的顺序和取值、所有 `Pair2` 坐标及语料符号范围。`hash_model_parallel` 将头部之后的目录、数据及填充按 1 MiB 分块，带块号计算 `xxHash64`，再将块摘要与 `checksum` 清零的整个 128 B 头部（含 `schema_tag` 的 `kSchemaTag`）组合。结果存入头部偏移 88。校验适合排查文件损坏；文件来源仍需可信。
 

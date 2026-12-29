@@ -33,6 +33,13 @@ def _verified_library():
     return lib
 
 
+def _encode_path(path):
+    encoded = os.fsencode(path)
+    if b'\0' in encoded:
+        raise ValueError('embedded null byte')
+    return encoded
+
+
 def _bool_flag(value, name):
     if isinstance(value, (bool, np.bool_)):
         return bool(value)
@@ -189,7 +196,7 @@ def _pack(docs):
 
 
 def _prefix(values, vocab):
-    if not isinstance(values, (list, tuple, np.ndarray, range)) and isinstance(values, Iterable):
+    if not isinstance(values, (list, tuple, np.ndarray, range, str, bytes)) and isinstance(values, Iterable):
         values = list(values)
     return _ids(values, vocab, _UINT32_MAX)
 
@@ -340,19 +347,21 @@ class AnyGram:
         with self._lock:
             self._require_model()
             dst = Path(path)
+            encoded = _encode_path(dst)
             dst.parent.mkdir(parents=True, exist_ok=True)
-            self._lib.ag_save(self._handle, os.fsencode(dst))
+            self._lib.ag_save(self._handle, encoded)
 
     @classmethod
     def load(cls, path, n_threads=1, *, verify=False):
         """Zero-copy mmap-load a saved ANYGRAM2 model (``verify=True`` checks xxHash64)."""
         nt = _int_arg(n_threads, 'n_threads', 1, _UINT32_MAX)
         verify_flag = _bool_flag(verify, 'verify')
+        encoded = _encode_path(Path(path))
         lib = _verified_library()
         handle = Handle()
         vocab, tokens = Index(), Size()
         lib.ag_load(
-            os.fsencode(Path(path)), nt, verify_flag,
+            encoded, nt, verify_flag,
             c.byref(handle), c.byref(vocab), c.byref(tokens),
         )
         try:
