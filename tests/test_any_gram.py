@@ -964,9 +964,19 @@ class TestPerturbation(unittest.TestCase):
 
         rule = [([4], [0, 2])]
         modes = ((1, False), (1, True), (-1, True))
-        # Full per-layer replay (8192 slots) of p <- a + g*p from the continuation base.
-        reference = [0.036885276309355675, -16.24365477225324, -1.3356098805218286]
-        with AnyGram(1).fit(corpus(151), 6) as m:
+        # Full per-layer replay, excluding the empirical costs for untouched starts.
+        reference = [0.43550094720853066, -15.309322765215676, -0.6407238034594942]
+        docs = corpus(151)
+        for i, (loo, _) in enumerate(modes):
+            for doc in docs:
+                if doc[0] == 4:
+                    continue
+                fold = [d for d in docs if loo < 0 or d is not doc]
+                reference[i] += math.log2(1 + 1 / (sum(map(len, fold)) + 6e-4))
+                if doc[0] in (0, 2):
+                    count = sum(d.count(doc[0]) for d in fold)
+                    reference[i] -= math.log2(1 + 1 / (count + 1e-4))
+        with AnyGram(1).fit(docs, 6) as m:
             actual = [m.delta_bits(rule, loo=loo, cache=cache)[0] for loo, cache in modes]
             np.testing.assert_allclose(actual, reference, rtol=0, atol=1e-6)
 
@@ -1152,6 +1162,16 @@ class TestPerturbation(unittest.TestCase):
                 self.assertGreater(float(np.corrcoef(d_fast, d_exact)[0, 1]), 0.99)
                 self.assertGreaterEqual(float(np.mean((d_fast < 0) == (d_exact < 0))), 0.95)
 
+        # With a uniform training fold and one prefix type, only the unigram gate varies.
+        with AnyGram(1).fit([[0, 0]], 4) as m:
+            gates = m.cache_params[-11:-5]
+            expected = 0.0
+            for z in range(2, 512):
+                band = 1 + sum((z - 1) / 5 >= t for t in (0.25, 1, 4, 16))
+                expected -= math.log2(gates[band] / 4 + (1 - gates[band]))
+            rules = [([0], [0] * 256), ([0], [1] * 256)]
+            np.testing.assert_allclose(m.delta_bits(rules, order=1, cache=True, loo=1), expected, rtol=0, atol=1e-10)
+
     def test_general_vocab_growth_continuation_prior(self):
         cases = [
             ([[2], [0, 1]], 3, ([2], [3])),
@@ -1169,8 +1189,7 @@ class TestPerturbation(unittest.TestCase):
             eps = 1e-4
             for cache in (False, True):
                 far = m.delta_bits([([2], [119])], cache=cache)[0]
-                first = math.log2((2 + 120 * eps) / (2 + 3 * eps))
-                first += 117 * eps / ((1 + 3 * eps) * math.log(2))
+                first = sum(math.log2((n + 120 * eps) / (n + 3 * eps)) for n in (1, 2))
                 self.assertAlmostEqual(far - first, math.log2(120 / 3), delta=1e-10)
             opts = dict(loo=-1, cache=True)
             rule = ([2], [3])
@@ -1193,6 +1212,70 @@ class TestPerturbation(unittest.TestCase):
                 self.assertAlmostEqual(sparse, dense, delta=1e-10)
                 if loo >= 0:
                     self.assertAlmostEqual(sparse, math.log2((vocab + 1) / vocab), delta=2e-5)
+
+    def test_nonoverlapping_window_coverage(self):
+        src = [0, 3, 0]
+        rules = [(src, [7, 1, 2, 10]), (src, [7, 2, 1, 10])]
+        for wide in ('0', '1'):
+            for cache, horizon in ((False, 6), (True, 8)):
+                for repeats in (1, 5):
+                    prefix = src + [3, 0] * repeats + list(range(11, 11 + horizon - 2))
+                    gaps = []
+                    # Only the skipped match would extend the window as far as [1, 2].
+                    for tail in ([1, 2, 20, 21], [20, 21, 1, 2]):
+                        docs = [prefix + tail + [22, 23], [8, 1, 2], [9, 1, 8], src]
+                        with mock.patch.dict(os.environ, ANY_GRAM_FORCE_64=wide), AnyGram(1).fit(docs, 24) as m:
+                            a, b = m.delta_bits(rules, cache=cache, loo=1)
+                            gaps.append(a - b)
+                    self.assertAlmostEqual(gaps[0], gaps[1], delta=1e-10)
+
+    def test_document_start_coverage(self):
+        rename = ([0, 1], [2, 3])
+        for wide in ('0', '1'):
+            for hits, extra in ((2, []), (1, [[0]]), (2, [[0], [0]]), (2, [[1]]), (1, [])):
+                docs = [[0, 1]] * hits + extra
+                rules = [rename] if extra else [rename, ([0, 1], [2]), ([0, 1], [4])]
+                with mock.patch.dict(os.environ, ANY_GRAM_FORCE_64=wide), AnyGram(1).fit(docs, 4) as m:
+                    for loo, cache in ((1, False), (1, True), (-1, True)):
+                        with self.subTest(wide=wide, docs=docs, loo=loo, cache=cache):
+                            fast = m.delta_bits(rules, loo=loo, cache=cache)
+                            fixed = m.delta_bits(rules, order=8, loo=loo, cache=cache)
+                            np.testing.assert_allclose(fast, fixed, rtol=0, atol=1e-10)
+                            if not extra:
+                                self.assertAlmostEqual(fast[0], 0.0, delta=1e-10)
+                                self.assertLess(fast[1], 0.0)
+
+            src = [1, 2, 1]
+            rules = [(src, [1])]
+            for docs in ([[0] + src], [[x] + src for x in range(6, 36)] + [[], [6]]):
+                with mock.patch.dict(os.environ, ANY_GRAM_FORCE_64=wide), AnyGram(1).fit(docs) as m:
+                    for loo, cache in ((1, False), (1, True), (-1, True)):
+                        opts = dict(loo=loo, cache=cache)
+                        self.assertAlmostEqual(m.delta_bits(rules, **opts)[0], m.delta_bits(rules, order=8, **opts)[0],
+                                               delta=1e-10)
+
+    def test_general_internal_support(self):
+        for wide in ('0', '1'):
+            with mock.patch.dict(os.environ, ANY_GRAM_FORCE_64=wide):
+                for src in ([0, 1], [0, 0, 0], [0, 1, 1, 1], [0, 1, 0, 1]):
+                    for vocab in (2, 4):
+                        with AnyGram(1).fit([src, src], vocab) as m:
+                            lengths = (2, 3, 4, 16, 256)
+                            rules = [(src, [2] * k) for k in lengths]
+                            costs = m.train_bits() + m.delta_bits(rules)
+                            # Each fold has only SEP -> 2 and 2 -> 2. All higher rows predict 2.
+                            eps, v = 1e-4, max(vocab, 3)
+                            for k, bits in zip(lengths, costs):
+                                first = -math.log2((k + eps) / (k + v * eps))
+                                base = -math.log2(1 - eps + eps / v)
+                                self.assertGreaterEqual(bits, 2 * first - 1e-10)
+                                self.assertLessEqual(bits, 2 * (first + (k - 1) * base) + 1e-10)
+                rules = [([0, 1], dst) for dst in ([1, 0], [0, 1, 1], [0, 1, 2])]
+                with AnyGram(1).fit([[0, 1]] * 2, 4) as m:
+                    for loo, cache in ((1, False), (1, True), (-1, True)):
+                        opts = dict(loo=loo, cache=cache)
+                        np.testing.assert_allclose(m.delta_bits(rules, **opts), m.delta_bits(rules, order=8, **opts),
+                                                   rtol=0, atol=1e-10)
 
     def test_general_empty_training_fold(self):
         rules = [([0, 1], [3]), ([0, 1], [3, 2]), ([1, 2], [3])]
@@ -1288,6 +1371,22 @@ class TestPerturbation(unittest.TestCase):
                     df_nl = m1.delta_bits(general_rules, order='inf', loo=-1, cache=True, exact=False)
                     self.assertTrue(np.all(np.isfinite(df_nl)))
 
+    def test_split_cache_boundaries(self):
+        cases = [
+            ([[1, 0]], [[1, 2], [1, 1], [1, 2, 1]]),
+            ([[0, 1]], [[1, 1], [2, 2], [1, 2], [1, 1, 2]]),
+            ([[1, 1, 0]], [[1, 1], [1, 2]]),
+            ([[0, 0]], [[1, 2], [1, 1, 2], [1, 2, 1]]),
+            ([[0], [], [0]], [[1, 2], [2, 1]]),
+        ]
+        for wide in ('0', '1'):
+            for docs, targets in cases:
+                rules = [([0], target) for target in targets]
+                with mock.patch.dict(os.environ, ANY_GRAM_FORCE_64=wide), AnyGram(1).fit(docs, 4) as m:
+                    fast = m.delta_bits(rules, cache=True)
+                    fixed = m.delta_bits(rules, cache=True, order=16)
+                    np.testing.assert_allclose(fast, fixed, rtol=0, atol=1e-10, err_msg=str(docs))
+
     def test_cache_replay_changed_suffix_rows(self):
         cases = [
             ([0, 1, 2] * 2, [0, 1, 2], [0, 1, 3, 1, 3]),
@@ -1359,6 +1458,7 @@ class TestPerturbation(unittest.TestCase):
             ([0, 0], [V]),
         ]
         mixed = splits + generals
+        order = rng.permutation(len(mixed))
         with AnyGram(n_threads=1).fit(docs, vocab_size=V) as m1, AnyGram(n_threads=4).fit(docs, vocab_size=V) as m4:
             for cache in (False, True):
                 opts = dict(order='inf', loo=1, cache=cache, exact=False)
@@ -1367,6 +1467,8 @@ class TestPerturbation(unittest.TestCase):
                 d_gn1 = m1.delta_bits(generals, **opts)
                 np.testing.assert_allclose(d_mix1[:len(splits)], d_sp1, rtol=0.0, atol=1e-11)
                 np.testing.assert_allclose(d_mix1[len(splits):], d_gn1, rtol=0.0, atol=1e-11)
+                shuffled = m1.delta_bits([mixed[i] for i in order], **opts)
+                np.testing.assert_allclose(shuffled, d_mix1[order], rtol=0.0, atol=1e-11)
                 d_mix4 = m4.delta_bits(mixed, **opts)
                 np.testing.assert_allclose(d_mix4, d_mix1, rtol=0.0, atol=1e-3)
 
@@ -2526,10 +2628,15 @@ class TestNumericalStability(unittest.TestCase):
 
     def test_cache_match_history_and_split_octaves(self):
         rare = [0, 5, 3, 0, 1] + [4, 0, 1] * 512 + [3, 0, 1]
+        # The second 3 gives the depth-one row two followers; the pure-hit formula below no longer applies.
+        with AnyGram(1).fit([[0, 1, 0, 1]], vocab_size=10) as m:
+            rules = [([1], [1, 2, 3, 4, 3, 5]), ([1], [1, 2, 4, 3, 3, 5])]
+            np.testing.assert_allclose(m.delta_bits(rules, cache=True), m.delta_bits(rules, cache=True, order=16),
+                                       atol=1e-10, rtol=0)
+
         cases = [
             (rare, [0, 1], [2, 6, 7, 2, 8, 9], 0),
             (rare, [0, 1], [2, 6, 7, 8, 7, 9], 2),
-            ([0, 1, 0, 1], [1], [1, 2, 3, 4, 3, 5], 2),
         ]
         for doc, src, dst, j in cases:
             # Swapping two fresh symbols cancels every cost except these two predictions.

@@ -143,12 +143,12 @@ Each batch and setting starts in a fresh process that loads the model file. Timi
 
 | Training set | K | Base (s) | + Cache (s) | Base (MiB) | + Cache (MiB) |
 | :--- | ---: | ---: | ---: | ---: | ---: |
-| 96M | 28,297 | 7.72 | 12.61 | 965 | 955 |
-| 300M | 60 | 5.13 | 6.40 | 1,223 | 1,361 |
-| 300M | 28,977 | 27.72 | 35.57 | 2,735 | 2,749 |
-| 900M | 29,551 | 75.11 | 119.73 | 7,946 | 7,931 |
+| 96M | 28,297 | 5.72 | 9.33 | 934 | 939 |
+| 300M | 60 | 3.74 | 4.93 | 1,159 | 1,289 |
+| 300M | 28,977 | 20.76 | 32.34 | 2,639 | 2,680 |
+| 900M | 29,551 | 76.08 | 113.91 | 7,669 | 7,663 |
 
-On 300M, increasing the batch from 60 to 28,977 rules (about 483×) increased scoring time by 5.41× for Base and 5.56× for Base + Cache. Each batch shares one corpus scan across rules, but the two batches use different [accumulator layouts](implementation_en.md#42-shared-computation-in-batch-perturbation-evaluation): sparse for 60 rules ($`24K \lt V`$) and dense for the full batch ($`24K \ge V`$). Mixing in other rule types can also change the [evaluation path for the whole batch](perturbation_en.md#14-evaluation-paths-for-rule-batches).
+On 300M, increasing the batch from 60 to 28,977 rules (about 483×) increased scoring time by 5.55× for Base and 6.56× for Base + Cache. Each batch shares one corpus scan across rules, but the two batches use different [accumulator layouts](implementation_en.md#42-shared-computation-in-batch-perturbation-evaluation): sparse for 60 rules ($`24K \lt V`$) and dense for the full batch ($`24K \ge V`$). Mixing in other rule types can also change the [evaluation path for the whole batch](perturbation_en.md#14-evaluation-paths-for-rule-batches).
 
 ![Batch time on 16 threads and error and agreement for 48 rules against fixed gates and per-rule refits](assets/perf_perturbation_overview.svg)
 
@@ -167,10 +167,10 @@ $$
 
 | Setting | Reference | MAE | MedAE | Pearson | Spearman | Agree | False picks / misses |
 | :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: |
-| Base | Fixed gates | 0.172 | 0.084 | 0.9890 | 0.9652 | 44 / 48 | 4 / 0 |
-| Base | Refit | 0.214 | 0.135 | 0.9889 | 0.9645 | 44 / 48 | 4 / 0 |
-| Base + Cache | Fixed gates | 0.276 | 0.218 | 0.9725 | 0.8691 | 42 / 48 | 5 / 1 |
-| Base + Cache | Refit | 0.269 | 0.197 | 0.9743 | 0.8932 | 42 / 48 | 5 / 1 |
+| Base | Fixed gates | 0.172 | 0.084 | 0.9890 | 0.9646 | 44 / 48 | 4 / 0 |
+| Base | Refit | 0.214 | 0.135 | 0.9889 | 0.9642 | 44 / 48 | 4 / 0 |
+| Base + Cache | Fixed gates | 0.272 | 0.203 | 0.9713 | 0.8694 | 42 / 48 | 5 / 1 |
+| Base + Cache | Refit | 0.265 | 0.169 | 0.9731 | 0.8936 | 42 / 48 | 5 / 1 |
 
 A split is selected when $`\Delta\lt0`$. With caching enabled, the fast estimate selected 16 splits. Five of them saved no bits after refitting, and one rejected split saved bits after refitting. The [per-rule CSV](assets/perturbation_48.csv) contains two rows per rule, with `cache` set to 0 or 1. Section 7 shows how to recompute the errors.
 
@@ -182,10 +182,10 @@ We re-encoded this training set and the held-out set from Section 1 with each to
 
 | Pruning | Training (s) | Vocabulary | Test tokens | B/token | Base BPB | + Cache BPB |
 | :--- | ---: | ---: | ---: | ---: | ---: | ---: |
-| Base | 4.283 | 6,303 | 12,702,788 | 1.8904 | 2.040632 | 1.503028 |
-| Base + Cache | 5.228 | 10,407 | 10,214,491 | 2.3509 | 2.046873 | 1.487070 |
+| Base | 3.921 | 6,292 | 12,698,851 | 1.8910 | 2.039488 | 1.501550 |
+| Base + Cache | 4.723 | 10,430 | 10,146,997 | 2.3665 | 2.047520 | 1.486781 |
 
-Reading down each column, Base pruning scored lower under Base evaluation and cache-enabled pruning scored lower under cache-enabled evaluation. Cache-enabled pruning also shortened the held-out token stream by 19.59%. Tokenizer choice therefore depends on both the intended prediction setting and sequence length.
+Reading down each column, Base pruning scored lower under Base evaluation and cache-enabled pruning scored lower under cache-enabled evaluation. Cache-enabled pruning also shortened the held-out token stream by 20.10%. Tokenizer choice therefore depends on both the intended prediction setting and sequence length.
 
 ## 6. Single-thread prediction and generation
 

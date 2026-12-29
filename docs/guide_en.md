@@ -253,18 +253,18 @@ with AnyGram().fit(train, vocab_size=4) as lm:
 
 ```text
 cache  rule      fast    refit
-False  split  +0.0191  -0.0917
-False  merge  -0.0150  +0.4125
-False  shift  -0.1240  -0.1624
-False  grow   -0.1335  -0.2052
-True   split  +0.0036  -0.1172
-True   merge  -0.0157  +0.4136
-True   shift  -0.1206  -0.1471
-True   grow   -0.1418  -0.2116
+False  split  -0.0204  -0.0917
+False  merge  -0.1080  +0.4125
+False  shift  -0.1914  -0.1624
+False  grow   -0.1370  -0.2052
+True   split  -0.0847  -0.1172
+True   merge  -0.1087  +0.4136
+True   shift  -0.1881  -0.1471
+True   grow   -0.1453  -0.2116
 grow 2 5 12 1.3613 -> 1.1497
 ```
 
-With either cache setting, both `fast` and `refit` rank `grow` first. The rules `shift` and `grow` compete for the same two occurrences of `ab | a`, so their deltas cannot be added. Applying `grow` replaces both with ID 4. The vocabulary grows from 4 to 5 and the token count drops from 14 to 12 for the same 19 bytes. With caching enabled, BPB drops by 0.2116.
+With either cache setting, `fast` ranks `shift` first, while `refit` ranks `grow` first. The delta for `merge` changes from negative to positive after refitting. The rules `shift` and `grow` compete for the same two occurrences of `ab | a`, so their deltas cannot be added. Applying `grow` replaces both with ID 4. The vocabulary grows from 4 to 5 and the token count drops from 14 to 12 for the same 19 bytes. With caching enabled, BPB drops by 0.2116.
 
 ### 4.2 Candidate screening and verification
 

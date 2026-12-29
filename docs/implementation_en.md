@@ -263,7 +263,7 @@ At the top layer of a finite-order query, `raw_buckets` reads the raw count buck
 
 ### 4.2 Shared computation in batch perturbation evaluation
 
-`delta_bits()` packs the left and right sides of each rule in input order into a contiguous token buffer and an offset table. For example, `[([3], [1, 2]), ([4], [2, 1])]` gives `ids = [3, 1, 2, 4, 2, 1]` and `offsets = [0, 1, 3, 4, 6]`. The C++ `Rule` borrows these spans for the call. `Batch` deduplicates rules and records output slots; for eligible splits, `CandidateIndex` references the replacement spans directly.
+`delta_bits()` packs the left and right sides of each rule in input order into a contiguous token buffer and an offset table. For example, `[([3], [1, 2]), ([4], [2, 1])]` gives `ids = [3, 1, 2, 4, 2, 1]` and `offsets = [0, 1, 3, 4, 6]`. The C++ `Rule` borrows these spans for the call. `Batch` deduplicates rules and records output slots. `CandidateIndex` references the replacement spans directly and sizes the prefix, suffix, adjacent-pair and bridge tables by the total destination length of ordinary splits. In a mixed batch each general replacement occupies an empty range in all four tables.
 
 With `exact=False`, `Session::delta_bits` selects a fast path by order, `loo`, `cache`, and rule shape. These paths reuse the original model’s calibrated gates. See the [dispatch table](perturbation_en.md#14-evaluation-paths-for-rule-batches) for the full conditions.
 

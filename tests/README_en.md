@@ -15,7 +15,7 @@ python3 -B -m unittest discover -s tests -v
 python3 -B tests/check_docs.py
 ```
 
-The [unit tests](test_any_gram.py) comprise 75 cases in eight classes. All test data are generated locally. A successful run ends with `Ran 75 tests` and `OK`. The script accepts a class name or `ClassName.method_name`, as in this example for the unigram perturbation case in §3.1:
+The [unit tests](test_any_gram.py) comprise 79 cases in eight classes. All test data are generated locally. A successful run ends with `Ran 79 tests` and `OK`. The script accepts a class name or `ClassName.method_name`, as in this example for the unigram perturbation case in §3.1:
 
 ```bash
 python3 -B tests/test_any_gram.py TestPerturbation.test_order1_closed_form_analytical_exactness
@@ -29,7 +29,7 @@ The [documentation checker](check_docs.py) uses only the Python standard library
 | :--- | :--- | ---: |
 | Totals, per-token costs, BPB, perplexity, and document order | `TestScoring` | 11 |
 | Next-token probabilities or sampling | `TestNtpGen` | 2 |
-| Cost differences after replacement (including order-1 cache, general rules, and frequent-row parity) | `TestPerturbation` | 26 |
+| Cost differences after replacement (including order-1 cache, general rules, and frequent-row parity) | `TestPerturbation` | 30 |
 | Parameter section, parameter isolation, migration, and damaged files | `TestPersistence` | 8 |
 | Argument checks, input format, or edits | `TestCoreAPI` | 10 |
 | Sharing a model, threads, or child processes | `TestConcurrency` | 3 |
@@ -174,9 +174,23 @@ Compare a batch against separate calls for each rule on one thread. The maximum 
 
 Repeat a token every third position in 160 documents of 768 tokens each so a few rows receive many updates. Load the same model with one and four threads and compare the unbounded fast deltas for 512 splits. The absolute tolerance is $`10^{-3}`$ bits and the relative tolerance is $`3\times 10^{-5}`$.
 
+**`test_nonoverlapping_window_coverage`**
+
+Select disjoint occurrences of `[0, 3, 0]` from left to right in a periodic sequence. Move `[1, 2]` from just past the last valid window two positions further right. The difference between deltas for two rules that swap only these destination tokens must stay constant. Extending the window for a skipped match would omit the global contribution of `[1, 2]` at its first placement. Test both index widths with caching on and off.
+
+**`test_document_start_coverage`**
+
+Test a multi-token source covering all or some document starts. Equal-length renames isolate the numerator from changes in length, including a zero count after exclusion. For two identical documents with both starts covered, also test merges into an existing ID and a new ID. Compare both index widths and all three unbounded fast paths with independent rebuilds.
+
+Also shorten `[1, 2, 1]` to `[1]` after the first token. Check the log ratio of the document-start denominators with an empty training fold, unequal lengths and unmatched documents.
+
+**`test_general_internal_support`**
+
+Use pairs of identical documents with repeated source tokens. When the entire document becomes 2 to 256 copies of a single token, the continuation base has two incoming edges and every nonempty higher-order row has only this follower. The initial empirical cost provides a lower bound. Adding the continuation base costs for all other positions gives an upper bound. Compare shared bigrams, permutations and newly introduced internal edges with fixed-gate rebuilds.
+
 **`test_long_chain_adjoint_capture`**
 
-Check fast perturbation attribution on long runs. Compare a 151-token run against a full layer-by-layer replay, then compare sparse and dense batches on runs of 96 and 301 tokens across both index widths and all three fast scoring paths. The absolute tolerance is $`10^{-6}`$ bits.
+Check fast perturbation attribution on long runs. On a 151-token run, combine a full layer-by-layer replay with the document-start cost changes computed independently from per-document counts and lengths, then compare sparse and dense batches on runs of 96 and 301 tokens across both index widths and all three fast scoring paths. The absolute tolerance is $`10^{-6}`$ bits.
 
 **`test_split_overlapping_row_feedback`**
 
@@ -202,6 +216,8 @@ On 80 bursty topic documents of length 90 (`V=96`), verify the independent unigr
 - Verify `ntp()` versus `bits(..., token_wise=True)` parity within $`10^{-12}`$ bits at `order=1, cache=True` as well as isolation at `order=2` and `'inf'`, and confirm `cache=True` lowers `order=1` LOO training bits on bursty documents.
 - For 20 splits at `order=1, cache=True` under both `loo` values, the default and explicit `exact=False` deltas must differ by less than $`10^{-11}`$ bits. Pearson correlation between fast and `exact=True` deltas must exceed 0.99, and at least 95% of signs must agree.
 
+Also expand each token of `[0, 0]` into 256 copies of `0` or 256 copies of `1`. The training fold is empty and each nonempty prefix has one type. Compute the cost of the 510 additional positions directly from the unigram gates to check the multiplicity limit for repeated pieces and self-containing splits.
+
 **`test_general_prefix_and_source_support`**
 
 Use sources with several distinct predecessors. In the first corpus, shorten a sequence to its proper prefix. In the second, insert a token before every occurrence of the source. With either index width and with caching on or off, the fast estimate, full fixed-gate score difference and refit delta must all be negative in the first case and positive in the second. Repeating the initial token of eight singleton documents also checks that local replay and the global numerator correction do not count the same change twice.
@@ -209,6 +225,10 @@ Use sources with several distinct predecessors. In the first corpus, shorten a s
 **`test_general_full_target_right_context`, `test_general_adjacent_matches_have_one_boundary`**
 
 For contractions to a proper prefix, test matching and nonmatching right neighbors and overlapping prefixes and suffixes. Each base estimate must be within 3 bits of fixed-gate rescoring. For matches separated by zero, one or two tokens, construct corpora where editing each block or the whole span gives equivalent base deltas, with absolute tolerance $`10^{-10}`$ bits.
+
+**`test_split_cache_boundaries`**
+
+Split a token into two or three pieces in a single document. Cover left and right neighbors, adjacent matches and repeated pieces. Also check that later pieces use the cache when every original document contains at most one token. Compare both index widths to fixed-gate rebuilds with an absolute tolerance of $`10^{-10}`$ bits.
 
 **`test_cache_replay_changed_suffix_rows`**
 
@@ -220,7 +240,7 @@ On 120 synthetic documents of length 150 (`V=80`), verify the unbounded unified 
 
 **`test_mixed_split_and_general_batch_invariance`**
 
-Mix 10 in-vocab split rules and 7 merge/general $`p\to q`$ rules in a single `delta_bits()` call across both modes. Verify that the mixed batch matches running the split and general batches separately within $`10^{-11}`$ bits on one thread and agrees with 4 threads within $`10^{-3}`$ bits.
+Mix 10 in-vocab split rules and 7 merge/general $`p\to q`$ rules in a single `delta_bits()` call across both modes. Verify that the mixed batch matches running the split and general batches separately within $`10^{-11}`$ bits on one thread. Interleave both rule types in a seeded permutation and check the output order. The absolute tolerance between one and four threads is $`10^{-3}`$ bits.
 
 ### 3.3 Boundary cases and corpus evaluation
 

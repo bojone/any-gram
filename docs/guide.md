@@ -253,18 +253,18 @@ with AnyGram().fit(train, vocab_size=4) as lm:
 
 ```text
 cache  rule      fast    refit
-False  split  +0.0191  -0.0917
-False  merge  -0.0150  +0.4125
-False  shift  -0.1240  -0.1624
-False  grow   -0.1335  -0.2052
-True   split  +0.0036  -0.1172
-True   merge  -0.0157  +0.4136
-True   shift  -0.1206  -0.1471
-True   grow   -0.1418  -0.2116
+False  split  -0.0204  -0.0917
+False  merge  -0.1080  +0.4125
+False  shift  -0.1914  -0.1624
+False  grow   -0.1370  -0.2052
+True   split  -0.0847  -0.1172
+True   merge  -0.1087  +0.4136
+True   shift  -0.1881  -0.1471
+True   grow   -0.1453  -0.2116
 grow 2 5 12 1.3613 -> 1.1497
 ```
 
-两种缓存设置下，快速估计（`fast`）和重拟合（`refit`）均把 `grow` 排在首位。`shift` 和 `grow` 竞争相同的两处 `ab | a`，各自的增量不能相加。执行 `grow` 后，两处都换成 ID 4，词表从 4 扩到 5，token 数从 14 降到 12，原文仍为 19 字节。启用缓存时 BPB 降低 0.2116。
+两种缓存设置下，快速估计（`fast`）都把 `shift` 排在首位，重拟合（`refit`）后则是 `grow` 最优。`merge` 的增量在复核时由负转正。`shift` 和 `grow` 竞争相同的两处 `ab | a`，各自的增量不能相加。执行 `grow` 后，两处都换成 ID 4，词表从 4 扩到 5，token 数从 14 降到 12，原文仍为 19 字节。启用缓存时 BPB 降低 0.2116。
 
 ### 4.2 候选规则的筛选与复核
 
