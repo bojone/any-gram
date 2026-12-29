@@ -15,7 +15,7 @@ python3 -B -m unittest discover -s tests -v
 python3 -B tests/check_docs.py
 ```
 
-[单元测试](test_any_gram.py)包含 8 个测试类、74 个用例，数据均在本地生成。全部通过时输出 `Ran 74 tests` 和 `OK`。脚本接受类名或 `类名.方法名`，例如单独运行 §3.1 的一阶微扰用例：
+[单元测试](test_any_gram.py)包含 8 个测试类、75 个用例，数据均在本地生成。全部通过时输出 `Ran 75 tests` 和 `OK`。脚本接受类名或 `类名.方法名`，例如单独运行 §3.1 的一阶微扰用例：
 
 ```bash
 python3 -B tests/test_any_gram.py TestPerturbation.test_order1_closed_form_analytical_exactness
@@ -29,7 +29,7 @@ python3 -B tests/test_any_gram.py TestPerturbation.test_order1_closed_form_analy
 | :--- | :--- | ---: |
 | 总分、逐词分数、BPB、困惑度、文档重排 | `TestScoring` | 11 |
 | 下一词概率或采样 | `TestNtpGen` | 2 |
-| 替换前后的代价差（含一阶缓存、通用替换与高频行一致性） | `TestPerturbation` | 23 |
+| 替换前后的代价差（含一阶缓存、通用替换与高频行一致性） | `TestPerturbation` | 26 |
 | 参数区段、参数隔离、格式迁移与文件损坏 | `TestPersistence` | 8 |
 | 参数校验、输入格式与编辑 | `TestCoreAPI` | 10 |
 | 共享模型、线程或子进程 | `TestConcurrency` | 3 |
@@ -150,7 +150,11 @@ $$
 
 **`test_bigram_delta_matches_fixed_gate_rebuild`**
 
-对四条规则分别用 `bytes.replace()` 逐篇改写，重建索引后移植原模型的两组门控，再计算二阶总分。对比留一与完整计数、缓存开与关的四种组合，要求共享计数路径的微扰与重建结果相差不超过 $`10^{-10}`$ 比特。
+对四条规则分别用 `bytes.replace()` 逐篇改写，重建索引后移植原模型的两组门控，再计算二阶总分。另加入一篇包含全部 256 种二元组的文档，在单线程下依次应用各条规则，检查计数表扩容和逐篇、逐规则的计数恢复。对比留一与完整计数、缓存开与关的四种组合，要求共享计数路径的微扰与重建结果相差不超过 $`10^{-10}`$ 比特。
+
+**`test_wide_cross_document_depth`**
+
+同一后缀状态代表多个匹配深度。测试在 64 位索引中构造跨越文档边界的状态，仅将其溢出表中的最大物理长度改到 $`2^{32}`$ 附近。篇内可用的后缀、后继和计数均相同，要求拆分及通用替换的比特差逐位一致。
 
 **`test_delta_bits_sign_and_refit_agreement`**
 

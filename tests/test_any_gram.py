@@ -674,16 +674,18 @@ class TestPerturbation(unittest.TestCase):
     def test_bigram_delta_matches_fixed_gate_rebuild(self):
         docs = [[0, 1, 0, 1], [], [0, 1, 3], [2, 1], [0, 3], [1, 2, 2, 2]]
         rules = [([0, 1], [2]), ([2], [0, 1]), ([2, 2], [1, 3, 0]), ([0], [3])]
-        with AnyGram(2).fit(docs, 4) as lm:
-            for loo in (-1, 1):
-                for cache in (False, True):
-                    opts = dict(order=2, loo=loo, cache=cache)
-                    before = lm.train_bits(**opts)
-                    deltas = lm.delta_bits(rules, **opts)
-                    for (old, new), delta in zip(rules, deltas):
-                        edited = [list(bytes(doc).replace(bytes(old), bytes(new))) for doc in docs]
-                        with self.subTest(old=old, new=new, **opts), _fixed_gates(lm, edited) as rebuilt:
-                            self.assertAlmostEqual(delta, rebuilt.train_bits(**opts) - before, delta=1e-10)
+        all_pairs = [w for x in range(16) for y in range(16) for w in (x, y)]
+        for corpus, vocab, threads in [(docs, 4, 2), ([all_pairs] + docs, 16, 1)]:
+            with AnyGram(threads).fit(corpus, vocab) as lm:
+                for loo in (-1, 1):
+                    for cache in (False, True):
+                        opts = dict(order=2, loo=loo, cache=cache)
+                        before = lm.train_bits(**opts)
+                        deltas = lm.delta_bits(rules, **opts)
+                        for (old, new), delta in zip(rules, deltas):
+                            edited = [list(bytes(doc).replace(bytes(old), bytes(new))) for doc in corpus]
+                            with self.subTest(vocab=vocab, old=old, new=new, **opts), _fixed_gates(lm, edited) as rebuilt:
+                                self.assertAlmostEqual(delta, rebuilt.train_bits(**opts) - before, delta=1e-10)
 
     def test_order1_closed_form_analytical_exactness(self):
         # With 1/10000 added per type, counts 0, 1, 2 have weights 1, 10001, 20001.
@@ -923,6 +925,38 @@ class TestPerturbation(unittest.TestCase):
                         sparse = m.delta_bits(rule, **opts)[0]
                         dense = m.delta_bits(rule + pad, **opts)[0]
                         self.assertAlmostEqual(sparse, dense, delta=1e-5)
+
+    def test_wide_cross_document_depth(self):
+        filler = np.random.default_rng(77).integers(13, 64, size=65536, dtype=np.uint32)
+        boundary = 1 << 32
+        cases = [
+            ([[1, 2, 3], [1, 2, 4, 5], [1, 2, 6]], [], ([3], [4, 7]), boundary + 2),
+            ([[2]] * 3, [[3, 3], [7, 7]], ([3], [7, 7, 7, 2]), boundary + 1),
+            ([[1, 2, 3], [1, 2, 4, 7, 8, 5], [1, 2, 4, 7, 6]], [], ([3], [4, 7, 8, 9]), boundary - 3),
+            ([[2, 3, 4, 5]] * 2 + [[2, 3, 4, 6]], [], ([3, 4, 5], [3, 7]), boundary + 1),
+        ]
+        with mock.patch.dict(os.environ, ANY_GRAM_FORCE_64='1'), tempfile.TemporaryDirectory() as td:
+            path = Path(td) / 'wide.agm'
+            for tails, extra, rule, depth in cases:
+                docs = [doc for i, tail in enumerate(tails) for doc in ([10 + i], filler, tail)]
+                with AnyGram(1).fit(docs + extra, 64) as m:
+                    m.save(path)
+                # The state ending at 2 already spans a separator. Extending its physical
+                # length must not create or suppress any within-document layer.
+                data = bytearray(path.read_bytes())
+                sections = {tag: (n, off) for tag, _, n, off in _sections(data)}
+
+                def table(tag):
+                    return np.frombuffer(data, dtype='<u8', count=sections[tag][0], offset=sections[tag][1])
+
+                node = int(table(7)[2])
+                index, = np.flatnonzero(table(2) == (node << 3))
+                table(3)[index] = depth
+                with AnyGram.load(path) as original:
+                    expected = original.delta_bits([rule])
+                path.write_bytes(data)
+                with self.subTest(rule=rule, depth=depth), AnyGram.load(path) as wide:
+                    np.testing.assert_array_equal(wide.delta_bits([rule]), expected)
 
     def test_long_chain_adjoint_capture(self):
         def corpus(n):

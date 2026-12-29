@@ -15,7 +15,7 @@ python3 -B -m unittest discover -s tests -v
 python3 -B tests/check_docs.py
 ```
 
-The [unit tests](test_any_gram.py) comprise 74 cases in eight classes. All test data are generated locally. A successful run ends with `Ran 74 tests` and `OK`. The script accepts a class name or `ClassName.method_name`, as in this example for the unigram perturbation case in §3.1:
+The [unit tests](test_any_gram.py) comprise 75 cases in eight classes. All test data are generated locally. A successful run ends with `Ran 75 tests` and `OK`. The script accepts a class name or `ClassName.method_name`, as in this example for the unigram perturbation case in §3.1:
 
 ```bash
 python3 -B tests/test_any_gram.py TestPerturbation.test_order1_closed_form_analytical_exactness
@@ -29,7 +29,7 @@ The [documentation checker](check_docs.py) uses only the Python standard library
 | :--- | :--- | ---: |
 | Totals, per-token costs, BPB, perplexity, and document order | `TestScoring` | 11 |
 | Next-token probabilities or sampling | `TestNtpGen` | 2 |
-| Cost differences after replacement (including order-1 cache, general rules, and frequent-row parity) | `TestPerturbation` | 23 |
+| Cost differences after replacement (including order-1 cache, general rules, and frequent-row parity) | `TestPerturbation` | 26 |
 | Parameter section, parameter isolation, migration, and damaged files | `TestPersistence` | 8 |
 | Argument checks, input format, or edits | `TestCoreAPI` | 10 |
 | Sharing a model, threads, or child processes | `TestConcurrency` | 3 |
@@ -150,7 +150,11 @@ A batch of 1,025 distinct merges, one split and one duplicate crosses the 1,024-
 
 **`test_bigram_delta_matches_fixed_gate_rebuild`**
 
-For order 2, apply each of four rules with `bytes.replace()` in each document. Rebuild the index, copy both gate arrays from the original model and rescore. Under both `loo` and `cache` settings the shared-count delta must match within $`10^{-10}`$ bits.
+For order 2, apply each of four rules with `bytes.replace()` in each document. Rebuild the index, copy both gate arrays from the original model and rescore. Repeat on a single thread with an extra document containing all 256 bigrams over a 16-token vocabulary to exercise table growth and count restoration between documents and rules. Under both `loo` and `cache` settings the shared-count delta must match within $`10^{-10}`$ bits.
+
+**`test_wide_cross_document_depth`**
+
+A suffix state can represent several match depths. In a 64-bit index, construct a state spanning a document boundary and change only its maximum physical length in the overflow table to values near $`2^{32}`$. The within-document suffixes, followers and counts stay the same. Split and general replacement deltas must match bit for bit.
 
 **`test_delta_bits_sign_and_refit_agreement`**
 

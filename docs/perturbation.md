@@ -634,7 +634,7 @@ $$
 | 文档留一统计 | `[5]` | `ExclTable`、`ExclNode` |
 | 状态访问和交集复用 | `[6.3]`、`[6.4]` | `FastStats`、`CandidateIndex`、`BridgeBank`、`BridgeMemo` |
 | 后缀链记录 | `[6.8]` | `StepOutT`、`StepTraceT`、`score_step_fast_loo` |
-| 拆分块与右端桥 | `[6.5]`、`[6.8]` | `del_bridge_layer`、`del_score_step`、`del_score_restored` |
+| 拆分块与右端桥 | `[6.5]`、`[6.8]` | `del_bridge_ref`、`del_score_step`、`del_score_restored` |
 | 通用替换的命中块与右端重放 | `[6.4]`、`[6.8]` | `GenIndex`、`GenDoc`、`gen_fold`、`gen_score_match`、`gen_score_right` |
 | 通用替换的篇内历史与带符号修正 | `[4b]`、`[6.9]` | `GenMatchHistory`、`cache_replace_step`、`cache_hit_gain_corr` |
 | 候选准备、文档扫描与线程汇总 | `[6.6]`、`[6.8]`、`[6.9]` | `LooCtx`、`prepare_candidates`、`scan_corpus`、`scan_corpus_impl` |

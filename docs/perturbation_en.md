@@ -634,7 +634,7 @@ Batch evaluation starts at `Session::delta_bits` in [`_core.cpp`](../any_gram/_c
 | Document exclusion statistics | `[5]` | `ExclTable`, `ExclNode` |
 | State access and intersection reuse | `[6.3]`, `[6.4]` | `FastStats`, `CandidateIndex`, `BridgeBank`, `BridgeMemo` |
 | Recording the suffix chain | `[6.8]` | `StepOutT`, `StepTraceT`, `score_step_fast_loo` |
-| Split blocks and right bridges | `[6.5]`, `[6.8]` | `del_bridge_layer`, `del_score_step`, `del_score_restored` |
+| Split blocks and right bridges | `[6.5]`, `[6.8]` | `del_bridge_ref`, `del_score_step`, `del_score_restored` |
 | General replacements: matched blocks and right replay | `[6.4]`, `[6.8]` | `GenIndex`, `GenDoc`, `gen_fold`, `gen_score_match`, `gen_score_right` |
 | General replacements: prefix history and signed corrections | `[4b]`, `[6.9]` | `GenMatchHistory`, `cache_replace_step`, `cache_hit_gain_corr` |
 | Candidate preparation, document scan, and worker reduction | `[6.6]`, `[6.8]`, `[6.9]` | `LooCtx`, `prepare_candidates`, `scan_corpus`, `scan_corpus_impl` |
