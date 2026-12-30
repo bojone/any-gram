@@ -50,7 +50,7 @@ Boundary checks cover the following invariants:
 - **Tiny probabilities:** long miss chains still contribute gate credit; high-temperature sampling distinguishes very small probabilities in log space.
 - **Replacement:** empty training folds use a uniform base, adjacent matches share one boundary, and the cost of a pure-prior position outside the replay window changes logarithmically with vocabulary size.
 - **Interface and persistence:** document iterators may reuse a buffer, models reject copying, and concurrent native saves with different index widths leave a verifiable file.
-- **Initial gate learning:** `test_meta_init_one_step_and_pullback` verifies the seed, vocabulary and output digests and task ranges in the [recipe](../tools/README_en.md#reproducing-the-built-in-table). It compares all 408 calibrated gates and three held-out losses with the public API and checks directional derivatives for all three groups by central differences.
+- **Initial gate learning:** `test_meta_init_one_step_and_pullback` verifies the seed, vocabulary and output digests and task ranges in the [recipe](../tools/README_en.md#reproducing-the-built-in-table). On a synthetic task, it compares all 408 calibrated gates and three held-out losses with the public API (`loo=-1`, `valid_bytes` omitted, in bits per token) and checks directional derivatives for all three groups by central differences. Additional cases check one-sided derivatives on the selected branches at attribution sign changes, quantization and updates of boundary seeds, and validation of `valid_bytes`.
 
 ## 2. Scoring and generation
 
@@ -101,9 +101,9 @@ If only BPB differs, check the original byte count in the denominator. For discr
 
 **Overlap thresholds.** `test_numeric_loo_contract` checks seven methods, defaults, invalid values, and equivalent training thresholds. `test_overlap_coverage_and_ties` checks exact duplicates, excerpts, disjoint intervals, ties, and threshold boundaries against direct unigram counts. `test_excerpt_excludes_source_at_all_orders` compares per-token costs with an index rebuilt without the source document, using the original gates at orders 1, 2, 3, and infinity, with both cache settings and index widths.
 
-**`test_unbounded_training_walk_and_refits`**
+`test_high_branching_and_shared_source_excerpts` scores 19-token excerpts starting at 18 consecutive positions in a single document with 80 distinct successors of token 0. It compares each token cost with an index rebuilt without the source, retaining the original gates.
 
-`test_high_branching_and_shared_source_excerpts` scores 18 excerpts of a single document with 80 distinct successors of token 0. It compares each token cost with an index rebuilt without the source, retaining the original gates. The excerpts have different first tokens.
+**`test_unbounded_training_walk_and_refits`**
 
 On a corpus with empty documents, duplicate documents, and a long repeated pattern, check unbounded training totals with the prefix cache against `bits(docs, loo=1, cache=True)` both after fitting and after reloading. For the base model, compare batched and individual `delta_bits(..., exact=True)` calls for one split and one merge.
 
@@ -210,7 +210,7 @@ Five documents share a 1,024-token block, long enough for a final-token probabil
 
 **`test_split_overlapping_row_feedback`**
 
-Use a long single-token run, an interrupted three-token period, and a run padded with 100,000 unrelated tokens. Independently rebuild the edited corpus and install the original 408 gates to compute the full bit difference. In a mixed batch, the flagged split and its duplicate must match this reference, and the other rules must match separate evaluation. Both cache modes use an absolute tolerance of $`10^{-8}`$ bits.
+Use a long single-token run, an interrupted three-token period, and a run padded with 100,000 unrelated tokens. Independently rebuild the edited corpus and install the original 408 gates to compute the full bit difference. In a mixed batch, the flagged split and its duplicate must match this reference, and the other rules must match separate evaluation. Both cache modes use an absolute tolerance of $`10^{-8}`$ bits. A separate case reverses the training documents with exclusion disabled and checks that the split delta agrees within $`10^{-10}`$ bits when the local row has no recorded overlap.
 
 **`test_sparse_dense_frequent_row_parity`**
 
@@ -252,7 +252,7 @@ Split a token into two or three pieces in a single document. Cover left and righ
 
 **`test_cache_replay_changed_suffix_rows`**
 
-Leaving out the only document gives a uniform global base. Four cases isolate cache replay: repetition within a shared prefix, contraction to a proper prefix, a single-token expansion containing the source, and an affected transition beyond the right window. Each cached estimate must be within 0.2 bits of fixed-gate rescoring.
+Leaving out the only document gives a uniform global base. Four cases isolate cache replay: repetition within a shared prefix, contraction to a proper prefix, a single-token expansion containing the source, and an affected transition beyond the right window. Each cached estimate must be within 0.2 bits of fixed-gate rescoring. Two consecutive matches of `[0, 1, 1] → [0, 1, 0]` also test the transition from one to two distinct successors of a shared prefix, with an absolute tolerance of $`10^{-10}`$ bits.
 
 **`test_general_replacement_perturbation`**
 
@@ -358,7 +358,7 @@ The test requires a user subject to the read-only directory permissions and a te
 
 **`test_bytepiece_trainer_callbacks`**
 
-Exercise the BytePiece 1.0.1 trainer interface using `ag_fit_trainer` to create a handle and `ag_free(void*)` to release it. At orders 1, 3, and infinity, combine `loo` values `-1`, `0`, `0.5`, and `1` with both modes:
+Exercise the BytePiece 1.0.1 and 1.0.2 trainer callbacks using `ag_fit_trainer` to create a handle and `ag_free(void*)` to release it. At orders 1, 3, and infinity, combine `loo` values `-1`, `0`, `0.5`, and `1` with both modes:
 
 - Compare the total and per-token costs from `ag_score_ex` with `train_bits()` and `bits(..., token_wise=True)`. The left and right gains from `ag_score_delete_words_ex` must sum to `-delta_bits()` and counts must equal training frequencies. Candidates include a duplicate and an unseen token.
 - `options=0` selects the base and `options=1` enables the prefix cache. The direct callbacks `ag_score_loo` and `ag_score_delete_words` omit the final `options` argument. Their return values, token costs, left and right gains, and counts must match the corresponding extended calls with `0` exactly.

@@ -83,7 +83,7 @@ The **hierarchical gated model** uses interpolated Modified Kneser–Ney counts.
 - **Base discounts (84).** The top layer at a finite order uses raw counts. Backoff layers count distinct predecessors. The `7 × 4 × 3` bins group discounts by order, row total and successor count. Orders eight and above share discounts but retain their own counts.
 - **Document-prefix cache (324).** Higher-order queries use 313 gates to combine within-document token frequencies and suffix matches. Another 11 gates adjust unigram predictions using within-document frequencies.
 
-**One-pass stationary calibration** uses document-level leave-one-out log likelihood with centered Beta priors ($`\kappa=2`$). After building the index, `fit()` collects statistics for two objectives in a single corpus pass. The unbounded-order objective jointly calibrates the 397 base and higher-order cache gates. The unigram objective calibrates the other 11 gates independently. Both groups take one projected fixed-point step from their prior modes.
+**One-pass stationary calibration** uses document-level leave-one-out log likelihood with centered Beta priors ($`\kappa=2`$). After building the index, `fit()` collects statistics for two objectives in a single corpus pass. Both objectives use the prefix cache. The unbounded-order objective jointly calibrates the 397 base and higher-order cache gates. The unigram objective calibrates the other 11 gates independently. Both groups take one projected fixed-point step from their prior modes, generally leaving a nonzero stationarity residual.
 
 **Initial gates** are meta-learned across corpora to minimize held-out cost after one calibration step. The source stores 408 unsigned 16-bit values. See [Reproducing the built-in table](tools/README_en.md#reproducing-the-built-in-table) for the public dataset shards, recipe and verification, and [Learning a new table](tools/README_en.md#learning-a-new-table) for model extensions.
 
@@ -95,9 +95,9 @@ All three runs use the same BytePiece vocabulary (29,814 IDs) and 24 MB held-out
 
 | Training size | Training tokens | `fit()` | Model file | Base BPB | BPB with prefix cache |
 | :--- | ---: | ---: | ---: | ---: | ---: |
-| 96 MB | 31,118,957 | 1.68 s | 312.92 MB | 1.848738 | 1.378904 |
-| 300 MB | 95,054,347 | 5.84 s | 940.49 MB | 1.664553 | 1.276641 |
-| 900 MB | 289,712,857 | 18.38 s | 2,892.13 MB | 1.473325 | 1.165945 |
+| 96 MB | 31,118,957 | 1.732 s | 312.92 MB | 1.848738 | 1.378904 |
+| 300 MB | 95,054,347 | 5.513 s | 940.49 MB | 1.664553 | 1.276641 |
+| 900 MB | 289,712,857 | 18.505 s | 2,892.13 MB | 1.473325 | 1.165945 |
 
 [Benchmarks and methodology](docs/benchmarks_en.md) · [10 GB and 30 GB stress tests](docs/benchmarks_en.md#22-large-corpora-and-index-widths) · [Engine comparison](docs/distinction_en.md)
 

@@ -76,7 +76,7 @@ $$
 
 - **BPB** supports comparisons across tokenizations of the same text with identical document boundaries and byte count $`B`$. The total `15` and the per-document lengths `[6, 9]` are equivalent inputs for `byte_lens`.
 - **PPL** supports comparisons under a fixed tokenization. Both metrics use the total corpus loss. An unweighted mean of document-level scores generally differs from the corpus score.
-- **Query order.** Finite order `n` uses at most `n-1` preceding tokens as context. The default `order='inf'` uses all matching suffixes. When you pass multiple orders, the results follow the input order.
+- **Query order.** At finite order `n`, the base model uses at most the last `n-1` tokens as context. The default `order='inf'` uses all matching suffixes. When you pass multiple orders, the results follow the input order.
 
 ### 2.2 Document-level leave-one-out scoring
 
@@ -99,7 +99,7 @@ The numeric `loo` threshold controls document-level leave-one-out (LOO) scoring.
 
 For example, train on `[[0, 1, 2, 3], [4, 5]]`. The query `[1, 2, 6, 6]` has two covered positions out of four. At `loo=0.5` the scorer excludes all of `[0, 1, 2, 3]` and scores the four query tokens. At `loo=1` it keeps both documents. For the excerpt `[1, 2]`, coverage is 100%, so `loo=1` excludes the first document. Matching uses the entire query regardless of `order`. The prefix cache uses only the preceding query tokens.
 
-`bits()`, `bpb()`, and `ppl()` default to `loo=-1`. `train_bits()`, `train_bpb()`, `delta_bits()`, and `delta_bpb()` default to `loo=1`. These latter methods score the stored training documents, so all thresholds in `[0, 1]` exclude the current training document. Calibration uses training LOO statistics; use a separate held-out set for generalization measurements.
+`bits()`, `bpb()`, and `ppl()` default to `loo=-1`. `train_bits()`, `train_bpb()`, `delta_bits()`, and `delta_bpb()` default to `loo=1`. These latter methods score the stored training documents, so all thresholds in `[0, 1]` exclude the current training document. `fit()` pools LOO attributions from all training documents to calibrate one set of gates. `train_bits()` reuses those gates in every fold, so the total generally differs from refitting with `fit()` on each fold. Use a separate held-out set for generalization measurements.
 
 ```python
 import numpy as np
@@ -258,13 +258,13 @@ with AnyGram().fit(train, vocab_size=4) as lm:
 ```text
 cache  rule      fast    refit
 False  split  -0.0204  -0.0917
-False  merge  -0.1080  +0.4125
+False  merge  -0.0757  +0.4125
 False  shift  -0.1914  -0.1624
-False  grow   -0.1370  -0.2052
+False  grow   -0.1314  -0.2052
 True   split  -0.0847  -0.1172
-True   merge  -0.1087  +0.4136
+True   merge  -0.0764  +0.4136
 True   shift  -0.1881  -0.1471
-True   grow   -0.1453  -0.2116
+True   grow   -0.1397  -0.2116
 grow 2 5 12 1.3613 -> 1.1497
 ```
 
@@ -405,7 +405,7 @@ free() -> None
 
 ### Arguments and return values
 
-- `n_threads` is a positive integer. The native engine uses up to 256 workers. `fit()` returns the instance itself.
+- `n_threads` accepts integers from `1` through `2**32 - 1`. The native engine uses up to 256 workers. `fit()` returns the instance itself.
 - `vocab_size` defaults to one plus the largest training ID. Supply it explicitly if the corpus has no tokens. Valid IDs are in `[0, vocab_size)`. The maximum vocabulary size is `any_gram.MAX_VOCAB = 2**23 - 1`. Document length (including the rewritten length during `replace()` or delta evaluation) and total IDs on both sides of all rules in one batch are each limited to `2**32 - 1`.
 - For finite `order`, pass an integer from `1` through `2**31 - 1`. For unbounded order, pass `'inf'`, `'infinity'`, positive floating-point infinity, or `None`. `bits`, `bpb`, `train_bits`, and `train_bpb` return a `float` for a single order or a 1D `float64` array in the requested order for a nonempty sequence.
 - `bits(..., token_wise=True)` accepts one order and returns a list of 1D `float64` arrays, one per document. `ppl`, `delta_*`, `ntp`, and `gen` also require a single order. `delta_*` returns a `float64` array with one value per rule. `ntp` returns a `float64` array of length `vocab_size`.

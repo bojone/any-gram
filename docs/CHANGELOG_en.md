@@ -16,7 +16,7 @@ Version 0.2.0 separates fitting from the choice of query order. After one call t
 ### Sequence replacement and corpus editing
 
 - `delta_bits()` and `delta_bpb()` evaluate each `p → q` rule independently against the same training corpus. Negative values indicate savings. Unbounded-order estimation supports mixed batches of splits, merges, boundary shifts, and new IDs. Use `exact=True` to verify each candidate. See the [mixed batch example](guide_en.md#4-sequence-replacement-and-corpus-editing).
-- `replace()` applies non-overlapping matches from left to right within each document. Consecutive edits take effect in order and trigger a single rebuild on the next query or save that needs the index. BytePiece 1.0.1 can use native C callbacks for scoring and split evaluation. See [Replacement perturbation](perturbation_en.md).
+- `replace()` applies non-overlapping matches from left to right within each document. Consecutive edits take effect in order and trigger a single rebuild on the next query or save that needs the index. BytePiece 1.0.2 scores splits via native C callbacks and enables the prefix cache by default for higher-order pruning. See [Replacement perturbation](perturbation_en.md).
 
 ### Calibration and storage
 

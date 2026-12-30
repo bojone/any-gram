@@ -140,6 +140,8 @@ def main():
     args = parser.parse_args()
     recipe = json.loads((ASSETS / 'recipe.json').read_text(encoding='utf-8'))
     seed = np.load(ASSETS / 'seed.npy', allow_pickle=False)
+    if not isinstance(seed, np.ndarray) or seed.ndim != 1 or seed.dtype != np.uint16:
+        raise ValueError('expected a one-dimensional uint16 seed')
     verify('seed', hashlib.sha256(seed.astype('<u2').tobytes()).hexdigest(), recipe['seed_sha256'])
     out = args.output
     out.mkdir(parents=True, exist_ok=False)
@@ -147,7 +149,7 @@ def main():
     if args.prepare_only:
         return
     engine = meta_init.Engine.build()
-    step, table = meta_init.search(engine, out / 'train', out / 'dev', meta_init.decode(seed, engine.eps),
+    step, table = meta_init.search(engine, out / 'train', out / 'dev', seed,
                                    recipe['steps'], recipe['rate'], recipe['threads'])
     np.save(out / 'init.npy', table, allow_pickle=False)
     digest = hashlib.sha256(table.astype('<u2').tobytes()).hexdigest()

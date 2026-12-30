@@ -2,6 +2,7 @@
 
 from array import array
 from collections.abc import Iterable
+from contextlib import contextmanager
 import ctypes as c
 import math
 import os
@@ -118,7 +119,7 @@ def _ids(values, limit=MAX_VOCAB, max_len=None):
         types = set(map(type, values))
         if bool in types or np.bool_ in types:
             raise ValueError(f'token ids must be integers in [0, {limit})')
-        if types == {int}:
+        if types == {int} or (len(types) > 1 and all(map(_is_int, values))):
             try:
                 values = array('I', values)
             except OverflowError:
@@ -288,6 +289,26 @@ class AnyGram:
         """Total number of tokens in the stored training corpus."""
         return self._tokens
 
+    @contextmanager
+    def _new_model(self, vocab=0, tokens=0):
+        handle, vocab, tokens = Handle(), Index(vocab), Size(tokens)
+        release = weakref.finalize(self, self._lib.ag_free, handle)
+        try:
+            yield handle, vocab, tokens
+            if not handle:
+                raise RuntimeError('native call returned a null model handle')
+        except BaseException:
+            if handle:
+                release()
+            else:
+                release.detach()
+            raise
+        previous = self._release
+        self._handle, self._release = handle, release
+        self._vocab_size, self._tokens = vocab.value, tokens.value
+        if previous is not None:
+            previous()
+
     def fit(self, docs, vocab_size=None):
         """Build the suffix index and calibrate 408 gates in one leave-one-document-out pass.
 
@@ -307,25 +328,11 @@ class AnyGram:
             raise ValueError(
                 f'vocab_size ({v}) must be greater than the maximum token id ({required - 1})'
             )
-        with self._lock:
-            handle = Handle()
+        with self._lock, self._new_model(v, len(x)) as (handle, _, _):
             self._lib.ag_new(
                 x.ctypes.data, lengths.ctypes.data, len(lengths), v,
                 self.n_threads, c.byref(handle),
             )
-            try:
-                release = weakref.finalize(self, self._lib.ag_free, handle)
-                try:
-                    self.free()
-                except BaseException:
-                    release.detach()
-                    raise
-                self._handle = handle
-                self._release = release
-                self._vocab_size, self._tokens = v, len(x)
-            except BaseException:
-                self._lib.ag_free(handle)
-                raise
         return self
 
     def replace(self, old, new):
@@ -333,13 +340,17 @@ class AnyGram:
         with self._lock:
             self._require_model()
             a, b = _rule(old, new, self._vocab_size)
+            vocab = max(self._vocab_size, int(b.max(initial=0)) + 1)
+            delta = len(b) - len(a)
             hits = Size()
-            self._lib.ag_replace(
-                self._handle, a.ctypes.data, len(a), b.ctypes.data, len(b), c.byref(hits),
-            )
-            if hits.value:
-                self._vocab_size = max(self._vocab_size, int(b.max()) + 1)
-                self._tokens += hits.value * (len(b) - len(a))
+            try:
+                self._lib.ag_replace(
+                    self._handle, a.ctypes.data, len(a), b.ctypes.data, len(b), c.byref(hits),
+                )
+            finally:
+                if hits.value:
+                    self._vocab_size = vocab
+                    self._tokens += hits.value * delta
             return int(hits.value)
 
     def save(self, path):
@@ -354,39 +365,27 @@ class AnyGram:
     @classmethod
     def load(cls, path, n_threads=1, *, verify=False):
         """Zero-copy mmap-load a saved ANYGRAM2 model (``verify=True`` checks xxHash64)."""
-        nt = _int_arg(n_threads, 'n_threads', 1, _UINT32_MAX)
         verify_flag = _bool_flag(verify, 'verify')
         encoded = _encode_path(Path(path))
-        lib = _verified_library()
-        handle = Handle()
-        vocab, tokens = Index(), Size()
-        lib.ag_load(
-            encoded, nt, verify_flag,
-            c.byref(handle), c.byref(vocab), c.byref(tokens),
-        )
-        try:
-            obj = cls.__new__(cls)
-            obj._lock = threading.RLock()
-            obj._lib = lib
-            obj._handle = handle
-            obj._vocab_size = int(vocab.value)
-            obj._tokens = int(tokens.value)
-            obj.n_threads = nt
-            obj._release = weakref.finalize(obj, lib.ag_free, handle)
-            return obj
-        except BaseException:
-            lib.ag_free(handle)
-            raise
+        obj = cls.__new__(cls)
+        AnyGram.__init__(obj, n_threads)
+        with obj._new_model() as (handle, vocab, tokens):
+            obj._lib.ag_load(
+                encoded, obj.n_threads, verify_flag,
+                c.byref(handle), c.byref(vocab), c.byref(tokens),
+            )
+        return obj
 
     def free(self):
         """Release all native memory and mmap resources held by this model."""
         with self._lock:
-            if self._handle:
-                self._release()
+            release = self._release
+            if release is not None:
                 self._handle = None
                 self._release = None
                 self._vocab_size = None
                 self._tokens = 0
+                release()
 
     def __copy__(self):
         raise TypeError('AnyGram instances cannot be copied')
@@ -426,7 +425,7 @@ class AnyGram:
 
     @property
     def cache_params(self):
-        """Calibrated 324-parameter prefix-cache gate probabilities (313 inf + 11 order-1)."""
+        """Calibrated 324-parameter prefix-cache gate probabilities (313 higher-order + 11 order-1)."""
         return self._read_array(self._lib.ag_cache_params, _CACHE_PARAMS)
 
     def _eval_bits(self, packed, orders, threshold, use_cache, output=None):
@@ -513,7 +512,7 @@ class AnyGram:
         (unbounded-order Turbo, order-2 BigramDelta, order-1 UnigramCache). Turbo
         recounts flagged splits at fixed gates when row contributions overlap.
         Unsupported batches can use fixed-gate scoring or a refit. ``exact=True``
-        runs full per-rule joint recalibration from the universal seed.
+        runs full per-rule joint recalibration from the built-in prior modes.
         At order one without caching, both modes use the exact count formula.
         Each side scores its own training corpus, so every ``loo`` in [0, 1]
         excludes one copy of each document. Negative values disable exclusion.

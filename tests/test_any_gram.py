@@ -212,6 +212,48 @@ class TestCoreAPI(unittest.TestCase):
         m.free()
         assert_all_raise_runtime(m)
 
+        def interrupt_after(fn):
+            def interrupted(*args):
+                fn(*args)
+                raise KeyboardInterrupt
+            return interrupted
+
+        lib = m._lib
+        m.fit([[0]])
+        original = m._handle
+        with tempfile.TemporaryDirectory() as td, mock.patch.object(lib, 'ag_free', wraps=lib.ag_free) as free:
+            path = Path(td) / 'model.agm'
+            m.save(path)
+            with mock.patch.object(lib, 'ag_new', side_effect=ValueError):
+                self.assertRaises(ValueError, m.fit, [[1]])
+            with mock.patch.object(lib, 'ag_new', return_value=None):
+                self.assertRaises(RuntimeError, m.fit, [[1]])
+            free.assert_not_called()
+            for name, create, arg in (('ag_new', m.fit, [[1]]), ('ag_load', AnyGram.load, path)):
+                with mock.patch.object(lib, name, interrupt_after(getattr(lib, name))):
+                    self.assertRaises(KeyboardInterrupt, create, arg)
+                free.assert_called_once()
+                released = free.call_args[0][0]
+                self.assertTrue(released)
+                self.assertNotEqual(released.value, original.value)
+                free.reset_mock()
+                self.assertIs(m._handle, original)
+                self.assertEqual(m.train_bits(), 0.0)
+            with mock.patch.object(lib, 'ag_replace', interrupt_after(lib.ag_replace)):
+                self.assertRaises(KeyboardInterrupt, m.replace, [0], [1, 1])
+            self.assertEqual((m.vocab_size, m.total_tokens), (2, 2))
+            m.save(path)
+            with AnyGram.load(path, verify=True) as restored:
+                self.assertEqual((restored.vocab_size, restored.total_tokens), (2, 2))
+
+        with mock.patch.object(lib, 'ag_free', interrupt_after(lib.ag_free)):
+            m.fit([[0]])
+            self.assertRaises(KeyboardInterrupt, m.fit, [[1]])
+        self.assertEqual((m.vocab_size, m.total_tokens), (2, 1))
+        self.assertRaises(KeyboardInterrupt, m.free)
+        assert_all_raise_runtime(m)
+        m.free()
+
     def test_model_rejects_copy(self):
         with AnyGram().fit([[0, 1, 0]]) as m:
             for clone in (copy.copy, copy.deepcopy):
@@ -303,11 +345,18 @@ class TestCoreAPI(unittest.TestCase):
                                ('temperature', np.complex64(1 + 2j))):
                 with self.assertRaises(ValueError):
                     model.gen(**{key: value})
-            for ids in ([1, False], [np.bool_(False), 1]):
+            for ids in ([1, False], [np.bool_(False), 1], [np.uint64(1), 0.0],
+                        [np.uint64(1), -1], [np.uint64(2**63), 0]):
                 with self.assertRaises(ValueError):
                     model.bits([ids])
                 with self.assertRaises(ValueError):
                     model.delta_bits([([0], ids)])
+            for ids in ([np.uint64(1), 0], (np.int64(1), np.uint64(0))):
+                self.assertEqual(model.bits([ids]), model.bits([[1, 0]]))
+                np.testing.assert_array_equal(model.ntp(ids), model.ntp([1, 0]))
+                np.testing.assert_array_equal(model.delta_bits([([2], ids)]), model.delta_bits([([2], [1, 0])]))
+                with AnyGram().fit([ids]) as mixed:
+                    self.assertEqual(mixed.replace(ids, [2]), 1)
 
     def test_pack_snapshots_reused_arrays(self):
         def docs(dtype):
@@ -927,6 +976,16 @@ class TestPerturbation(unittest.TestCase):
                 fixed = m.delta_bits(rule, order=7, loo=-1, cache=True)[0]
                 self.assertLess(abs(fast - fixed), 0.2)
 
+        cases = [([[0, 1, 2, 1, 2]], [0], 4), ([[0, 1, 2], [1, 2]], [0], 4),
+                 ([[0, 9, 1, 2], [1, 2]], [0, 9], 11)]
+        for docs, src, vocab in cases:
+            with self.subTest(docs=docs), AnyGram(1).fit(docs, vocab) as m:
+                rules = [(src, [vocab - 1])]
+                fixed = m.delta_bits(rules, order=8, loo=-1, cache=True)[0]
+                if len(src) == 1:
+                    self.assertAlmostEqual(fixed, 0.0, delta=1e-12)
+                self.assertAlmostEqual(m.delta_bits(rules, loo=-1, cache=True)[0], fixed, delta=1e-12)
+
     def test_general_sparse_boundary_rows(self):
         vocab = 128
         filler = np.random.default_rng(404).integers(10, vocab, size=5000, dtype=np.uint32)
@@ -1037,6 +1096,12 @@ class TestPerturbation(unittest.TestCase):
                         batch = m.delta_bits([split, *other, split], cache=cache)
                         np.testing.assert_allclose(batch[[0, 3]], fixed, rtol=0, atol=1e-8)
                         np.testing.assert_allclose(batch[1:3], m.delta_bits(other, cache=cache), rtol=0, atol=1e-8)
+
+        docs = [[0, 3, 3, 2], [3, 1, 2, 3, 2, 2, 0, 1, 0, 2], [2, 2, 2, 2]]
+        rule = [([2], [3] * 5)]
+        with AnyGram(1).fit(docs) as a, AnyGram(1).fit(docs[::-1]) as b:
+            opts = dict(cache=True, loo=-1)
+            np.testing.assert_allclose(a.delta_bits(rule, **opts), b.delta_bits(rule, **opts), rtol=0, atol=1e-10)
 
     def test_sparse_dense_frequent_row_parity(self):
         rng = np.random.default_rng(709)
@@ -1423,7 +1488,8 @@ class TestPerturbation(unittest.TestCase):
             ([[0, 1]], [[1, 1], [2, 2], [1, 2], [1, 1, 2]]),
             ([[1, 1, 0]], [[1, 1], [1, 2]]),
             ([[0, 0]], [[1, 2], [1, 1, 2], [1, 2, 1]]),
-            ([[0], [], [0]], [[1, 2], [2, 1]]),
+            ([[0], [], [0]], [[1, 2], [2, 1], [1, 1]]),
+            ([[2, 1, 2, 0, 2, 2, 0]], [[1, 1]]),
         ]
         for wide in ('0', '1'):
             for docs, targets in cases:
@@ -1446,6 +1512,12 @@ class TestPerturbation(unittest.TestCase):
                 fixed = m.delta_bits(rule, order=16, cache=True)[0]
                 fast = m.delta_bits(rule, cache=True)[0]
                 self.assertAlmostEqual(fast, fixed, delta=0.2)
+
+        with AnyGram(1).fit([[0, 1, 1] * 2], 4) as m:
+            rule = [([0, 1, 1], [0, 1, 0])]
+            fixed = m.delta_bits(rule, order=16, cache=True)[0]
+            self.assertGreater(fixed, 0.0)
+            self.assertAlmostEqual(m.delta_bits(rule, cache=True)[0], fixed, delta=1e-10)
 
     def test_general_adjacent_matches_have_one_boundary(self):
         for gap in ([], [1], [1, 2]):
@@ -1672,7 +1744,14 @@ class TestPersistence(unittest.TestCase):
             start = self.assert_parameter_section(raw)
             base = np.frombuffer(raw, '<f8', 84, start).reshape(7, 4, 3)
             offset = start + 84 * 8
-            np.testing.assert_array_equal(base * [1, 2, 3], model.base_params)
+            scale = np.arange(1, 4)
+            np.testing.assert_array_equal(np.clip(base * scale, 1e-4, scale - 1e-4), model.base_params)
+            edge = bytearray(raw)
+            np.frombuffer(edge, '<f8', 84, start)[2] = 1 - 1e-4 / 3
+            path.write_bytes(edge)
+            with AnyGram.load(path) as loaded:
+                self.assertEqual(loaded.base_params[0, 0, 2], 3 - 1e-4)
+            path.write_bytes(raw)
             cache_params = np.frombuffer(raw, '<f8', 324, offset)
             np.testing.assert_array_equal(cache_params, model.cache_params)
             with AnyGram.load(path, n_threads=2, verify=True) as loaded:
@@ -2568,6 +2647,49 @@ class TestNumericalStability(unittest.TestCase):
                 step = 1e-5
                 a, b = (task.evaluate(p + sign * step * direction, False)[0] for sign in (-1, 1))
                 self.assertAlmostEqual((b - a).sum() / (2 * step), grad @ direction, delta=1e-7)
+
+            # At a sign change, use the one-sided derivative selected by calibration.
+            for train, valid, vocab, j in (([[0, 1, 1, 2, 0], [1, 2, 1, 0]], [1, 1, 2], 3, 108),
+                                            ([[1, 1, 0, 0]], [1, 1, 0], 481, 403)):
+                x, lens = _pack(train)
+                np.savez(path, train=x, lengths=lens, valid=valid, valid_lengths=[3], vocab_size=vocab)
+                branch = meta.Task(engine, path, 1)
+                self.addCleanup(branch.close)
+                center = np.full_like(p, 0.5)
+                if vocab == 3:
+                    center[[0, 12, j]] = 0.41, 0.43, 0.8677705925
+                    incoming = (0.9999 / 4 + 1e-4 / 3) * (0.41 * 0.43)
+                    local = (1 - center[j]) * (1 / 3)
+                else:
+                    center[j] = 1 - 2 / vocab
+                    incoming = 1e-4 * (1 / (vocab * 1e-4))
+                    local = (1 - center[j]) / 2
+                h = -1e-7 if incoming < local else 1e-7
+                loss, grad, _ = branch.evaluate(center, True)
+                change = np.zeros_like(p)
+                change[j] = h
+                near, far = (branch.evaluate(center + scale * change, False)[0] for scale in (0.5, 1))
+                slope = (4 * (near - loss) - (far - loss)).sum() / h
+                self.assertAlmostEqual(grad[j], slope, delta=2e-6)
+
+            data = dict(train=[0, 1, 0, 1, 1, 3, 1, 2], lengths=[2] * 4, valid=[0, 1, 3],
+                        valid_lengths=[3], vocab_size=4)
+            for bad in (True, '3', 1.5, 1e-320):
+                np.savez(path, **data, valid_bytes=bad)
+                with self.assertRaisesRegex(ValueError, 'valid_bytes'):
+                    meta.Task(engine, path, 1)
+            np.savez(path, **data, valid_bytes=3)
+            small = meta.Task(engine, path, 1)
+            self.addCleanup(small.close)
+            initial = engine.table.copy()
+            initial[:3] = 65535, 0, 0
+            with mock.patch('builtins.print'):
+                _, table = meta.learn(engine, [small], [small], initial, 0, 0.035)
+                np.testing.assert_array_equal(table, initial)
+                step, table = meta.learn(engine, [small], [small], initial, 8, 0.035)
+            self.assertGreater(step, 0)
+            self.assertLess(meta.decode(table, engine.eps)[0], 1 - engine.eps[0])
+            np.testing.assert_array_equal(table[1:3], initial[1:3])
 
     def test_tiny_loo_miss_keeps_base_and_cache_credit(self):
         with AnyGram(n_threads=1).fit([[0]], vocab_size=2) as lm:

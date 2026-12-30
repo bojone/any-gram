@@ -37,10 +37,10 @@ struct Tape {
     safe = 0;
   }
 
-  void advance(double value, double tangent) {
+  void advance(double value, double tangent, bool hit) {
     p = value;
     dot = tangent;
-    if (p >= 0x1p-900) {
+    if (hit && p >= 0x1p-900) {
       safe = layers.size();
       safe_p = p;
       safe_dot = dot;
@@ -66,8 +66,8 @@ struct Tape {
     }
   }
 
-  void gate(double value, size_t j, double q, bool nested, size_t k, double dq) {
-    const double x = cfg.p[j], d = p - q;
+  void gate(double value, size_t j, double d, bool nested, size_t k, double dq, bool hit) {
+    const double x = cfg.p[j];
     const auto u = dir.shift(j, x, d);
     layers.push_back({x, u.value, terms.size()});
     double qdot = 0;
@@ -77,12 +77,12 @@ struct Tape {
       terms.push_back({k, (1 - x) * dq, ((1 - x) * v.derivative - u.value) * dq});
     }
     terms.push_back({j, d, dot - qdot + u.derivative * d});
-    advance(value, x * dot + (1 - x) * qdot + u.value * d);
+    advance(value, x * dot + (1 - x) * qdot + u.value * d, hit);
   }
 
-  void uniform(size_t bin, uint32_t n, double q) {
+  void uniform(size_t bin, uint32_t n, double q, double pin, double head) {
     const size_t j = Discounts::pidx(Discounts::k_ord, bin, 0);
-    const double x = cfg.p[j], d = p - q;
+    const double x = cfg.p[j], d = head * (pin - q);
     const double keep = Discounts::tail_power(cfg.tail_pow[bin], n);
     const double dk = n * keep / x;
     double v = dir.beta[j] * n * keep, dv = dir.beta[j] * n * dk;
@@ -93,21 +93,24 @@ struct Tape {
       v = dir.alpha[j] * a - dir.beta[j] * b;
       dv = -dir.alpha[j] * dk - dir.beta[j] * db;
     }
-    const double value = keep * p + (1 - keep) * q;
+    const double value = (1 - head * keep) * q + (head * keep) * pin;
     layers.push_back({keep, v, terms.size()});
     terms.push_back({j, d * dk, dot * dk + d * dv});
-    advance(value, keep * dot + v * d);
+    advance(value, keep * dot + v * d, q > 0);
   }
 
   void base(const BaseLayer& row, double& ref) {
     if (row.is_unif) {
+      const double pin = p, q = row.inv_val;
+      double head = 1.0;
       uint32_t k = row.lo_ord;
       for (; k < Discounts::k_ord && k <= row.hi_ord; ++k) {
         const size_t j = Discounts::pidx(k, row.bin, 0);
-        const double x = cfg.p[j];
-        gate(x * p + (1 - x) * row.inv_val, j, row.inv_val, false, 0, 0);
+        const double d = head * (pin - q);
+        head *= cfg.p[j];
+        gate((1 - head) * q + head * pin, j, d, false, 0, 0, q > 0);
       }
-      if (k <= row.hi_ord) uniform(row.bin, row.hi_ord - k + 1u, row.inv_val);
+      if (k <= row.hi_ord) uniform(row.bin, row.hi_ord - k + 1u, q, pin, head);
       ref *= pow2_neg(row.hi_ord - row.lo_ord + 1u);
       return;
     }
@@ -129,21 +132,21 @@ struct Tape {
     }
     layers.back().tangent = v;
     ref *= base_bfac(row.b0, row.b1, row.b2, row.inv_val);
-    advance(value, tangent);
+    advance(value, tangent, row.c > 0);
   }
 
   template <bool FirstOrder>
   void unigram(uint32_t bin, uint32_t i, uint32_t U, uint32_t c) {
     UniCacheBack b;
     const double value = cache_uni_step<FirstOrder>(p, cfg, bin, i, U, c, &b);
-    gate(value, b.idx_pi0, b.q0_loc, b.has_phi0, b.idx_phi0, b.q0_exc - b.q0_unif);
+    gate(value, b.idx_pi0, p - b.q0_loc, b.has_phi0, b.idx_phi0, b.q0_exc - b.q0_unif, b.q0_loc > 0);
   }
 
   void suffix(uint32_t bin, const CacheStep& s) {
     CacheBack b;
     double value = p;
     cache_suffix_step<true>(value, nullptr, cfg, bin, s.dbin, s.Z, s.U, s.c, s.hit_last, &b);
-    gate(value, b.idx_pi, b.q_loc, b.has_rec, b.idx_rec, b.q_last - b.q_cnt);
+    gate(value, b.idx_pi, p - b.q_loc, b.has_rec, b.idx_rec, b.q_last - b.q_cnt, b.q_loc > 0);
   }
 };
 
@@ -163,6 +166,7 @@ Params pullback(const Model& m, const Cfg& cfg, const Direction& dir) {
       const auto& ex = *ctx.ex;
       const auto* doc = ctx.doc;
       const uint64_t n = m.total_tokens - ctx.Le, z = m.tot_c1 - ex.lost_c1;
+      const double inv_fold_emp = 1.0 / (double(n) + kUnigramEps * double(m.V));
       const double factor = z ? (1.0 - kUnigramEps) / double(z) : 0;
       counts.clear();
       for (uint32_t i = 0; i < ctx.Le; ++i) ++counts.upsert(doc[i]);
@@ -174,7 +178,7 @@ Params pullback(const Model& m, const Cfg& cfg, const Direction& dir) {
         const uint32_t w = doc[i];
         uint32_t U, c;
         Model::em_run_cache_step(cs, doc, i, w, UINT32_MAX, U, c, steps);
-        tape.start(m.empirical_base(m.root_occ[w] - counts.get(w), n));
+        tape.start((double(m.root_occ[w] - counts.get(w)) + kUnigramEps) * inv_fold_emp);
         tape.unigram<true>(0, i, U, c);
         tape.backward();
         const uint32_t r = ex.lost_c1 ? ex.get_uni_cs_loo(w) : 0;
@@ -187,7 +191,6 @@ Params pullback(const Model& m, const Cfg& cfg, const Direction& dir) {
         tape.unigram<false>(bin, i, U, c);
         for (const auto& step : steps) tape.suffix(bin, step);
         tape.backward();
-        m.advance_loo_walk_state(ex, ws, i);
       }
     });
   });

@@ -294,7 +294,7 @@ $$
 
 The continuation total is $`|E'|`$, and the continuation count for $`y`$ is the number of edges ending in $`y`$. For example, after `a → b a`, every `a` follows `b`, so $`c^{\ast\prime}(a)=1`$. In each training fold, `gen_fold` removes duplicate votes from common predecessors, common successors and internal pairs. The matched block uses this continuation base. Section 4.4 specifies which tokens to its right receive local updates. Longer contexts still use approximate local replay.
 
-**Split case.** Set $`p=1,u_0=w,q=k,v_j=a_j`$, increasing the length by $`s=k-1`$. `split_dc0` computes the change in the corpus continuation total from bigram support. Local replay applies this increment to a training fold if it contains $`w`$ and the resulting total is positive. Otherwise it retains the original fold total.
+**Split case.** Set $`p=1,u_0=w,q=k,v_j=a_j`$, increasing the length by $`s=k-1`$. `split_dc0` computes the change in the corpus continuation total from bigram support. Local replay applies this increment to a training fold if it contains $`w`$ and the resulting total is positive. Otherwise it retains the original fold total. Suppose a split replaces $`w`$ by repeated copies of $`a`$ in a fold that contains $`w`$ but no $`a`$. Each copy then uses the same continuation count, $`c^\ast(w)+1-\mathbf{1}[(w,w)\in E]`$. The extra vote comes from the internal edge $`(a,a)`$. An existing $`(w,w)`$ maps to that same edge and must be counted only once.
 
 For each left context, `del_score_split` extends the destination prefix one token at a time. Layers whose contexts lie entirely inside the block depend only on the rule and training fold. For repeated matches in a document, `SplitMemo` can reuse these layers while preserving composition from longest to shortest context. The prefix cache depends on position and is updated separately (§5).
 
@@ -307,7 +307,9 @@ Suppose $`r`$ distinct predecessors already vote for successor $`a_j`$ in a row,
 
 **Overlap estimation.** At depth $`m`$ the new context is the length-$`m`$ suffix of $`h\cdot a_{\lt j}`$. If $`m\lt j`$, both the context and its predecessor lie inside the split. The predecessor is always $`a_{j-m-1}`$. If the training fold contains $`w`$, this gives one vote. Check whether $`a_{j-m-1}\cdots a_j`$ already exists to decide if this vote is redundant.
 
-For $`m\ge j`$, let $`h'`$ be the last $`m-j`$ tokens of $`h`$. The incoming set consists of the $`z=c^\ast(h'w)`$ distinct predecessors of $`h'w`$. For some short strings the implementation precomputes a full-corpus intersection and scales it by a count ratio for each fold. When only set sizes are available, `est_cap` uses
+For $`m\ge j`$, let $`h'`$ be the last $`m-j`$ tokens of $`h`$. The incoming set consists of the $`z=c^\ast(h'w)`$ distinct predecessors of $`h'w`$. For some short strings the implementation precomputes full-corpus overlaps and rescales them by count ratios for each fold. When replaying the first piece, both predecessor sets for $`h'w`$ and $`h'a_0`$ are subsets of the predecessors of $`h'`$. Their intersection size must lie in $`[\max(0,r+z-c^\ast(h')),\min(r,z)]`$. For explicit rows with nonempty context, clip the table estimate to this interval. The table can omit contexts occurring only twice, so a missing entry uses the lower bound.
+
+For other transfers where only set sizes are available, `est_cap` estimates the overlap as
 
 $$
 M=\max(1,L_{h'},r,z),\qquad \widehat d=\left\lfloor\frac{rz}{M}+\frac12\right\rfloor.
@@ -528,7 +530,7 @@ $$
 where $`\pi_{\mathrm{suf}}`$ is indexed by depth band, $`b_{\mathrm{ref}}`$ bin, and $`(Z, U)`$ bin. For a single-token source, compute depth one using the block boundary mapping in §5.3. At piece $`j`$, include transitions formed by the first $`j`$ pieces already read in this block, including the transition from the edited left neighbor's last token to the first piece. For an ordinary split, deeper suffixes have two cases:
 
 - **First piece ($`j=0`$):** transfer the count of $`w`$ to $`a_0`$ ($`c'=c_{a_0}+c_w`$). Reduce the distinct successor count by one if both counts were positive. A recency hit occurs if either token occupied the latest position `ref_pos`.
-- **Later pieces ($`j\ge1`$):** append the first $`j`$ pieces to the original prefix and query suffixes with `TrieCursor`. For $`d\le j`$, each of the $`h`$ earlier splits contributes one internal transition. At greater depths, use the count of successor $`w`$ at original depth $`d-j`$ as the incoming count. Compare the latest positions of the original and incoming transitions to determine the recency hit.
+- **Later pieces ($`j\ge1`$):** append the first $`j`$ pieces to the original prefix and query suffixes with `TrieCursor`. For $`d\le j`$, each of the $`h`$ earlier splits contributes one internal transition. At greater depths, use the count of successor $`w`$ at original depth $`d-j`$ as the incoming count. Compare the latest positions of the original and incoming transitions to determine the recency hit. If $`w`$ once followed the original suffix $`g`$ but was not its latest successor, then the most recent $`gw`$ already has a successor. Querying `ref_pos` for $`gw`$ and subtracting one gives the incoming position.
 
 Several splits can create new suffixes spanning multiple blocks. This is where suffix replay can differ from rebuilding, even with exact prefix unigram counts.
 

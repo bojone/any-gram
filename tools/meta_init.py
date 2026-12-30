@@ -76,11 +76,16 @@ class Task:
                 raise ValueError('invalid vocab_size')
             x, lens = packed(data, 'train', 'lengths', vocab)
             self.x, self.lens = packed(data, 'valid', 'valid_lengths', vocab)
-            self.units = float(data['valid_bytes'].item()) if 'valid_bytes' in data else len(self.x)
-            if not np.isfinite(self.units) or self.units <= 0:
+            units = data['valid_bytes'].item() if 'valid_bytes' in data else len(self.x)
+            if type(units) not in (int, float) or units <= 0 or not float(units).is_integer():
                 raise ValueError('invalid valid_bytes')
+            self.units = float(units)
         self.handle = ct.c_void_p()
-        engine.lib.meta_open(x.ctypes.data, lens.ctypes.data, len(lens), vocab, threads, ct.byref(self.handle))
+        try:
+            engine.lib.meta_open(x.ctypes.data, lens.ctypes.data, len(lens), vocab, threads, ct.byref(self.handle))
+        except BaseException:
+            self.close()
+            raise
 
     def close(self):
         self.engine.lib.meta_close(self.handle)
@@ -106,7 +111,7 @@ def quantize(p):
 
 
 def decode(table, eps):
-    if table.shape != eps.shape or table.dtype != np.uint16:
+    if not isinstance(table, np.ndarray) or table.shape != eps.shape or table.dtype != np.uint16:
         raise ValueError(f'expected a {eps.size}-element uint16 table')
     return np.clip((table.astype(np.float64) + 0.5) / 65536, eps, 1 - eps)
 
@@ -121,16 +126,23 @@ def objective(tasks, center, backward):
     return scores / len(tasks), grad / len(tasks)
 
 
-def learn(engine, train, dev, start, steps, rate):
-    logits = np.log(start) - np.log1p(-start)
+def learn(engine, train, dev, seed, steps, rate):
+    start = np.full_like(engine.start, 0.5) if seed is None else decode(seed, engine.eps)
+    initial = np.log(start) - np.log1p(-start)
+    logits = initial.copy()
     first, second = np.zeros_like(start), np.zeros_like(start)
     best_loss, best = float('inf'), None
     print('step    base       cache      order1     dev_base   dev_cache  dev_order1', flush=True)
     for step in range(steps + 1):
         raw = 1 / (1 + np.exp(-logits))
+        # A logit round trip can put a boundary seed one ulp outside its box.
+        unmoved = logits == initial
+        raw[unmoved] = start[unmoved]
         center = np.clip(raw, engine.eps, 1 - engine.eps)
         loss, g = objective(train, center, step < steps)
         table = quantize(center)
+        if seed is not None:
+            table[unmoved] = seed[unmoved]
         score, _ = objective(dev, decode(table, engine.eps), False)
         print(f'{step:4d}', *(f'{n:.8f}' for n in (*loss, *score)), flush=True)
         if score.sum() < best_loss:
@@ -145,7 +157,7 @@ def learn(engine, train, dev, start, steps, rate):
     return best
 
 
-def search(engine, train, dev, start, steps, rate, threads):
+def search(engine, train, dev, seed, steps, rate, threads):
     with ExitStack() as stack:
         def load(directory):
             tasks = []
@@ -157,7 +169,7 @@ def search(engine, train, dev, start, steps, rate, threads):
                 raise ValueError(f'no tasks in {directory}')
             return tasks
 
-        return learn(engine, load(train), load(dev), start, steps, rate)
+        return learn(engine, load(train), load(dev), seed, steps, rate)
 
 
 def main():
@@ -179,12 +191,10 @@ def main():
     if args.output.exists() or args.output.suffix != '.npy':
         parser.error('output must be a new .npy file')
     engine = Engine.build()
-    start = engine.start
+    seed = None if args.neutral else engine.table
     if args.start is not None:
-        start = decode(np.load(args.start, allow_pickle=False), engine.eps)
-    elif args.neutral:
-        start = np.full_like(start, 0.5)
-    step, table = search(engine, args.train, args.dev, start, args.steps, args.rate, args.threads)
+        seed = np.load(args.start, allow_pickle=False)
+    step, table = search(engine, args.train, args.dev, seed, args.steps, args.rate, args.threads)
     with args.output.open('xb') as f:
         np.save(f, table, allow_pickle=False)
     print(f'Best step: {step}; saved {args.output}')

@@ -621,7 +621,7 @@ $$
 
 `raw_buckets` computes these three counts on demand and retains them for rows with many outgoing edges. Changing orders then only requires substituting the appropriate discounts. For LOO, move each affected successor to its new count bucket after removing the document, then select discounts using the remaining row total. The other successors retain their contributions to the bucket counts even when the row total crosses a bin boundary.
 
-`bits()`, `train_bits()`, `bpb()`, and `train_bpb()` accept an order sequence. Repeated orders are evaluated once and the results retain the requested order. If the longest document has $`L`$ tokens, a prediction can use at most $`L-1`$ preceding tokens. Orders $`n\gt L`$ can therefore share a result: none reaches the raw-count layer. For example, if the longest document has five tokens, `bits(docs, order=[2, 6, 2, 'inf'])` needs just the order-two and unbounded totals to return four entries.
+`bits()`, `train_bits()`, `bpb()`, and `train_bpb()` accept an order sequence. Repeated orders are evaluated once and the results retain the requested order. If the longest document has $`L`$ tokens, a prediction can use at most $`L-1`$ preceding tokens. Orders $`n\gt L`$ never reach the raw-count layer. `bits()` and `bpb()` merge these orders into unbounded order. `train_bits()` and `train_bpb()` share one cache entry among these finite orders and keep unbounded order separate because the floating-point reduction order differs. For example, if the longest document has five tokens, `bits(docs, order=[2, 6, 2, 'inf'])` needs just the order-two and unbounded totals to return four entries.
 
 ### 4.3 Computing the full vocabulary distribution
 
@@ -732,6 +732,8 @@ r(q,e)=\frac{1}{L}\left\lvert\bigcup_{i:e_i=e}[i-\ell_i+1,i]\right\rvert.
 $$
 
 Intervals contain integer query positions. Select the earliest training document maximizing $`r(q,e)`$. Exclude it only when the maximum is positive and at least $`\tau`$. Exclusion removes the entire source document using §5.1–5.3, while prediction still follows $`q`$. In particular, at `loo=1`, spans from one source must cover all query positions. The spans can come from separate locations in that source.
+
+The chain rule in §1.1 and normalization in §2.2 apply to fixed training counts. External exclusion selects a source using the entire query, so changing the final token can change the excluded document. When enumerating candidate final tokens to check `ntp()`, use `bits(..., loo=-1)` to keep the full training counts for every candidate.
 
 For example, train on `[[0, 1, 2], [0, 1, 2], [1, 3, 4]]`. The third document uniquely covers both positions of `[3, 4]`, so it is excluded even at `loo=1`. In `[3, 0]` only `3` has a unique source: `loo=0.5` excludes the third document and `loo=0.51` retains all three. The query `[0, 1]` matches both duplicates, giving zero unique coverage and retaining all three even at `loo=0`.
 
@@ -885,7 +887,7 @@ with AnyGram().fit(docs) as lm:
 
 ### 6.3 Joint calibration of cache gates
 
-`fit()` evaluates the two objectives in §2.3 in the same leave-one-document-out pass. At each position after the first token, the unbounded-order path starts from the continuation base, applies the base suffix chain, and then applies the unigram cache and matched suffix updates. The order-one path applies its own unigram cache directly to the empirical unigram distribution. Both paths share prefix counts but accumulate attributions using their own final probabilities.
+`fit()` accumulates attributions for both objectives in §2.3 in the same leave-one-document-out pass. At each position after the first token, the unbounded-order path starts from the continuation base, applies the base suffix chain, and then applies the unigram cache and matched suffix updates. The order-one path applies its own unigram cache directly to the empirical unigram distribution. Both paths share prefix counts but accumulate attributions using their own final probabilities.
 
 Suppose the unbounded-order path has $`m`$ suffix-cache steps with backoff gates $`\pi_s`$. For the target token with base probability $`p_{\mathrm{glob}}`$, the weight passed back to the base is exactly
 
