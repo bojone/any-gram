@@ -86,8 +86,8 @@ These stress tests check index width selection, persistence and inference on lar
 
 | Training set | Tokens | Vocabulary | Index / edge | Fit (s) | Peak (GiB) | File (GiB) |
 | :--- | ---: | ---: | :--- | ---: | ---: | ---: |
-| Wikipedia and code · 9.92 GB | 2,064,022,931 | 49,895 | 32 bit / 6 B | 83.35 | 37.53 | 19.63 |
-| WuDao Chinese · 30.00 GB | 6,935,053,091 | 20,000 | 64 bit / 7 B | 332.04 | 132.83 | 75.69 |
+| Wikipedia and code · 9.92 GB | 2,064,022,931 | 49,895 | 32 bit / 6 B | 86.75 | 37.57 | 19.63 |
+| WuDao Chinese · 30.00 GB | 6,935,053,091 | 20,000 | 64 bit / 7 B | 375.10 | 133.05 | 75.69 |
 
 The 3,119,253 Wikipedia and code documents contain 2,067,142,185 symbols including separators and fit the [32-bit index](implementation_en.md#21-state-ids-and-addressing). The 8,739,404 WuDao documents contain 6,943,792,496 symbols including separators and require the 64-bit index. The two edge tables use `Pack16_32` and `Pack16_40`, respectively, a difference of one byte per stored edge.
 
@@ -106,8 +106,8 @@ Both files passed `load(verify=True)`. After reloading we checked all gate value
 
 | Training set | Index | Base (s) | + Cache (s) | Base (GiB) | + Cache (GiB) |
 | :--- | ---: | ---: | ---: | ---: | ---: |
-| Wikipedia and code · 9.92 GB | 32 bit | 41.78 | 48.87 | 21.48 | 22.42 |
-| WuDao Chinese · 30.00 GB | 64 bit | 206.65 | 229.78 | 79.87 | 80.10 |
+| Wikipedia and code · 9.92 GB | 32 bit | 54.02 | 65.27 | 21.47 | 22.43 |
+| WuDao Chinese · 30.00 GB | 64 bit | 264.04 | 288.92 | 79.88 | 80.07 |
 
 All four batches returned finite deltas and used sparse accumulators. The corpus and vocabulary change along with index width, so the time ratio between rows does not isolate the effect of index width.
 

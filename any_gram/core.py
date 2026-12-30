@@ -260,7 +260,7 @@ class AnyGram:
 
     Supports any query order from ``1`` up to ``'inf'`` (unbounded context),
     optional online document-prefix caching (``cache=True``), corpus editing (``replace``),
-    deterministic perturbation scoring (``delta_bits`` / ``delta_bpb``),
+    sampling-free perturbation scoring (``delta_bits`` / ``delta_bpb``),
     next-token distributions (``ntp``), autoregressive generation (``gen``),
     and zero-copy mmap persistence (``save`` / ``load``).
 
@@ -517,12 +517,13 @@ class AnyGram:
 
         At unbounded order, ``exact=False`` estimates deltas for eligible batches
         and refits otherwise. Flagged splits receive a fixed-gate recount.
-        ``exact=True`` recalibrates each edited corpus from the built-in prior
-        modes. At order one without caching, both modes give the exact delta
+        ``exact=True`` gives the delta for a refit from the built-in prior modes
+        on each edited corpus. At order one without caching, both modes give the exact delta
         under the smoothed empirical distribution.
 
         Each side scores its own training corpus, so every ``loo`` in [0, 1]
         excludes one copy of each document. Negative values disable exclusion.
+        Parallel reductions can introduce small floating-point differences.
         """
         ex_flag = _bool_flag(exact, 'exact')
         args = _score_args(order, loo, cache, 'delta_bits')

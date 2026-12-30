@@ -246,7 +246,7 @@ In both modes, compare the default with explicit `exact=False`, check that `delt
 
 #### Batches, document order and thread count
 
-The **three fast paths** below use these `(loo, cache)` combinations: `(1, False)`, `(1, True)` and `(-1, True)`.
+The **three fast paths** below refer to the unbounded-order `(loo, cache)` combinations `(1, False)`, `(1, True)` and `(-1, True)`. Finite orders of two or higher also support shared scans with `(-1, False)`.
 
 **`test_perturb_single_batch_and_shuffle`**
 

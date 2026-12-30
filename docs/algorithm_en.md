@@ -505,7 +505,7 @@ For example, all three occurrences of `books` end a document. Its raw row total 
 
 | State ID range | Representation | Source of statistics |
 | :--- | :--- | :--- |
-| $`[0,n_{\mathrm{hot}})`$ | `FlatNode24` | Root and regular explicit nodes, each using 24 bytes for a suffix link, row statistics, and edge information. |
+| $`[0,n_{\mathrm{hot}})`$ | `FlatNode<uint32_t>` | Root and regular explicit nodes, each using 24 bytes for a suffix link, row statistics, and edge information. |
 | $`[n_{\mathrm{hot}},n_{\mathrm{states}})`$ | `ColdNode12` | Explicit nodes whose lengths, frequencies, successor statistics, and other fields fit the narrow encoding. |
 | $`[n_{\mathrm{states}},B)`$ | `Pair2` | Two occurrences. Store both end positions and read neighbors from the stream. |
 | $`[B,B+M)`$ | `Leaf` | One occurrence. Encode end position $`p`$ as $`B+p`$ and read $`T[p+1]`$ when a successor exists. |

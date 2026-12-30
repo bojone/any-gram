@@ -6,10 +6,10 @@
 //   [2]   L1374-3058   Parallel Repeat-Only Suffix Index (EdgeStore, Hot/Cold Nodes, PackedRep)
 //   [3]   L3059-3128   84-Param 4-Bin Discounts & Base Layer Helpers
 //   [4]   L3129-3427   Online Document-Prefix Cache (PatriciaTrie, Split/Bridge for Turbo)
-//   [4b]  L3428-4403   408-Param Hierarchical Gated Model & One-Pass Stationary Calibration
-//   [5]   L4404-8211   ModelBase, CompactModel, Root-1 Buckets & Reverse Bitmap, Gated Scoring/ntp/gen & build_model
-//   [6]   L8212-15998  Perturbation Foundations & PerturbTurboEngine (Streaming, General p->q, 4 Emit -> 3 Settle)
-//   [7]   L15999-16494 Session (std::variant State Machine) & C ABI (extern "C" ag_*)
+//   [4b]  L3428-4400   408-Param Hierarchical Gated Model & One-Pass Stationary Calibration
+//   [5]   L4401-8204   ModelBase, CompactModel, Root-1 Buckets & Reverse Bitmap, Gated Scoring/ntp/gen & build_model
+//   [6]   L8205-15991  Perturbation Foundations & PerturbTurboEngine (Streaming, General p->q, 4 Emit -> 3 Settle)
+//   [7]   L15992-16487 Session (std::variant State Machine) & C ABI (extern "C" ag_*)
 //
 // Training uses the full leave-one-document-out objective. Floating-point reductions may vary.
 //
@@ -4371,17 +4371,14 @@ inline double eval_token(
   return P_final;
 }
 
-template <bool AccumStats>
 static inline double eval_ord1_cache(const Cfg& cfg, double q_0, uint64_t Z0, uint32_t U0, uint32_t c0,
-                                     double* acc_A = nullptr, double* acc_B = nullptr) {
+                                     double* acc_A, double* acc_B) {
   if (Z0 == 0ULL || U0 == 0u) return q_0;
   UniCacheBack bk;
-  const double p_out = cache_uni_step<true>(q_0, cfg, 0u, Z0, U0, c0, AccumStats ? &bk : nullptr);
-  if constexpr (AccumStats) {
-    if (p_out > 0.0 && std::isfinite(p_out)) {
-      double W = 1.0 / p_out;
-      uni_cache_bwd(W, cfg, bk, acc_A, acc_B);
-    }
+  const double p_out = cache_uni_step<true>(q_0, cfg, 0u, Z0, U0, c0, &bk);
+  if (p_out > 0.0 && std::isfinite(p_out)) {
+    double W = 1.0 / p_out;
+    uni_cache_bwd(W, cfg, bk, acc_A, acc_B);
   }
   return p_out;
 }
@@ -4449,8 +4446,6 @@ struct ModelBase {
   virtual bool save_model(const char* path) const = 0;
   virtual uint64_t doc_start(size_t d) const = 0;
   virtual uint64_t root_occ_at(uint32_t w) const = 0;
-  virtual const uint32_t* doc_view(size_t beg, size_t end, std::vector<uint32_t>& buf) const = 0;
-  virtual std::vector<uint32_t> sorted_doc_order() const = 0;
 
   uint64_t nonoverlapping_count(const Rule& rule, uint64_t occurrences) const {
     if (occurrences < 2 || !rule.can_overlap()) return occurrences;
@@ -4720,7 +4715,7 @@ template <typename IdxT> struct CompactModel : ModelBase {
     return corpus.equals_u32(beg, doc, L);
   }
 
-  inline const uint32_t* doc_view(size_t beg, size_t end, std::vector<uint32_t>& buf) const override {
+  inline const uint32_t* doc_view(size_t beg, size_t end, std::vector<uint32_t>& buf) const {
     const size_t L = end - beg;
     buf.resize(L);
     corpus.copy_to_u32(beg, L, buf.data());
@@ -4748,8 +4743,6 @@ template <typename IdxT> struct CompactModel : ModelBase {
     });
     return dorder;
   }
-
-  std::vector<uint32_t> sorted_doc_order() const override { return sorted_docs<uint32_t>(); }
 
   // ---- [5.3] Node/Edge Accessors (Flat24/32W, Cold12/16W, Pair2, Leaf) ----
   static constexpr unsigned kLinkLoBits = 32;
@@ -6329,7 +6322,7 @@ template <typename IdxT> struct CompactModel : ModelBase {
               const uint64_t r_occ = uint64_t(root_occ[y]);
               const uint64_t d_cnt = uint64_t(doc_cnt.get(y));
               const double q_0_emp = (double(r_occ > d_cnt ? r_occ - d_cnt : 0ULL) + kUnigramEps) * inv_fold_emp;
-              (void)gated::eval_ord1_cache<true>(cfg, q_0_emp, uint64_t(i), U0_cache, c0_cache, acc.A.data(), acc.B.data());
+              (void)gated::eval_ord1_cache(cfg, q_0_emp, uint64_t(i), U0_cache, c0_cache, acc.A.data(), acc.B.data());
               (void)gated::eval_token<true>(cfg, q_0, lays.data(), lays.size(), true, uint64_t(i), U0_cache, c0_cache,
                                             csteps, acc.A.data(), acc.B.data(), lback_buf.ensure(lays.size()), cback_buf.ensure(csteps.size()));
             } else {
@@ -6664,7 +6657,7 @@ template <typename IdxT> struct CompactModel : ModelBase {
     Documents docs(tokens, lens, n_docs_q);
     if (docs.total() == 0) return 0.0;
     if (loo >= 0 && is_own_corpus_exact(docs, threads))
-      return em_tree_corpus_bits(order, loo >= 0, use_cache, nullptr, &docs, out_bits);
+      return em_tree_corpus_bits(order, true, use_cache, nullptr, &docs, out_bits);
     docs.schedule();
     const bool use_cache_eff = prepare_em_tree_query(order, lens[docs.nonempty.front()], use_cache);
     return dispatch_order_mode(order, [&](auto oi, auto es) {
@@ -9771,7 +9764,7 @@ template <typename IdxT> struct PerturbTurboBase {
           gm.S_src = eng.walk_full(StateRef{IdxT(0), IdxT(0), StateRef::Node3}, gm.src, gm.p);
           if (!gm.S_src) continue;
           const uint64_t occ = eng.occ_ref(gm.S_src);
-          const uint64_t hits = gm.can_ov && occ > 1 ? m.nonoverlapping_count(*rules[gm.cid], occ) : occ;
+          const uint64_t hits = m.nonoverlapping_count(*rules[gm.cid], occ);
           gm.hits = uint32_t(hits);
           if (eng.top != UINT32_MAX) gm.full_local = hits <= EditBudget::kLocal / EditBudget::stride(*rules[gm.cid], m.max_doc_len, eng.top);
           if (gm.p == 1u && gm.q >= 2u && std::find(gm.dst, gm.dst + gm.q, gm.src[0]) != gm.dst + gm.q) {
@@ -11448,7 +11441,7 @@ template <typename IdxT> struct PerturbTurboBase {
     ag_trim_heap();
     if (any_split) build_cand_hot(splits, ctx.nt);
     if (ctx.sparse_mode) discover_sparse_demand(ctx);
-    if (ctx.use_cache || ctx.nt == 1) ctx.doc_order = m.sorted_doc_order();
+    if (ctx.use_cache || ctx.nt == 1) ctx.doc_order = m.template sorted_docs<uint32_t>();
     else parallel_bucket_sort_desc(ctx.nd, ctx.nt, 2ULL, [&](size_t d) { return uint64_t(m.doc_starts[d + 1] - m.doc_starts[d]); }, ctx.doc_order);
     return !ctx.doc_order.empty();
   }
@@ -13128,7 +13121,7 @@ template <typename IdxT> struct PerturbTurboEngine : PerturbTurboBase<IdxT> {
     Affine top_sh{}, top_sh2{};
     // H bounds the number of right-hand events. The continuation bound applies after shifting.
     const uint32_t limit;
-    explicit StepTraceT(StepOutT<H>& o, bool nu2, uint32_t sl, uint32_t depth = UINT32_MAX)
+    explicit StepTraceT(StepOutT<H>& o, bool nu2, uint32_t sl, uint32_t depth)
         : out(o), need_up2(nu2), limit(depth - 1u) {
       out.st_l = sl;
       out.f1_row = {};
@@ -13184,8 +13177,8 @@ template <typename IdxT> struct PerturbTurboEngine : PerturbTurboBase<IdxT> {
         if (d == 1) break;
       }
     }
-    inline void finish(uint32_t st_l, double base_q0, uint32_t max_t, uint32_t depth = UINT32_MAX) const {
-      depth = std::min(depth, limit + 1u);
+    inline void finish(double base_q0, uint32_t max_t) const {
+      const uint32_t st_l = out.st_l, depth = limit + 1u;
       const uint32_t lim_t = std::min(max_t, H - 1u) + 1u, t_hi = std::min({std::min(st_l, H) + 1u, lim_t, depth});
       double p = base_q0, br = 1.0;
       out.tail[0] = {p, br};
@@ -13370,7 +13363,7 @@ template <typename IdxT> struct PerturbTurboEngine : PerturbTurboBase<IdxT> {
     const uint32_t cs = stats.root_continuations(w);
     base_count_out = cs;
     base_out = m.continuation_base(cs, totals.continuations);
-    if constexpr (RecordTrace) trace.finish(st_l, base_out, max_t, top);
+    if constexpr (RecordTrace) trace.finish(base_out, max_t);
     return {chain.apply(base_out), chain.keep, b_ref_tot};
   }
 
@@ -13504,7 +13497,7 @@ template <typename IdxT> struct PerturbTurboEngine : PerturbTurboBase<IdxT> {
     base_count_out = m.root_cs[w];
     base_out = m.p1[w];
     for (size_t j = factors.size(); j-- > 0;) b_ref_tot *= factors.data()[j];
-    if constexpr (RecordTrace) trace.finish(st_l, base_out, max_t, top);
+    if constexpr (RecordTrace) trace.finish(base_out, max_t);
     st.advance(cm_full, w, 0u);
     return {chain.apply(base_out), chain.keep, b_ref_tot};
   }

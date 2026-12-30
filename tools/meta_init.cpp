@@ -237,7 +237,7 @@ Params heldout(Model& m, const Documents& docs, const Cfg& cfg, double* scores) 
               eval_token<true>(cfg, m.p1[w], rows.data(), rows.size(), cache, i, U, c, steps, a, b,
                                lb.ensure(rows.size()), cb.ensure(steps.size()));
           }
-          if (!order) sums[2] += orders * token_bits(eval_ord1_cache<true>(cfg, m.p_emp[w], i, U, c, a, b));
+          if (!order) sums[2] += orders * token_bits(eval_ord1_cache(cfg, m.p_emp[w], i, U, c, a, b));
         }
       }
     }

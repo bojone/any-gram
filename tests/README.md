@@ -246,7 +246,7 @@ $$
 
 #### 批量、文档重排与线程数
 
-下文的**三种快速路径**对应 `(loo, cache)` 的三种组合：`(1, False)`、`(1, True)` 和 `(-1, True)`。
+下文的**三种快速路径**指无穷阶下 `(loo, cache)` 的三种组合：`(1, False)`、`(1, True)` 和 `(-1, True)`。二阶及以上的有限阶还可在 `(-1, False)` 下共享扫描。
 
 **`test_perturb_single_batch_and_shuffle`**
 
