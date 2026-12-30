@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="960" height="408" viewBox="0 0 960 408" role="img" aria-labelledby="title desc">
   <title id="title">Split scoring: cost and error</title>
-  <desc id="desc">Left: seconds per batch on 16 threads. Right: mean absolute error in bits per occurrence over 48 rules, and agreement with each reference on whether the split saves bits.</desc>
+  <desc id="desc">Left: unbounded-order seconds per batch on 16 threads. Right: mean absolute error in bits per occurrence over 48 rules, and agreement with each reference on whether the split saves bits.</desc>
   <style>
     text { font-family: 'DejaVu Sans', sans-serif; fill: #1e3251; font-size: 15px; }
     .title { font-weight: bold; font-size: 21px; }
@@ -27,7 +27,7 @@
   <text class="strong" x="802.00" y="35.00" text-anchor="start">Base + Cache</text>
   <line class="grid" x1="24.00" y1="55.00" x2="936.00" y2="55.00" stroke-width="1"/>
   <line class="grid" x1="498.00" y1="77.00" x2="498.00" y2="382.00" stroke-width="1"/>
-  <text class="strong" x="26.00" y="87.00" text-anchor="start">Batch time  ·  seconds</text>
+  <text class="strong" x="26.00" y="87.00" text-anchor="start">Unbounded batch time  ·  seconds</text>
   <text class="strong" x="523.00" y="87.00" text-anchor="start">48 rules  ·  mean absolute error</text>
   <text class="note" x="26.00" y="113.00" text-anchor="start">Training set / splits</text>
   <text class="note" x="470.00" y="113.00" text-anchor="end">16 threads</text>
@@ -35,25 +35,25 @@
   <text class="note" x="795.00" y="113.00" text-anchor="end">bit/occ</text>
   <text class="note" x="932.00" y="113.00" text-anchor="end">Agreement</text>
   <text class="" x="26.00" y="158.00" text-anchor="start">96M / 28,297</text>
-  <rect class="p0" x="173.00" y="136.00" width="11.62" height="14.00" rx="1.5"/>
-  <text class="p0" x="470.00" y="148.00" text-anchor="end">5.17</text>
-  <rect class="p1" x="173.00" y="158.00" width="17.37" height="14.00" rx="1.5"/>
-  <text class="p1" x="470.00" y="170.00" text-anchor="end">7.73</text>
+  <rect class="p0" x="173.00" y="136.00" width="11.20" height="14.00" rx="1.5"/>
+  <text class="p0" x="470.00" y="148.00" text-anchor="end">5.06</text>
+  <rect class="p1" x="173.00" y="158.00" width="16.84" height="14.00" rx="1.5"/>
+  <text class="p1" x="470.00" y="170.00" text-anchor="end">7.61</text>
   <text class="" x="26.00" y="224.00" text-anchor="start">300M / 60</text>
-  <rect class="p0" x="173.00" y="202.00" width="9.62" height="14.00" rx="1.5"/>
-  <text class="p0" x="470.00" y="214.00" text-anchor="end">4.28</text>
-  <rect class="p1" x="173.00" y="224.00" width="12.12" height="14.00" rx="1.5"/>
-  <text class="p1" x="470.00" y="236.00" text-anchor="end">5.39</text>
+  <rect class="p0" x="173.00" y="202.00" width="8.98" height="14.00" rx="1.5"/>
+  <text class="p0" x="470.00" y="214.00" text-anchor="end">4.06</text>
+  <rect class="p1" x="173.00" y="224.00" width="11.57" height="14.00" rx="1.5"/>
+  <text class="p1" x="470.00" y="236.00" text-anchor="end">5.22</text>
   <text class="" x="26.00" y="290.00" text-anchor="start">300M / 28,977</text>
-  <rect class="p0" x="173.00" y="268.00" width="42.92" height="14.00" rx="1.5"/>
-  <text class="p0" x="470.00" y="280.00" text-anchor="end">19.09</text>
-  <rect class="p1" x="173.00" y="290.00" width="60.77" height="14.00" rx="1.5"/>
-  <text class="p1" x="470.00" y="302.00" text-anchor="end">27.04</text>
+  <rect class="p0" x="173.00" y="268.00" width="42.91" height="14.00" rx="1.5"/>
+  <text class="p0" x="470.00" y="280.00" text-anchor="end">19.38</text>
+  <rect class="p1" x="173.00" y="290.00" width="60.51" height="14.00" rx="1.5"/>
+  <text class="p1" x="470.00" y="302.00" text-anchor="end">27.32</text>
   <text class="" x="26.00" y="356.00" text-anchor="start">900M / 29,551</text>
-  <rect class="p0" x="173.00" y="334.00" width="161.17" height="14.00" rx="1.5"/>
-  <text class="p0" x="470.00" y="346.00" text-anchor="end">71.70</text>
+  <rect class="p0" x="173.00" y="334.00" width="159.21" height="14.00" rx="1.5"/>
+  <text class="p0" x="470.00" y="346.00" text-anchor="end">71.89</text>
   <rect class="p1" x="173.00" y="356.00" width="217.00" height="14.00" rx="1.5"/>
-  <text class="p1" x="470.00" y="368.00" text-anchor="end">96.54</text>
+  <text class="p1" x="470.00" y="368.00" text-anchor="end">97.99</text>
   <text class="strong" x="523.00" y="155.00" text-anchor="start">Fixed gates</text>
   <rect class="p0" x="523.00" y="172.00" width="127.75" height="18.00" rx="1.5"/>
   <text class="p0" x="795.00" y="187.00" text-anchor="end">0.172</text>

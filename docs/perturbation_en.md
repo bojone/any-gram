@@ -6,7 +6,7 @@ To assess the cost of removing `ab` from a vocabulary, try splitting it into two
 
 A **replacement perturbation** measures how one rule changes prediction cost on the training corpus. `delta_bits()` reports the change in bits and `delta_bpb()` the change in bits per byte. Both use **after minus before: negative values mean savings**.
 
-An edit changes the tokens to predict at a match. It can also change the history for later predictions. Changes in global counts can even affect documents with no matches. The unbounded-order fast path scores the original corpus once for the whole batch, recomputes costs near matches, and estimates the remaining effects. To check the estimates, apply each rule separately, refit the model, and rescore the edited corpus.
+An edit changes the tokens to predict at a match. It can also change the history for later predictions. Changes in global counts can even affect documents with no matches. At orders two and above, rules can share a scoring pass over the original corpus. The fast path recomputes costs near matches and estimates the remaining effects. To check the estimates, apply each rule separately, refit the model, and rescore the edited corpus.
 
 | Topic | Sections |
 | :--- | :--- |
@@ -43,10 +43,10 @@ A nonempty corpus requires $`B\gt0`$. An empty corpus permits $`B=0`$ and gives 
 
 In the hierarchical gated model, an edit can change counts and within-document histories. A fresh `fit()` can also change the gate parameters. The evaluation modes serve two purposes:
 
-- **Screening (`exact=False`, default).** Compute or estimate the bit delta $`\widehat\Delta`$ using the original gate table. The order, scoring options, and candidate rules determine the path. Some cases go directly to per-rule refitting (§1.4).
-- **Verification (`exact=True`).** For each effective rule, edit a separate corpus copy, rebuild the index, and recalibrate the gates from scratch (`fit_joint`) to obtain $`\Delta_{\mathrm{refit}}`$. The reference is the one-pass stationary calibration used by `fit()`. Rescoring an independent copy after `replace()` gives the same reference.
+- **Screening (`exact=False`, default).** At every finite order, compute or estimate the bit delta $`\widehat\Delta`$ with the original gate table, even if the edit grows the vocabulary. At unbounded order, use the original gates to estimate deltas for eligible batches and refit each rule otherwise (§1.4).
+- **Verification (`exact=True`).** Use the per-rule refit delta $`\Delta_{\mathrm{refit}}`$ as the reference. For each effective rule, edit a separate corpus copy and recalibrate the gates from scratch (`fit_joint`) with the same one-pass stationary calibration as `fit()`. Rescoring an independent copy after `replace()` gives the same reference.
 
-**Shared special case: order one without the document-prefix cache.** Predictions depend only on counts, lengths, and vocabulary size. Both modes use the exact count formula (§4.1).
+**Why do the two modes agree at order one without caching?** Every position uses the smoothed empirical distribution of its training fold. Only counts, lengths, and vocabulary size enter this distribution, so recalibration leaves it unchanged. Both deltas equal the count formula in §4.1. With caching enabled, a full recount at the original gates and a refit can give different results.
 
 `train_bits()` and both perturbation methods default to `loo=1`; `bits(docs)` defaults to `loo=-1`. Each model scores its own training corpus, so any threshold in `[0, 1]` gives **leave-one-document-out (LOO)** scoring. Exclude one copy of the current document from global counts while keeping its observed prefix available. Negative values use full training counts. For comparisons, match the scoring options and explicitly set each vocabulary size, including vacated IDs.
 
@@ -80,27 +80,24 @@ Together the documents save about 25.405788 bits. The unedited second document a
 
 ### 1.4 Evaluation paths for rule batches
 
-`Batch` deduplicates rules by the full pair $`(u,v)`$. Identity rules and rules with no matches return zero. Duplicate rules share one result. Let $`K`$ count the distinct effective rules that remain. The unbounded-order fast path requires $`1\le p,q\le 256`$ for every effective rule and uses two branches:
+`Batch` deduplicates rules by the full pair $`(u,v)`$. Identity rules and rules with no matches return zero. Duplicate rules share one result. Let $`K`$ count the distinct effective rules that remain. At orders two and above, the fast path handles rules with $`1\le p,q\le256`$ in two branches:
 
 - **Ordinary split:** $`p=1, q\ge 2`$, all destination IDs are in the original vocabulary, and the destination excludes the source token.
 - **General replacement:** all other rules, including merges, equal-length edits, many-to-many replacements, splits introducing new IDs, and self-containing expansions of one token (the destination includes the source).
 
-Both branches can run in one batch. At unbounded order and at order one with caching, fast-path eligibility is a **batch** decision. At finite orders of two or more, the check for new IDs is **per rule**.
+Both branches can run in one batch. All finite orders support both `loo < 0` and `loo >= 0`. Let $`M`$ denote the stream length including separators and $`K_f`$ the number of effective rules that pass the length, count, and edit budget checks.
 
 | Query | Path for `exact=False` |
 | :--- | :--- |
-| `order=1, cache=False` | `Unigram` computes the exact closed-form count delta for any rule, including merges and new IDs. |
-| `order=1, cache=True` | On a nonempty corpus, estimate the delta with the separate 11-gate unigram cache (`dispatch_unigram_cache_gains`) if every effective rule has $`p=1, 2\le q\le 256`$ and all destination IDs are below $`V`$. The destination may contain the source. |
-| `order=2` | For in-vocabulary rules and a stream of length $`\le 2^{25}`$ including separators, `BigramDeltaEngine` shares the original bigram statistics to compute exact fixed-gate deltas without building a suffix array. Longer streams use the index rebuild in the next row. |
-| Finite `order >= 3` | For each in-vocabulary rule, rewrite the corpus, rebuild the index with `build_index`, and rescore in full with the original gates. |
-| `order='inf'` | Requires `loo >= 0` or `cache=True`, plus the length and capacity conditions below. `PerturbTurboEngine<IdxT>` shares the original scoring pass, replays local edits, and estimates global effects. Ordinary splits flagged in §4.4 receive a separate index rebuild and full rescore with the original gates. |
-| Other cases | Rewrite and recalibrate per rule (`fit_joint`). This includes new IDs at finite `order >= 2` and batches ineligible for the unigram-cache or unbounded-order fast path. |
+| `order=1` | Score each rule in full. The base uses the smoothed empirical distribution (§4.1). With caching enabled, recount each edited corpus in full using the original 11 unigram cache gates (§5.4). |
+| Finite `order >= 2` | If $`K_f\lt2`$ or $`K_f M\le 2^{14}`$, recount each rule in full. Otherwise eligible rules can share a scan to estimate deltas and the others receive individual recounts. |
+| `order='inf'` | If `loo >= 0` or `cache=True` and the entire batch meets the length and capacity limits, share the original scoring pass, replay local edits and estimate global effects. Otherwise rewrite and recalibrate separately for each rule (`fit_joint`). |
 
-All finite orders support both `loo < 0` and `loo >= 0`. With `exact=True`, all cases except uncached unigrams use per-rule refitting.
+**Full recount and recalibration.** For a full recount, `build_index` builds a lightweight index for each edited corpus and `em_tree_train_bits` scores it in full at the original gates. Rules flagged during estimation also receive this check (§4.4). `exact=True` refits each edited corpus. At order one without caching, only the smoothed empirical distribution affects the result.
 
-**Limits of the unbounded-order fast path.** The corpus must contain at least one token, and the stream including separators must contain at least four symbols. `can_run_turbo` checks the document count, maximum document length, index ranges, batch dimensions, and local count limits. Each token frequency must be below $`2^{30}`$ for a 32-bit index or $`2^{31}`$ for a 64-bit index. Exceeding a fast-path limit sends the batch to per-rule refitting.
+**Limits of the shared scan.** The corpus must contain at least one token, and the stream including separators must contain at least four symbols. `can_run_turbo` checks the document count, maximum document length, index ranges, batch dimensions, and local count limits. Each token frequency must be below $`2^{30}`$ for a 32-bit index or $`2^{31}`$ for a 64-bit index. If the corpus or batch exceeds these limits, recount at fixed gates for finite orders and refit for unbounded order.
 
-The shared work is a **scoring pass over the original corpus**. A source that can overlap itself and occurs more than once also requires counting non-overlapping matches by document during preparation (§4.2). Cache replay accounts for the edited prefix: even a one-token document has a history once the first piece of a split has been read.
+**Which rules share a scan?** General replacements at finite order require collecting count changes near matches (§4.2). To bound temporary storage, the engine can divide candidates into blocks based on the estimated cost of these records. Rules in each block share one scoring pass over the original corpus. The table uses the eligible count $`K_f`$ before blocking. For a source that can overlap itself and occurs more than once, preparation also counts non-overlapping matches by document. Cache replay accounts for the edited prefix: even a one-token document has a history once the first piece of a split has been read.
 
 **Mixed batch.** `split` is an ordinary split. `self_split` contains the source on the right and takes the general branch. Compare the result for `split` alone and in a mixed batch:
 
@@ -163,7 +160,7 @@ Inserting $`I`$ splits $`C_i-H_i`$ into a unigram change $`I_i-H_i`$ and an uppe
 
 ### 2.2 Fixed-parameter and refitted references
 
-- **Fixed gates:** $`\Delta_{\mathrm{fix}}=\sum_i(C_i-A_i)`$. Recount and fully rescore the edited corpus with all 408 gate parameters fixed. Then $`\Delta_{\mathrm{fix}}=\Delta_{\mathrm{left}}+\Delta_{\mathrm{right}}`$, where $`\Delta_{\mathrm{right}}=\Delta_{\mathrm{history}}+\Delta_{\mathrm{counts}}`$. For in-vocabulary rules, `exact=False` at finite `order >= 2` gives this reference.
+- **Fixed gates:** $`\Delta_{\mathrm{fix}}=\sum_i(C_i-A_i)`$. Recount and fully rescore the edited corpus with all 408 gate parameters fixed. Then $`\Delta_{\mathrm{fix}}=\Delta_{\mathrm{left}}+\Delta_{\mathrm{right}}`$, where $`\Delta_{\mathrm{right}}=\Delta_{\mathrm{history}}+\Delta_{\mathrm{counts}}`$. At any finite order, pass one rule per call with `exact=False` to obtain this reference.
 - **Per-rule refit:** $`\Delta_{\mathrm{refit}}=\sum_i(F_i-A_i)`$. Recalibrate the gates on the edited corpus before scoring. `exact=True` gives this reference (§1.2). It differs from the fixed-gate reference by $`\Delta_{\mathrm{param}}`$.
 
 For new IDs, use just $`A,C,F`$: the original vocabulary for $`A`$ and the enlarged vocabulary for $`C,F`$. This assigns vocabulary growth to the fixed-gate term without asking the original model to score new IDs. In both cases, define error as **reference minus estimate**:
@@ -193,6 +190,18 @@ P'-P=(A'-A)+(\Gamma'-\Gamma)x+\Gamma'(x'-x).
 $$
 
 With the upper segment fixed, multiply the change from below by $`\Gamma`$. When the upper segment also changes, the last term uses the new weight $`\Gamma'`$ and includes the interaction. If $`x`$ increases by 0.1 and $`\Gamma`$ rises from 0.2 to 0.3, the last term contributes 0.03, including 0.01 from the interaction.
+
+**Continuation state and top-layer readout.** The base model uses the smoothed empirical distribution at document starts and at every position at order one (§4.1). For orders two and above, consider predicting $`y`$ after a prefix of length $`t\ge1`$. At depth $`j`$, write the affine map as $`F_j^\ast`$ for continuation counts and $`F_j^c`$ for raw frequencies. An empty row gives the identity map. Starting with $`Q_0=P_{\mathrm{cont}}(y)`$, compute $`Q_j=F_j^\ast(Q_{j-1})`$ from short to long suffixes. For finite order $`n\ge2`$ the maximum depth is $`d_{\max}=n-1`$, giving
+
+$$
+P^{(n)}(y)=\begin{cases}
+Q_t,& t\lt d_{\max},\\
+F_{d_{\max}}^c(Q_{d_{\max}-1}),& t\ge d_{\max},
+\end{cases}
+\qquad P^{(\infty)}(y)=Q_t.
+$$
+
+At order two, $`d_{\max}=1`$ and the result is $`F_1^c(Q_0)`$. At order six a four-token prefix yields $`Q_4`$. Prepend one token and the output becomes $`F_5^c(Q_4)`$. At order seven this same five-token prefix yields $`Q_5`$. For an edit, align the continuation layers first and select the top layer by the **edited depth**. This decomposition is exact. The approximations concern edited statistics and the loss outside the replay window.
 
 **Two backoff masses.** `Prediction` stores the base model probability `p` and the calibrated `backoff` (the product of the row weights $`\gamma`$). With caching, `b_ref` supplies a reference backoff mass for gate selection. Let $`Z`$ be the row total and $`b_0,b_1,b_2`$ the numbers of successors with counts one, two, and at least three. In the product for $`b_{\mathrm{ref}}`$, an empty row contributes 1, each order in an implicit uniform span contributes $`1/2`$, and a nonempty explicit row contributes $`(b_0+2b_1+3b_2)/(2Z)\le 1/2`$.
 
@@ -276,22 +285,34 @@ $$
 
 The denominator term depends on lengths and vocabulary sizes. Only tokens with $`\nu_x\ne0`$ contribute to the numerator term. Moving a boundary can therefore change unigram cost even at fixed length. Permuting the same tokens leaves all $`\nu_x`$ equal to zero, so uncached unigram cost stays the same.
 
-- **`loo < 0`:** All documents share one distribution. Summing over documents gives the delta directly from `total_tokens`, `root_occ`, and the number of non-overlapping matches. A single-token split needs only frequency lookups. A multi-token source without a nonempty proper prefix that is also a suffix cannot overlap itself, so its indexed occurrence count suffices too. For potentially overlapping sources with multiple occurrences, count matches left to right within each document. For example, `[0, 0]` occurs twice in `[0, 0, 0]`, but only one replacement fits.
-- **`loo >= 0`:** Each document has its own training fold. Build histograms of document lengths and per-document frequencies of each token. For a single-token source, apply the global count changes to the histograms, then correct for documents containing both source and destination tokens. For a multi-token source, its least frequent token in the corpus triggers a check. Verify multiplicities within the document, then count non-overlapping matches left to right. Batches of at most 1,024 multi-token rules bound temporary storage.
+With `loo < 0`, all documents use the empirical distribution of the full corpus. With `loo >= 0`, each document is excluded from its own training fold. If the current document contains all the matches, for instance, its fold has none. Both settings count only non-overlapping matches. For example, `[0, 0]` occurs twice in `[0, 0, 0]`, but only one replacement fits.
 
-**Empty folds and the probability floor.** In an empty training fold both distributions are uniform. The document delta is $`(n+sm)\log_2 V'-n\log_2 V`$, or $`sm\log_2 V`$ at fixed vocabulary size. In general, the uncached unigram probability is at least $`\varepsilon/(N+\varepsilon V)`$, well above $`10^{-300}`$ for supported corpus and vocabulary sizes. Per-token clipping thus leaves the count formula valid for both `exact` settings.
+**Empty folds and the probability floor.** With an empty training fold, the base distribution is uniform at every order. With caching off, the document delta is $`(n+sm)\log_2 V'-n\log_2 V`$, or $`sm\log_2 V`$ at fixed vocabulary size. With caching on, the observed document prefix can still affect predictions. In general, the uncached unigram probability is at least $`\varepsilon/(N+\varepsilon V)`$, well above $`10^{-300}`$ for supported corpus and vocabulary sizes. Per-token clipping thus leaves the count formula valid for both `exact` settings.
 
 ### 4.2 Left side: local replay of a matched block
 
-Now consider the unbounded-order fast path, where token order also matters. Let $`u\to v`$ match at position $`e`$ with original history $`h`$. Starting from the original state there, predict the destination in sequence and subtract the original block cost. Indices start at zero, so $`v_{\lt j}`$ denotes the first $`j`$ destination tokens. The tilde marks a prediction reconstructed approximately from the original state and the rule:
+At orders two and above, token order also matters. Let $`u\to v`$ match at position $`e`$ with original history $`h`$. Starting from the original state there, predict the destination in sequence and subtract the original block cost. Indices start at zero, so $`v_{\lt j}`$ denotes the first $`j`$ destination tokens. The tilde marks a prediction reconstructed approximately from the original state and the rule:
 
 $$
 \widehat\Delta_{\mathrm{left}}(e)=\sum_{j=0}^{q-1}\ell\bigl(\widetilde P(v_j\mid h\cdot v_{\lt j})\bigr)-\sum_{j=0}^{p-1}\ell\bigl(P(u_j\mid h\cdot u_{\lt j})\bigr).
 $$
 
-**General replacements.** `gen_score_match` predicts the whole destination at the start of a match. `GenDoc` accumulates the original block cost as the scan advances. The first token at a document start uses the empirical distribution in §4.1. Later steps estimate surviving and incoming edges along the continuation chain. The scan selects non-overlapping matches exactly, from left to right. Local replay makes two approximations to training-fold statistics:
+**Raw frequency rows at finite order.** When an ordinary split reaches depth $`d_{\max}`$, `raw_after` searches the original index for strings that can produce the edited context. A context may start or end inside an expansion. A partial start requires distinguishing offsets; a partial end fixes the next token directly. At a block boundary the successors come from the original frequency row. Sum the frequencies of each successor in the training fold before choosing its discount bin.
 
-- **Fold match count.** For a source that can overlap itself, let $`O`$ and $`m_r`$ be its raw and non-overlapping counts in the corpus, and $`o`$ its raw count in the fold. The fold has no matches if $`o=0`$. For $`o\gt0`$, `gen_fold` estimates the count as $`\max(1,\mathrm{round}(o m_r/O))`$. In four all-zero documents of lengths `3, 2, 2, 2`, the source `[0, 0]` has $`O=5,m_r=4`$. Excluding the first document gives $`o=3`$. The estimate is 2; the true count is 3.
+For example, consider `w → a b` with a one-token top context. A `b` can come from an original `b` or the end of an expanded `w`. In either case an original successor `w` becomes `a`. Each expansion also gives context `a` one more successor `b`.
+
+**General replacements.** A contraction may expose earlier history. At finite order `GenEdits` collects disappearing and newly formed fragments near matches as negative and positive events. `gen_local_score` looks them up by the edited suffix, excluding the current document under LOO. The top layer uses frequency changes. For a small edit footprint, lower layers can also check support predecessor by predecessor. In one training fold let $`c_x=c(xhy)`$ be the original count and $`\delta_x`$ its net change. The two changes are
+
+$$
+\Delta c(hy)=\sum_x\delta_x,\qquad
+\Delta c^\ast(hy)=\sum_x\bigl(\mathbf1[c_x+\delta_x\gt0]-\mathbf1[c_x\gt0]\bigr).
+$$
+
+Here $`x`$ includes the document-start marker. If $`c_x=3`$ and $`\delta_x=-2`$, the raw count falls by two while the predecessor still contributes one vote. Combine all changes for a predecessor before deciding whether its vote survives.
+
+**Estimating the continuation chain.** At unbounded order and for finite-order rules with large edit footprints, `gen_score_match` predicts the destination at the match start. `GenDoc` accumulates the original cost as the scan advances. The first token at a document start uses the empirical distribution in §4.1. Matches are selected exactly from left to right without overlap. Two points matter when estimating continuation statistics for a training fold:
+
+- **Fold match count.** For a source that can overlap itself, let $`O`$ and $`m_r`$ be its raw and non-overlapping counts in the corpus, and $`o`$ its raw count in the fold. The fold has no matches if $`o=0`$. For $`o\gt0`$, `gen_fold` estimates the count as $`\max(1,\mathrm{round}(o m_r/O))`$. In four all-zero documents of lengths `3, 2, 2, 2`, the source `[0, 0]` has $`O=5,m_r=4`$. Excluding the first document gives $`o=3`$. The estimate is 2; the true count is 3. The finite-order event table also records actual match positions and can subtract the exact non-overlapping count for the excluded document.
 - **Continuation total.** Let $`T_d`$ count distinct bigrams, including document-start edges, in the fold used to predict document $`d`$. Except for the self-containing expansions below, a fold with matches uses the corpus-wide estimate `dT_est` to update the total to $`\max(1,T_d+\texttt{dT\_est})`$. With no matches, retain $`T_d`$ and use a uniform unigram base if $`T_d=0`$. Global aggregation in §4.4 separately tallies the observed boundary changes.
 
 **Internal support.** Let $`a,b`$ be the multiplicities of a bigram $`(x,y)`$ inside the source and destination, and $`C`$ its original corpus frequency. Internal changes alone give $`C+m_r(b-a)`$. A rise from zero adds one to the continuation total; a fall to zero subtracts one. Boundary changes can also affect the same bigram.
@@ -357,13 +378,15 @@ For example, after `a a b → a a` and one `a` on the right, take $`j=1`$ so $`H
 
 For each successor, a fixed predecessor contributes just one vote. Remove it only if its last supporting occurrence disappears and no incoming occurrence restores it. At the block start the predecessor can vary. Exclude the fixed predecessors already counted before estimating the intersection of the remaining sets. For large rows, combine the unenumerated part by count category.
 
-**Depth alignment for ordinary splits.** With $`p=1,q=k`$, shift the contexts containing the source and insert the bridge layers in between. For two- and three-piece splits at $`t=0`$, `try_t0_merge` can also merge the source and full destination rows at depth $`k`$ when both statistics are available. It corrects the discount categories using the full-corpus intersection.
+**Depth alignment for ordinary splits.** With $`p=1,q=k`$, shift the contexts containing the source and insert the bridge layers in between. For two- and three-piece splits at $`t=0`$, `try_t0_merge` can merge the source and full destination rows at depth $`k`$ if this is a continuation layer and both sets of statistics are available. It corrects the discount categories using the full-corpus intersection.
 
 | Depth | Local computation |
 | :--- | :--- |
 | Lower segment $`0,\ldots,t`$ | These contexts exclude the source. Reuse the probability in `StepOutT::tail[t]` and, when caching, the reference backoff mass `b_ref`. |
 | Bridge $`t+j`$, $`1\le j\le s`$ | Add the successor support row $`B`$ of $`wR_t`$ to the original row $`A`$ for $`a_{k-j}\cdots a_{k-1}R_t`$. The incoming row contributes one vote per surviving successor and updates this layer's `b_ref` factor. |
 | Upper segment $`l+s`$, $`l\ge t+1`$ | Contexts containing $`w`$ gain $`s`$ tokens. Reuse the original row statistics and `b_ref` with discounts indexed by the shifted order $`l+s+1`$. |
+
+At finite order, keep only continuation layers whose **shifted depth is less than $`d_{\max}`$**. At depth $`d_{\max}`$ read out the edited raw frequency row. For example, at order six, `w → a b` lengthens `u v w r` at depth four to `u v a b r` at depth five. The old continuation votes cannot serve as the new top counts. Even when depth five lies inside a compressed index interval, its raw counts and loss contribution must be handled separately.
 
 **Discounts for merged rows.** A bridge approximates the edited row by $`A+B`$. Given these two rows, select a discount function $`D`$ by the **combined row total** and the order, taking $`D(0)=0`$. Use that same function to compute $`S(X)=\sum_y D(X_y)`$ for every row $`X`$. A shared successor contributes two discounts before the merge and one afterward, so
 
@@ -403,11 +426,7 @@ Global count changes can affect even a document with no matches (§1.3). Convers
 
 **Recovering row inputs.** `CaptureBuf` records the suffix chain from longest to shortest context. Starting at the continuation unigram, `AdjointWriter::replay` traverses these records in reverse, applying $`x_{\mathrm{out}}=a+gx_{\mathrm{in}}`$ to recover the inputs and compute the two shares in §3.3. Sparse mode pools sensitivities only for relevant rows and edges, retaining the intermediate transformations needed to recover their inputs.
 
-**Count changes for general replacements.** The continuation count of a sequence $`\sigma`$ is its number of distinct predecessors. Let $`C`$ denote the original frequency and $`\Delta C`$ its change. The same $`x\sigma`$ can disappear in one place and appear in another. Sum all changes before checking whether its count crosses zero:
-
-$$
-\Delta c^\ast(\sigma)=\sum_x\bigl(\mathbf 1[C(x\sigma)+\Delta C(x\sigma)\gt0]-\mathbf 1[C(x\sigma)\gt0]\bigr).
-$$
+**Count changes for general replacements.** Apply the support-change identity from §4.2 to each sequence $`\sigma`$ that can affect a global row. Aggregate removals and additions for the same predecessor before testing for a zero crossing.
 
 Bigrams determine the continuation unigram. Trigrams and four-token sequences determine continuation rows at depths 1 and 2. For internal transitions, traverse the source and destination once each and weight by the total non-overlapping matches. For cross-boundary transitions, retain up to three adjacent units on each side. Neighboring matches supply source tokens before editing and destination tokens afterward.
 
@@ -516,9 +535,9 @@ $$
 
 With a valid bound and exact sums, a violation establishes overlap. Passing the check still allows overlap. The engine tests this one-way condition using floating-point moments.
 
-If either check fires or the estimate for an ordinary split is nonfinite, the engine rebuilds that candidate's index and rescores at the original gates, yielding $`\Delta_{\mathrm{fix}}`$. Flagged candidates share a baseline score for the original corpus. Each requires one extra index build and rescore of the edited corpus. Recalibration can still reverse the sign through $`\Delta_{\mathrm{refit}}-\Delta_{\mathrm{fix}}`$ (§8).
+Either overlap check triggers a full recount of that split at fixed gates. A nonfinite estimate also triggers a recount, as does an LOO estimate that relies on an extreme sensitivity for a source token found in just one document. Only affected rules are recounted. At finite order the engine also recounts individual rules when the reverse search for a split or the event table for a general replacement exceeds its work or space allowance. All recounts share the original corpus score. Recalibration can still reverse the sign through $`\Delta_{\mathrm{refit}}-\Delta_{\mathrm{fix}}`$ (§8).
 
-**Sparse storage.** Recall the effective rule count $`K`$ from §1.4. With at least 4,096 explicit states (`n_states`) and $`24K\lt V`$, the unbounded-order fast path marks the rows and edges it needs and allocates double-precision buffers for the selected rows and edges with at least three occurrences. Otherwise it uses dense storage. Values retained by position for two-occurrence and leaf edges use a separate 16-bit floating-point encoding.
+**Sparse storage.** Let the effective rule count for this scan be $`K`$. With at least 4,096 explicit states (`n_states`) and $`24K\lt V`$, the higher-order fast path marks the rows and edges it needs and allocates double-precision buffers for the selected rows and edges with at least three occurrences. Otherwise it uses dense storage. Each nonnegative sensitivity for a two-occurrence or leaf edge occupies 16 bits. The usual encoding is BF16. Above its largest finite value, the sign bit is set and the remaining 15 bits store the nearest integer to $`32\log_2\alpha`$. This keeps the slot size fixed even for large sensitivities at very small probabilities, with a log rounding error of at most $`1/64`$ bit in the tail.
 
 **High-frequency slots and floating-point accumulation.** Unigram statistics accumulate in double precision. In dense mode, low-frequency rows and edges with at least three occurrences use compact single-precision structures. In-band tags redirect high-frequency slots to double-precision hot tables to reduce rounding error in long sums:
 
@@ -533,11 +552,13 @@ Before scanning, `prepare_candidates` selects separate row and edge frequency th
 
 ## 5. Prefix-cache perturbation
 
-LOO removes the current document from global counts, while the document-prefix cache can still use tokens already read in that document. An edit can change both the contexts and followers seen by the **suffix tier** and the prefix length, type count, and token frequencies seen by the **frequency tier**. Local replay estimates most suffix effects. Frequency changes can persist to the document end, making prefix sums useful. With caching enabled, the unbounded-order fast path uses 313 higher-order cache gates. The separate order-one cache has just 11 frequency-tier gates (§5.4).
+LOO removes the current document from global counts, while the document-prefix cache can still use tokens already read in that document. An edit can change both the contexts and followers seen by the **suffix tier** and the prefix length, type count, and token frequencies seen by the **frequency tier**. At order one, the cache uses 11 frequency-tier gates and scores every token against its edited prefix (§5.4). At higher orders the cache uses 313 gates. In a shared scan, local replay estimates most suffix effects. Frequency changes can persist to the document end, making prefix sums useful.
 
 ### 5.1 Cache queries on the original sequence
 
 The first token uses the empirical distribution directly. At later positions, `cache_query_only` queries the original prefix for the final probability $`P`$ and records frequency-tier retention `k_0`, cumulative suffix retention `K_eff`, and the matched path `QueryPath`. The first two enter the adjoint in §3.3. Each rule can replay the path. All candidates see the same prefix. Only after processing the position does the cache receive the observed token, provided another token follows.
+
+At finite order only suffixes at depths $`1,\ldots,d_{\max}`$ enter the prediction. Frequencies still cover the entire observed prefix. Replay applies the cutoff to the edited depths and keeps the original match path for updates and lookups. For example, a merge that shortens a context from depth $`d_{\max}+1`$ to $`d_{\max}`$ brings that layer into the new prediction.
 
 ### 5.2 Prefix statistics within the split block
 
@@ -553,9 +574,9 @@ $$
 
 For example, take `w → a a b` with the original prefix `[w, x]`. When predicting the second `a` of the next split, the edited prefix is `[a, a, b, x, a]`. It contains five tokens of three types, including three copies of `a`. The last `a` comes from $`m_x^{(j)}`$, which counts only the pieces already read in this block.
 
-Ordinary splits and the order-one cache share `SplitPiece`. For each destination position, the engine precomputes the corresponding token's total multiplicity and number of earlier occurrences once per rule. Each match reuses these values. When the destination contains the source, the order-one cache uses total multiplicity for expanded blocks and net multiplicity to update training-fold counts.
+For ordinary splits, the engine precomputes each piece's total multiplicity in the destination and its number of earlier occurrences at each position. Each match reuses these values.
 
-**From frequencies to suffixes.** Both unbounded-order branches use `cache_replace_step`. It calls `cache_uni_step` with updated prefix statistics and the new $`b_{\mathrm{ref}}`$ bin, then approximates suffix replay on **the original prefix's Patricia trie**. Each nonempty intersection of a matched segment with an octave interval `[1,1], [2,2], [3,4], [5,8], …` triggers one update. Depths from 9 onward share a parameter bin but still update separately by interval.
+**From frequencies to suffixes.** Both higher-order branches use `cache_replace_step`. It calls `cache_uni_step` with updated prefix statistics and the new $`b_{\mathrm{ref}}`$ bin, then approximates suffix replay on **the original prefix's Patricia trie**. Each nonempty intersection of a matched segment with an octave interval `[1,1], [2,2], [3,4], [5,8], …` triggers one update. Depths from 9 onward share a parameter bin but still update separately by interval.
 
 For a cache row, let $`Z`$ be the total number of followers, $`U`$ the number of distinct followers, $`c`$ the count of target $`y`$, and $`y_{\mathrm{last}}`$ the latest follower. Skip empty rows. If $`U=1`$, set $`q_{\mathrm{loc}}=\mathbf 1[c\gt0]`$. If $`U\gt1`$, the recency gate $`\psi_{\mathrm{rec}}`$ blends the latest observation and the empirical frequency. Each step retains a fraction $`\pi_{\mathrm{suf}}`$ of its input:
 
@@ -637,7 +658,9 @@ p_{\mathrm{uni}} &= \pi_0 p_{\mathrm{glob}} + (1 - \pi_0)\bigl[\phi_0 q_{0,\math
 \end{aligned}
 $$
 
-If $`Z_0=U_0`$, the prefix contains no repeats. Skip the excess term and use $`p_{\mathrm{uni}}=\pi_0 p_{\mathrm{glob}}+(1-\pi_0)q_{0,\mathrm{unif}}`$. `u0_bin_of(Z_0, U_0)` selects the frequency bin. Look up $`\phi_0`$ only when there is excess mass. At higher orders $`\pi_0`$ also depends on the four-way coarse bin of $`b_{\mathrm{ref}}`$. At `order=1, cache=True`, the model uses a separate 11-gate table with $`R_{\mathrm{suf}}=0`$ and $`K_{\mathrm{suf}}=1`$.
+If $`Z_0=U_0`$, the prefix contains no repeats. Skip the excess term and use $`p_{\mathrm{uni}}=\pi_0 p_{\mathrm{glob}}+(1-\pi_0)q_{0,\mathrm{unif}}`$. `u0_bin_of(Z_0, U_0)` selects the frequency bin. Look up $`\phi_0`$ only when there is excess mass. At higher orders $`\pi_0`$ also depends on the four-way coarse bin of $`b_{\mathrm{ref}}`$.
+
+**Full recount with the unigram cache.** At `order=1, cache=True`, $`R_{\mathrm{suf}}=0`$ and $`K_{\mathrm{suf}}=1`$. The engine takes $`p_{\mathrm{glob}}`$ from the empirical distribution in §4.1. Each edited document starts with an empty prefix, and counts update after each prediction. With `exact=False`, the original 11 unigram cache gates stay fixed. The interval sums below apply to shared scans at orders two and above.
 
 **Exact partial derivatives within a branch.** Fix the base model input, target count, gate bins, and suffix map. Treat $`Z_0,U_0`$ as continuous variables in the formula for the active branch:
 
@@ -689,11 +712,9 @@ Adding the correction to the linear term gives the exact frequency-tier loss dif
 
 **Self-containing expansions.** When a single source token also occurs in the destination, the right window replays the frequency and suffix tiers jointly. Existing occurrences of added tokens outside the window can also affect the score. For example, `a → a b` changes the history of successors to `b`, so a later `b x` in the original text can change the prediction of `x`. The engine looks up affected rules by the previous and current tokens, replaying a rule just once if both match. Each replay subtracts the linear contribution already included in the interval sum. Outside the window, the cache receives the original base model prediction.
 
-**Independent order-one cache.** The `order=1, cache=True` split path updates both the empirical unigram and prefix counts at piece hits. Only with `loo >= 0` and a nonempty training fold does it apply fold corrections to documents containing the source. Under the same conditions it also corrects unmatched documents containing at least 1/32 of all training tokens (at most 32 documents). Other unmatched documents use a global approximation to denominator changes.
-
 ### 5.5 Discrete bins and the prediction probability floor
 
-The reference mass $`b_{\mathrm{ref}}`$ only selects a bin ([Algorithm §6.1](algorithm_en.md#61-hierarchical-gated-cache-structure-324-parameters)). Underflow to zero still selects the last bin. After the first token, the unbounded-order fast path treats the two derivatives separately:
+The reference mass $`b_{\mathrm{ref}}`$ only selects a bin ([Algorithm §6.1](algorithm_en.md#61-hierarchical-gated-cache-structure-324-parameters)). Underflow to zero still selects the last bin. After the first token, the higher-order fast path treats the two derivatives separately:
 
 - **Cache frequency tier:** `cache_query_only` computes $`(g_i,u_i)`$ only when the final probability satisfies $`10^{-300}\lt P\lt1`$.
 - **Global backoff chain:** `AdjointWriter::record` requires $`P\gt10^{-300}`$. With caching, it also requires $`p_{\mathrm{glob}}\gt10^{-300}`$ and a positive weight propagated to the global model. For vocabulary size $`V\gt1`$, smoothing and positive retention factors keep the mathematical probability strictly below one. A long chain can round it to one; the global adjoint is retained in this case. For $`V=1`$ and $`P\ge1`$, skip the ordinary adjoint and handle the uniform component of vocabulary growth separately.
@@ -704,10 +725,11 @@ See [Algorithm §2.5](algorithm_en.md#25-from-token-gradients-to-a-single-projec
 
 ### 6.1 Update order for the prefix cache
 
-The pseudocode follows the dependencies in the unbounded-order fast path. Rules share the original prefix and track their changes separately. Insert the observed token only after every candidate has made its prediction at that position. Inserting it earlier would reveal the answer to later candidates.
+The pseudocode follows the shared scan at orders two and above. When candidates are divided into blocks, each block scans the original corpus and results are combined in input order. Rules within a block share the original prefix and track their changes separately. Insert the observed token only after every candidate has made its prediction at that position. Inserting it earlier would reveal the answer to later candidates.
 
 ```text
 Prepare the matching index, group general rules by source and allocate sensitivity buffers
+For finite-order general rules, collect matches and index changes by original and edited suffix
 For each document:
     Build ExclTable if needed; for general rules with LOO, count positions retaining all predecessors
     Reset the prefix cache, match histories and candidate windows
@@ -726,8 +748,8 @@ For each document:
 Combine worker statistics; share document-start denominator terms by length change and new vocabulary size
 For each effective rule:
     Aggregate count changes and use local coverage to estimate global effects on unigrams, rows and edges
-    Combine local and global terms; flag splits requiring full scoring
-Rebuild the index for each flagged split and rescore at the original gates
+    Combine local and global terms; flag rules requiring full scoring
+Recount each flagged rule and score it in full at the original gates
 Return after minus before in input order
 ```
 
@@ -738,8 +760,9 @@ The Python entry point in [`core.py`](../any_gram/core.py) validates and packs r
 | Computation | Source section | Main symbols |
 | :--- | :--- | :--- |
 | Deduplication, dispatch, and recalibration | `[5]`, `[6.9]`, `[7]` | `Batch`, `delta_bits`, `fit_joint`, `solve_joint` |
-| Unigram counts and 11-gate unigram cache | `[6.1]`, `[6.9]` | `Unigram`, `dispatch_unigram_cache_gains` |
-| Shared bigram statistics and finite-order rebuilds | `[5]`, `[6.9]`, `[7]` | `BigramDeltaEngine`, `build_index`, `em_tree_train_bits` |
+| Full recount at fixed gates | `[5]`, `[7]` | `build_index`, `em_tree_train_bits` |
+| Budget and blocking for finite-order general replacements | `[6.2]`, `[7]` | `EditBudget`, `Session::delta_bits` |
+| Finite-order top layer and local count changes | `[6.4]`, `[6.7]`, `[6.8]` | `GenEdits`, `raw_row`, `raw_after`, `gen_local_score` |
 | Backoff rows, moment estimates, and FP64 hot tables | `[6.1]` | `Row`, `hessian_log_loss`, `FastWriteCache`, `RowGradD`, `EdgeSlotD` |
 | Exclusion statistics and positions retaining all predecessors | `[5]`, `[6.6]`, `[6.9]` | `ExclTable`, `ExclNode`, `LooCtx::full_folds` |
 | State access and intersection reuse | `[6.3]`, `[6.4]` | `FastStats`, `CandidateIndex`, `BridgeBank`, `BridgeMemo` |
@@ -766,7 +789,7 @@ The following cases isolate individual calculations on small corpora. The [test 
 | Adjacent sources | The first window stops before the next source. The second split now follows the last piece of the first. |
 | First original occurrence of a piece | At positions 3 and 5 of §5.4 the type change updates after scoring the position. |
 | Several rules share one piece | Compute $`\Delta c`$ using each rule's multiplicity and source count separately. |
-| Fixed-gate bigram agreement | At `order=2`, verify `BigramDeltaEngine` against a fixed-gate index rebuild for each `cache` and `loo` setting. |
+| Fixed-gate reference at finite orders | Apply a rule introducing a new ID independently, fit the edited corpus with the new vocabulary size and copy all 408 gates from the original model. Vary `cache` and `loo` at orders one, two and higher finite orders. Compare the change in training totals with the single-rule `exact=False` result. |
 | Proper-prefix contraction | Use `a a b → a a` to check `a a` inside the block and across its boundary. Check predecessor votes separately from prefix occurrence counts. |
 | Several destinations for one source | Keep the last token in one edit and change it in another. Compare individual and batched runs, checking numerator, denominator and zero-count coverage for each edit. |
 | An edge survives removals from one document | Count predecessors after each exclusion. If all survive, add the edge frequency in the excluded document to $`N_{\mathrm{full}}`$. Compare effective counts across thread counts. |
@@ -802,13 +825,13 @@ These quantities all use the training corpus. To compare performance on new text
 
 ## 8. Fast estimates versus per-rule refits
 
-**Separate two errors with three calls.** Start with a batch of in-vocabulary rules and check the unbounded-order fast-path conditions in §1.4. Otherwise the default call may already refit each rule.
+**Separate two errors with three sets of scores.** Hold the LOO and cache settings fixed for the same candidates. Consider an unbounded-order batch meeting the fast-path conditions in §1.4:
 
 1. `fast`: use the default mode at unbounded order for the screening value $`\widehat\Delta`$. For an ordinary split flagged for full scoring in §4.4, this is already the fixed-gate reference.
-2. `fixed`: use finite order $`n\ge2`$ with `exact=False`, choosing $`n`$ **strictly greater than** the maximum document length in the original corpus and every edited corpus. At every prediction, the raw-count top layer at depth $`n-1`$ lies beyond the available prefix. All active nonempty context rows use continuation counts, and the cache reaches the same depths as at unbounded order ([Algorithm §1.3](algorithm_en.md#13-the-unbounded-order-limit)). This gives $`\Delta_{\mathrm{fix}}`$.
+2. `fixed`: **pass one rule per call** at finite order $`n\ge2`$ with `exact=False`, choosing $`n`$ **strictly greater than** the maximum document length in the original corpus and every edited corpus. At every prediction, the raw-count top layer at depth $`n-1`$ lies beyond the available prefix. All active nonempty context rows use continuation counts, and the cache reaches the same depths as at unbounded order ([Algorithm §1.3](algorithm_en.md#13-the-unbounded-order-limit)). This gives $`\Delta_{\mathrm{fix}}`$.
 3. `refit`: use `exact=True` at unbounded order to obtain the per-rule refitted reference $`\Delta_{\mathrm{refit}}`$.
 
-For a rule that introduces new IDs, step 2 recalibrates the gates. Compare steps 1 and 3 directly to measure the combined error for that rule.
+To check a finite-order batch, use the same finite order for all three sets of scores. Still call the second step once per rule. For new IDs, both references compute smoothing with the expanded vocabulary.
 
 ```python
 import numpy as np
@@ -820,7 +843,7 @@ with AnyGram().fit(docs) as lm:
     for cache in (False, True):
         opts = dict(loo=1, cache=cache)
         fast = lm.delta_bits(rules, order='inf', **opts)
-        fixed = lm.delta_bits(rules, order=2**31-1, **opts)
+        fixed = np.array([lm.delta_bits([r], order=2**31-1, **opts)[0] for r in rules])
         refit = lm.delta_bits(rules, order='inf', exact=True, **opts)
         print(cache, 'merge:', fast[-1], fixed[-1], refit[-1])
         print('fixed - fast:', fixed - fast, 'refit - fixed:', refit - fixed)

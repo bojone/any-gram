@@ -78,7 +78,7 @@ order    base  +cache
 | Which training documents count? | `bits()` uses all training documents by default (`loo=-1`). `train_bits()` and `delta_bits()` exclude one copy of the current document by default (`loo=1`). External queries can exclude at most one document by [exact match or unique-span coverage](https://github.com/bojone/any-gram/blob/main/docs/guide_en.md#22-document-level-leave-one-out-scoring). |
 | What can the current document tell us? | `cache=True` uses frequencies in the observed prefix. At orders two and above, it also uses the tokens that followed earlier matches of the current suffixes. The cache updates after each prediction and starts empty in each document. |
 | How likely is the next token? | `ntp()` returns the full vocabulary distribution. `gen()` uses it for greedy decoding or temperature sampling. `bits(..., token_wise=True)` returns the cost of each observed token. |
-| Would a different segmentation save bits? | `delta_bits()` scores each split, merge or boundary shift independently. It returns the cost after the edit minus the cost before it. `delta_bpb()` divides this change by the original byte count. Negative values indicate savings. Check candidates with `exact=True`, then [edit the corpus](https://github.com/bojone/any-gram/blob/main/docs/guide_en.md#4-sequence-replacement-and-corpus-editing) with `replace()`. |
+| Would a different segmentation save bits? | `delta_bits()` scores splits, merges and boundary shifts independently. It returns the cost after each edit minus the cost before it. Negative values indicate savings. `delta_bpb()` divides by the original byte count. At every finite order, `exact=False` keeps the original gates. From order two on, batch results may be estimates. Use `exact=True` to recalibrate and check candidates, then [edit the corpus](https://github.com/bojone/any-gram/blob/main/docs/guide_en.md#4-sequence-replacement-and-corpus-editing) with `replace()`. |
 | How do I reuse a model? | `save(path)` writes the training corpus, index and all gates to one `.agm` file. `AnyGram.load()` opens a read-only memory map. You can switch the cache on or off at query time. |
 
 ## Algorithm
@@ -105,9 +105,9 @@ order    base  +cache
 
 | Training size | Training tokens | `fit()` | Model file | Base BPB ↓ | + Cache BPB ↓ |
 | :--- | ---: | ---: | ---: | ---: | ---: |
-| 96 MB | 31,118,957 | 1.732 s | 312.92 MB | 1.848738 | 1.378904 |
-| 300 MB | 95,054,347 | 5.513 s | 940.49 MB | 1.664553 | 1.276641 |
-| 900 MB | 289,712,857 | 18.505 s | 2,892.13 MB | 1.473325 | 1.165945 |
+| 96 MB | 31,118,957 | 1.715 s | 312.92 MB | 1.848738 | 1.378904 |
+| 300 MB | 95,054,347 | 5.906 s | 940.49 MB | 1.664553 | 1.276641 |
+| 900 MB | 289,712,857 | 19.348 s | 2,892.13 MB | 1.473325 | 1.165945 |
 
 In the 900 MB row, enabling the cache reduces BPB from 1.473325 to 1.165945. To compare **different vocabularies**, see the [BytePiece pruning experiment](https://github.com/bojone/bytepiece/blob/main/docs/benchmarks_en.md#21-higher-order-pruning). Each tokenizer encodes the training and held-out sets separately, with the source text and evaluation settings held fixed.
 

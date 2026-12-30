@@ -307,13 +307,15 @@ grow 2 5 12 1.3613 -> 1.1497
 
 ### 4.2 Candidate screening and verification
 
-Keep `order`, `loo`, `cache`, and the original byte count fixed when comparing candidates. Score each version of the corpus against its own training statistics. For example, with `loo=1`, exclude the original document before the edit and the rewritten document afterward. Rules with no matches or identical sides have a delta of 0.
+Keep `order`, `loo`, `cache`, and the original byte count fixed when comparing candidates. Score each version of the corpus against its own training statistics. For example, with `loo=1`, exclude the original document before the edit and the rewritten document afterward. Rules with no matches or identical sides have a delta of 0. To count effective rules, exclude these two cases and count duplicates only once.
 
-1. **Screen candidates (`exact=False`, the default).** The fast paths reuse the original gates to compute or estimate the effects of changes to the counts and document prefixes. Depending on the query settings and rules, the engine may also rescore each edited corpus in full with the original gates or refit the model for each rule. See [Replacement perturbation §1.4](perturbation_en.md#14-evaluation-paths-for-rule-batches) for the conditions.
+1. **Screen candidates (`exact=False`, the default).** At every finite order, the engine keeps the original gates even when a rule introduces new IDs. From order two on, rules can share a scan of the corpus to estimate their deltas. At unbounded order, the engine checks eligibility for the whole batch and refits each edited corpus if the batch is ineligible. See [Replacement perturbation §1.4](perturbation_en.md#14-evaluation-paths-for-rule-batches) for the conditions.
 2. **Verify candidates (`exact=True`).** Recheck the leading candidates and those with deltas near zero. For each rule that changes the corpus, the engine edits a separate copy, rebuilds the index, and recalibrates from the built-in initial values. The resulting delta should match the change you would measure by applying the rule and scoring again, up to floating-point rounding.
 3. **Apply and reassess.** Apply the chosen rule with `replace()`, then reassess the remaining candidates on the edited corpus. Rules can interact, so measure the overall change by scoring before and after a sequence of edits. To assess generalization, retokenize an independent held-out set with the new scheme and measure BPB on it.
 
-**Unigram exception.** At `order=1, cache=False`, token counts, document lengths, and vocabulary size suffice to compute the delta. Both modes use the exact count formula in this case.
+**How do I check a batch estimate?** At any finite order `n`, call `lm.delta_bits([rule], order=n, loo=loo, cache=cache, exact=False)[0]` for each rule to get a fixed-gate reference. From order two on, the engine computes full deltas for small batches and for ineligible or flagged rules. For larger batches, the engine may group rules into blocks that each share a scan. Results may be estimates even when `n` exceeds the longest document length.
+
+**How does order one work?** The base model uses the smoothed empirical distribution, which is uniform for an empty training fold. With caching off, both `exact` settings give the same exact delta. With caching on, the engine fully rescores each edited corpus, updating within-document counts after each prediction. `exact=False` keeps the original 11 unigram cache gates, while `exact=True` recalibrates them.
 
 ### 4.3 `replace()` and index rebuilding
 

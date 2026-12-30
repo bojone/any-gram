@@ -508,12 +508,19 @@ class AnyGram:
     def delta_bits(self, rules, order='inf', loo=1, cache=False, exact=False):
         """Independent bit delta (``after - before``) per rule; negative means fewer bits.
 
-        ``exact=False`` uses frozen-gate analytical perturbation for eligible batches
-        (unbounded-order Turbo, order-2 BigramDelta, order-1 UnigramCache). Turbo
-        recounts flagged splits at fixed gates when row contributions overlap.
-        Unsupported batches can use fixed-gate scoring or a refit. ``exact=True``
-        runs full per-rule joint recalibration from the built-in prior modes.
-        At order one without caching, both modes use the exact count formula.
+        At every finite order, ``exact=False`` keeps the original gates even
+        when a rule adds new IDs. Order one gives the full delta for each rule,
+        with or without caching. From order two on, eligible rules can share
+        scans in blocks and yield estimates even beyond the longest document.
+        Single rules, small batches and ineligible or flagged rules receive
+        a full recount at the original gates.
+
+        At unbounded order, ``exact=False`` estimates deltas for eligible batches
+        and refits otherwise. Flagged splits receive a fixed-gate recount.
+        ``exact=True`` recalibrates each edited corpus from the built-in prior
+        modes. At order one without caching, both modes give the exact delta
+        under the smoothed empirical distribution.
+
         Each side scores its own training corpus, so every ``loo`` in [0, 1]
         excludes one copy of each document. Negative values disable exclusion.
         """

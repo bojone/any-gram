@@ -90,7 +90,7 @@ def _sections(raw):
 
 
 @contextmanager
-def _fixed_gates(model, docs):
+def _fixed_gates(model, docs, vocab_size=None):
     def parameter_slice(raw):
         _, width, count, start = next(s for s in _sections(raw) if s[0] == 0x200)
         return slice(start, start + width * count)
@@ -99,13 +99,18 @@ def _fixed_gates(model, docs):
         path = Path(td) / 'model.agm'
         model.save(path)
         src = path.read_bytes()
-        with AnyGram().fit(docs, model.vocab_size) as rebuilt:
+        with AnyGram().fit(docs, model.vocab_size if vocab_size is None else vocab_size) as rebuilt:
             rebuilt.save(path)
         dst = bytearray(path.read_bytes())
         dst[parameter_slice(dst)] = src[parameter_slice(src)]
         path.write_bytes(dst)
         with AnyGram.load(path) as fixed:
             yield fixed
+
+
+def _fixed_deltas(model, rules, order, **opts):
+    # Finite-order batches may approximate even beyond the longest document.
+    return np.array([model.delta_bits([r], order=order, exact=False, **opts)[0] for r in rules])
 
 
 def _shuffle_docs(docs, seed):
@@ -736,6 +741,104 @@ class TestPerturbation(unittest.TestCase):
                             with self.subTest(vocab=vocab, old=old, new=new, **opts), _fixed_gates(lm, edited) as rebuilt:
                                 self.assertAlmostEqual(delta, rebuilt.train_bits(**opts) - before, delta=1e-10)
 
+    def test_finite_single_vocab_growth_fixed_gates(self):
+        docs = [[0, 1, 2] * 3, [0, 1, 2, 0, 1, 3], [0, 1, 2], [2, 1]]
+        rule = ([0, 1], [7])
+        padded = [rule, ([0], [0]), ([3, 3], [8]), rule]
+        edited = [[7, 2] * 3, [7, 2, 7, 3], [7, 2], [2, 1]]
+        with AnyGram().fit(docs) as m, _fixed_gates(m, edited, vocab_size=8) as fixed:
+            np.testing.assert_array_equal(fixed.base_params, m.base_params)
+            np.testing.assert_array_equal(fixed.cache_params, m.cache_params)
+            for order in (2, 6):
+                for loo in (-1, 1):
+                    for cache in (False, True):
+                        opts = dict(order=order, loo=loo, cache=cache)
+                        with self.subTest(**opts):
+                            expected = fixed.train_bits(**opts) - m.train_bits(**opts)
+                            single = m.delta_bits([rule], exact=False, **opts)[0]
+                            batch = m.delta_bits(padded, **opts)
+                            np.testing.assert_array_equal(batch, [single, 0, 0, single])
+                            self.assertAlmostEqual(single, expected, delta=1e-10)
+
+    def test_finite_batch_implicit_suffixes(self):
+        # The second hit shares a long history. Trimming its top row must retain
+        # the shorter continuation layers compressed into the same state.
+        words = range(8, 72)
+        docs = [[0, 1, 2, 3, 4, w] * 2 for w in words] * 3
+        rules = [([w], [5, 6]) for w in words]
+        edited = [[0, 1, 2, 3, 4, 5, 6] * 2 if d[-1] == words[0] else d for d in docs]
+        for wide in ('0', '1'):
+            with self.subTest(wide=wide), mock.patch.dict(os.environ, ANY_GRAM_FORCE_64=wide), \
+                    AnyGram(1).fit(docs) as m, _fixed_gates(m, edited) as fixed:
+                expected = fixed.train_bits(order=6) - m.train_bits(order=6)
+                np.testing.assert_allclose(m.delta_bits(rules, order=6), expected, rtol=0, atol=1e-6)
+
+    def test_finite_implicit_top_and_long_rule_fallback(self):
+        # The five-token top row inside the state for h gains a 2 in the first document's LOO fold.
+        h = list(range(10, 16))
+        docs = [[4] + h + [2], [5] + h + [0], [6] + h + [1]]
+        split, other = ([0], [2, 3]), ([1], [3, 2])
+        long_rule = ([1], [2, 3] * 128 + [16])
+        edited = [docs[0], [5] + h + split[1], docs[2]]
+        grown = docs[:2] + [[6] + h + long_rule[1]]
+        # Empty documents put two distinct rules over the shared-scan threshold without adding tokens.
+        with AnyGram(1).fit(docs + [[]] * 8192, 16) as m, _fixed_gates(m, edited) as fixed, \
+                _fixed_gates(m, grown, vocab_size=17) as expanded:
+            for cache in (False, True):
+                opts = dict(order=6, loo=1, cache=cache)
+                with self.subTest(**opts):
+                    before = m.train_bits(**opts)
+                    expected = fixed.train_bits(**opts) - before
+                    a, b = m.delta_bits([split, other], **opts)
+                    self.assertLess(expected, 0.0)
+                    self.assertLess(a, 0.0)
+                    self.assertAlmostEqual(a, expected, delta=1.0)
+                    # A full recount of the entire batch would erase this approximation gap.
+                    self.assertNotAlmostEqual(a, expected, places=6)
+                    mixed = m.delta_bits([long_rule, split, other, split, long_rule], **opts)
+                    np.testing.assert_array_equal(mixed[[1, 2, 3]], [a, b, a])
+                    np.testing.assert_allclose(mixed[[0, 4]], expanded.train_bits(**opts) - before, rtol=0, atol=1e-10)
+
+    def test_finite_batch_top_after_expansion(self):
+        # All 64 markers are interchangeable. Both rule forms grow five documents
+        # from six to nine tokens; only the edited corpus reaches the order-nine raw row.
+        words = range(8, 72)
+        docs = [[]] + [[w, 0, 1, 0, 1, y] for w in words for y in (0, 0, 0, 1, 2)]
+        pieces = [3, 4, 5, 6]
+        rules = [([w], pieces) for w in words] + [([w, 0], pieces + [0]) for w in words]
+        edited = [pieces + d[1:] if d and d[0] == words[0] else d for d in docs]
+        with AnyGram(2).fit(docs) as m, _fixed_gates(m, edited) as fixed, AnyGram().fit(edited) as refit:
+            for loo in (-1, 1):
+                for cache in (False, True):
+                    for order in (2, 3, 6, 9, 2**31 - 1):
+                        opts = dict(loo=loo, cache=cache)
+                        with self.subTest(order=order, **opts):
+                            ref_order = 'inf' if order > 9 else order
+                            before = m.train_bits(order=ref_order, **opts)
+                            expected = fixed.train_bits(order=ref_order, **opts) - before
+                            actual = m.delta_bits(rules, order=order, **opts)
+                            np.testing.assert_allclose(actual, expected, rtol=0, atol=0.05)
+                            if order == 9:
+                                exact = m.delta_bits(rules, order=order, exact=True, **opts)
+                                change = refit.train_bits(order=order, **opts) - before
+                                np.testing.assert_allclose(exact, change, rtol=0, atol=1e-9)
+
+    def test_finite_batch_nonoverlapping_empty_fold(self):
+        # With only one nonempty document the LOO base is uniform. Five copies
+        # yield two disjoint pairs; a new ID changes the cost of every token.
+        words = range(64)
+        doc = [w for w in words for _ in range(5)]
+        rules = [([w, w], [64]) for w in words] + [([w], [w, 64]) for w in words]
+        rules += [([w, w], [255]) for w in words]
+        rules += [rules[0], ([64], [255]), ([0], [0])]
+        expected = np.repeat([-2 * 7, 5 * 7, (len(doc) - 2) * 8 - len(doc) * 7], len(words))
+        with AnyGram(1).fit([[], doc], 128) as m:
+            for order in (2, 6, 12, 2**31 - 1, 'inf'):
+                with self.subTest(order=order):
+                    actual = m.delta_bits(rules, order=order, loo=0)
+                    np.testing.assert_allclose(actual[:-3], expected, rtol=0, atol=1e-10)
+                    np.testing.assert_array_equal(actual[-3:], [actual[0], 0.0, 0.0])
+
     def test_order1_closed_form_analytical_exactness(self):
         # With 1/10000 added per type, counts 0, 1, 2 have weights 1, 10001, 20001.
         expected = -math.log2(20001 * 20003 / 9)
@@ -846,7 +949,7 @@ class TestPerturbation(unittest.TestCase):
                     d_mt = m4.delta_bits(rules, exact=False, **opts)
                     np.testing.assert_allclose(d_mt, d_fast, rtol=0.0, atol=1e-3)
                     self.assertTrue(np.all(np.isfinite(d_fast)))
-                    d_fix = m.delta_bits(rules, order=364, loo=1, cache=cache, exact=False)
+                    d_fix = _fixed_deltas(m, rules, order=364, loo=1, cache=cache)
                     self.assertGreater(float(np.corrcoef(d_fix, d_fast)[0, 1]), 0.95)
                     self.assertGreaterEqual(float(np.mean((d_fix < 0) == (d_fast < 0))), 0.85)
                     d_ex = m.delta_bits(rules, exact=True, **opts)
@@ -1097,6 +1200,42 @@ class TestPerturbation(unittest.TestCase):
                         np.testing.assert_allclose(batch[[0, 3]], fixed, rtol=0, atol=1e-8)
                         np.testing.assert_allclose(batch[1:3], m.delta_bits(other, cache=cache), rtol=0, atol=1e-8)
 
+        # Only the first split gives the tiny-probability follower a new predecessor in its fold.
+        split = ([0], [2, 3])
+        other = [([0], [3, 2]), ([4, 10], [4, 7])]
+        for n, repeats in ((2048, 1), (4096, 2)):
+            h = list(range(10, n + 10))
+            docs = [([4] + h + [2]) * repeats, [5] + h + [0], [6] + h + [1]]
+            edited = [docs[0], [5] + h + split[1], docs[2]]
+            control = [docs[0], [5] + h + other[0][1], docs[2]]
+            with AnyGram(1).fit(docs) as m, _fixed_gates(m, edited) as rebuilt, _fixed_gates(m, control) as ref:
+                for cache in (False, True):
+                    with self.subTest(n=n, repeats=repeats, cache=cache):
+                        before = m.train_bits(cache=cache)
+                        expected = rebuilt.train_bits(cache=cache) - before
+                        single = m.delta_bits(other, cache=cache)
+                        batch = m.delta_bits([split, *other, split], cache=cache)
+                        np.testing.assert_allclose(batch[[0, 3]], expected, rtol=0, atol=1e-8)
+                        np.testing.assert_allclose(batch[1:3], single, rtol=0, atol=1e-8)
+                        self.assertGreater(abs(single[0] - (ref.train_bits(cache=cache) - before)), 1e-6)
+
+        # Two source documents feed one zero birth, with alpha = 1 / (3 P) at the top.
+        # These vocabulary sizes cross one log-tail bin; a full recount moves by only ~0.007 bits.
+        for n, sizes in ((2048, (2080, 2090)), (4096, (4160, 4180))):
+            h = list(range(10, n + 10))
+            docs = [[x] + h + [y] for x, y in ((4, 2), (5, 0), (6, 1), (7, 0))]
+            levels, estimates = [], []
+            for v in sizes:
+                with AnyGram(1).fit(docs, v) as m:
+                    bits = m.bits(docs[:1], order=n + 1, loo=1, token_wise=True)[0][-1]
+                    levels.append(round(32 * (bits - math.log2(3))))
+                    fixed = m.delta_bits([split], order=n + 1)[0]
+                    estimates.append([m.delta_bits([split, other[0]], order=k)[0] for k in (n + 1, 'inf')])
+                    np.testing.assert_allclose(estimates[-1], fixed, rtol=0, atol=0.125)
+            self.assertGreater(levels[0], 128 * 32)
+            self.assertEqual(levels[1] - levels[0], 1)
+            np.testing.assert_allclose(np.diff(estimates, axis=0), -1 / 32, rtol=0, atol=1e-6)
+
         docs = [[0, 3, 3, 2], [3, 1, 2, 3, 2, 2, 0, 1, 0, 2], [2, 2, 2, 2]]
         rule = [([2], [3] * 5)]
         with AnyGram(1).fit(docs) as a, AnyGram(1).fit(docs[::-1]) as b:
@@ -1196,7 +1335,7 @@ class TestPerturbation(unittest.TestCase):
             d_med_fa = m.delta_bits(med_rules, order='inf', loo=1, exact=False)
             self.assertTrue(np.all(np.isfinite(d_med_fa)))
 
-    def test_order1_independent_cache_and_fast_perturb(self):
+    def test_order1_independent_cache_and_fixed_perturb(self):
         rng = np.random.default_rng(2027)
         V = 96
         docs = []
@@ -1245,15 +1384,14 @@ class TestPerturbation(unittest.TestCase):
                 ])
                 self.assertLess(float(np.max(np.abs(tw_hi - ntp_hi))), 1e-12)
 
-            # Fast vs exact=True order=1 cache=True perturbation agreement
             rules = [([w], [w % 12, (w + 3) % 12]) for w in range(12, 32)]
             for loo in (1, -1):
                 opts = dict(order=1, loo=loo, cache=True)
-                d_fast = m.delta_bits(rules, exact=False, **opts)
-                d_exact = m.delta_bits(rules, exact=True, **opts)
-                self.assertLess(float(np.max(np.abs(d_fast - m.delta_bits(rules, **opts)))), 1e-11)
-                self.assertGreater(float(np.corrcoef(d_fast, d_exact)[0, 1]), 0.99)
-                self.assertGreaterEqual(float(np.mean((d_fast < 0) == (d_exact < 0))), 0.95)
+                fixed = m.delta_bits(rules, exact=False, **opts)
+                refit = m.delta_bits(rules, exact=True, **opts)
+                self.assertLess(float(np.max(np.abs(fixed - m.delta_bits(rules, **opts)))), 1e-11)
+                self.assertGreater(float(np.corrcoef(fixed, refit)[0, 1]), 0.99)
+                self.assertGreaterEqual(float(np.mean((fixed < 0) == (refit < 0))), 0.95)
 
         # With a uniform training fold and one prefix type, only the unigram gate varies.
         with AnyGram(1).fit([[0, 0]], 4) as m:
@@ -1332,7 +1470,7 @@ class TestPerturbation(unittest.TestCase):
                     for loo, cache in ((1, False), (1, True), (-1, True)):
                         with self.subTest(wide=wide, docs=docs, loo=loo, cache=cache):
                             fast = m.delta_bits(rules, loo=loo, cache=cache)
-                            fixed = m.delta_bits(rules, order=8, loo=loo, cache=cache)
+                            fixed = _fixed_deltas(m, rules, order=8, loo=loo, cache=cache)
                             np.testing.assert_allclose(fast, fixed, rtol=0, atol=1e-10)
                             if not extra:
                                 self.assertAlmostEqual(fast[0], 0.0, delta=1e-10)
@@ -1367,7 +1505,7 @@ class TestPerturbation(unittest.TestCase):
                 with AnyGram(1).fit([[0, 1]] * 2, 4) as m:
                     for loo, cache in ((1, False), (1, True), (-1, True)):
                         opts = dict(loo=loo, cache=cache)
-                        np.testing.assert_allclose(m.delta_bits(rules, **opts), m.delta_bits(rules, order=8, **opts),
+                        np.testing.assert_allclose(m.delta_bits(rules, **opts), _fixed_deltas(m, rules, order=8, **opts),
                                                    rtol=0, atol=1e-10)
 
     def test_general_empty_training_fold(self):
@@ -1395,13 +1533,13 @@ class TestPerturbation(unittest.TestCase):
 
         with AnyGram(1).fit([[0]] * 8, 3) as m:
             rules = [([0], [0, 0]), ([0], [0, 1, 0])]
-            np.testing.assert_allclose(m.delta_bits(rules), m.delta_bits(rules, order=4), rtol=0, atol=1e-9)
+            np.testing.assert_allclose(m.delta_bits(rules), _fixed_deltas(m, rules, order=4), rtol=0, atol=1e-9)
 
     def test_general_prefix_followers(self):
         for p in (3, 4):
             rules = [([0] * p, [0] * q) for q in range(2, p)]
             with self.subTest(p=p), AnyGram(1).fit([[0] * (p + 2) + [1]] * 2) as m:
-                np.testing.assert_allclose(m.delta_bits(rules), m.delta_bits(rules, order=8), rtol=0, atol=1e-10)
+                np.testing.assert_allclose(m.delta_bits(rules), _fixed_deltas(m, rules, order=8), rtol=0, atol=1e-10)
 
     def test_general_right_count_coverage(self):
         expand = [([0], [1, 0]), ([0], [0, 1])]
@@ -1412,7 +1550,7 @@ class TestPerturbation(unittest.TestCase):
                     for loo, cache in ((1, False), (1, True), (-1, True)):
                         opts = dict(loo=loo, cache=cache)
                         with self.subTest(doc=doc, other=other, **opts):
-                            np.testing.assert_allclose(m.delta_bits(rules, **opts), m.delta_bits(rules, order=8, **opts),
+                            np.testing.assert_allclose(m.delta_bits(rules, **opts), _fixed_deltas(m, rules, order=8, **opts),
                                                        rtol=0, atol=1e-10)
 
     def test_general_full_target_right_context(self):
@@ -1496,7 +1634,7 @@ class TestPerturbation(unittest.TestCase):
                 rules = [([0], target) for target in targets]
                 with mock.patch.dict(os.environ, ANY_GRAM_FORCE_64=wide), AnyGram(1).fit(docs, 4) as m:
                     fast = m.delta_bits(rules, cache=True)
-                    fixed = m.delta_bits(rules, cache=True, order=16)
+                    fixed = _fixed_deltas(m, rules, order=16, cache=True)
                     np.testing.assert_allclose(fast, fixed, rtol=0, atol=1e-10, err_msg=str(docs))
 
     def test_cache_replay_changed_suffix_rows(self):
@@ -2799,7 +2937,7 @@ class TestNumericalStability(unittest.TestCase):
         # The second 3 gives the depth-one row two followers; the pure-hit formula below no longer applies.
         with AnyGram(1).fit([[0, 1, 0, 1]], vocab_size=10) as m:
             rules = [([1], [1, 2, 3, 4, 3, 5]), ([1], [1, 2, 4, 3, 3, 5])]
-            np.testing.assert_allclose(m.delta_bits(rules, cache=True), m.delta_bits(rules, cache=True, order=16),
+            np.testing.assert_allclose(m.delta_bits(rules, cache=True), _fixed_deltas(m, rules, order=16, cache=True),
                                        atol=1e-10, rtol=0)
 
         cases = [

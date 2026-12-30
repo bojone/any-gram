@@ -69,18 +69,18 @@ The Section Map at the top of [`_core.cpp`](../any_gram/_core.cpp) gives line ra
 | :--- | :--- | :--- |
 | [`[1]`](../any_gram/_core.cpp#L78) | Convert probabilities to bits, schedule work, lock, and allocate memory | `token_bits`, `BigAlloc`, `ZeroBuf`, `ag_trim_heap()`; `AgMallocTuner` immediately precedes this section |
 | [`[1b]`](../any_gram/_core.cpp#L400) | Lay out, check, and map files; manage containers | `kEdgeLayout`, `select_edge_mode`, `ModelHeader`, `XXH64`, `MMapFile`, `CompactArr`, `RankBits`, `Documents` |
-| [`[2]`](../any_gram/_core.cpp#L1367) | Encode states and build the suffix index | `EdgeStore`, `FlatNode`, `ColdNode12`, `ColdNode16W`, `Pair2Store`, `PackedRep`, `PackedPos<5>`, `PackedPos<6>`; see §3.1 for build functions |
-| [`[3]`](../any_gram/_core.cpp#L3052) | Look up base model discounts | `Discounts` |
-| [`[4]`](../any_gram/_core.cpp#L3122) | Update the document-prefix cache online and support split and bridge operations | `PatriciaTrie`, `TrieCursor` |
-| [`[4b]`](../any_gram/_core.cpp#L3421) | Evaluate gates, attribute contributions, and project updates | `kSchemaTag`, `kInitU16`, `eval_token`, `eval_ord1_cache`, `update` in `gated` |
-| [`[5]`](../any_gram/_core.cpp#L4388) | Organize the model and access the index | `ModelBase`, `CompactModel<IdxT>`; [`[5.1]`](../any_gram/_core.cpp#L4446) layout, [`[5.2]`](../any_gram/_core.cpp#L4509) edge ranges, quantile buckets, and reverse bitmap for one-token contexts, [`[5.3]`](../any_gram/_core.cpp#L4737) node and edge accessors |
-| [`[5.4]`](../any_gram/_core.cpp#L4988) | Exclude a document and advance the cursor | `ExclTable`, `Cursor`; [`[5.5]`](../any_gram/_core.cpp#L5848) leave-one-document-out traversal and `raw_buckets` |
-| [`[5.6]`](../any_gram/_core.cpp#L6060) | Score and generate | Scoring helpers; [`[5.7]`](../any_gram/_core.cpp#L6095) sampling and prefix cursors, [`[5.8]`](../any_gram/_core.cpp#L6175) calibration and scoring, [`[5.9]`](../any_gram/_core.cpp#L6794) prediction and generation |
-| [`[5.10]`](../any_gram/_core.cpp#L7239) | Edit, save, load, repack, and build | `rewrite_flat`, `save_model`, `load_from_mmap`, `repack_hot_nodes`; [`[5.11]`](../any_gram/_core.cpp#L7988) `build_model` |
-| [`[6]`](../any_gram/_core.cpp#L8305) | Prepare batched perturbations | [`[6.1]`](../any_gram/_core.cpp#L8308) `Unigram`, row and edge accumulators, `FastWriteCache`; [`[6.2]`](../any_gram/_core.cpp#L9199) `PerturbTurboBase<IdxT>` |
-| [`[6.3]`](../any_gram/_core.cpp#L9260) | Access states, organize candidates, and combine contributions | `StateRef`; [`[6.4]`](../any_gram/_core.cpp#L9710) `CandidateIndex` and `GenIndex`, [`[6.5]`](../any_gram/_core.cpp#L10502) backoff bridges, [`[6.6]`](../any_gram/_core.cpp#L10739) worker reduction, [`[6.7]`](../any_gram/_core.cpp#L11926) global settlement |
-| [`[6.8]`](../any_gram/_core.cpp#L13147) | Record per-token contributions and share a scan | `PerturbTurboEngine<IdxT>`; [`[6.9]`](../any_gram/_core.cpp#L15101) `scan_corpus_impl`, `BigramDeltaEngine`, `dispatch_unigram_cache_gains`, `AG_PART` instantiation groups |
-| [`[7]`](../any_gram/_core.cpp#L16167) | Enter a session through the C ABI | `build_index`, `load_model_dispatch`, `fit_joint`, `Session`, `extern "C"` |
+| [`[2]`](../any_gram/_core.cpp#L1375) | Encode states and build the suffix index | `EdgeStore`, `FlatNode`, `ColdNode12`, `ColdNode16W`, `Pair2Store`, `PackedRep`, `PackedPos<5>`, `PackedPos<6>`; see §3.1 for build functions |
+| [`[3]`](../any_gram/_core.cpp#L3060) | Look up base model discounts | `Discounts` |
+| [`[4]`](../any_gram/_core.cpp#L3130) | Update the document-prefix cache online and support split and bridge operations | `PatriciaTrie`, `TrieCursor` |
+| [`[4b]`](../any_gram/_core.cpp#L3429) | Evaluate gates, attribute contributions, and project updates | `kSchemaTag`, `kInitU16`, `eval_token`, `eval_ord1_cache`, `update` in `gated` |
+| [`[5]`](../any_gram/_core.cpp#L4405) | Organize the model and access the index | `ModelBase`, `CompactModel<IdxT>`; [`[5.1]`](../any_gram/_core.cpp#L4463) layout, [`[5.2]`](../any_gram/_core.cpp#L4526) edge ranges, quantile buckets, and reverse bitmap for one-token contexts, [`[5.3]`](../any_gram/_core.cpp#L4754) node and edge accessors |
+| [`[5.4]`](../any_gram/_core.cpp#L5005) | Exclude a document and advance the cursor | `ExclTable`, `Cursor`; [`[5.5]`](../any_gram/_core.cpp#L5869) leave-one-document-out traversal and `raw_buckets` |
+| [`[5.6]`](../any_gram/_core.cpp#L6084) | Score and generate | Scoring helpers; [`[5.7]`](../any_gram/_core.cpp#L6107) sampling and prefix cursors, [`[5.8]`](../any_gram/_core.cpp#L6187) calibration and scoring, [`[5.9]`](../any_gram/_core.cpp#L6725) prediction and generation |
+| [`[5.10]`](../any_gram/_core.cpp#L7147) | Edit, save, load, repack, and build | `rewrite_flat`, `save_model`, `load_from_mmap`, `repack_hot_nodes`; [`[5.11]`](../any_gram/_core.cpp#L7896) `build_model` |
+| [`[6]`](../any_gram/_core.cpp#L8213) | Prepare batched perturbations | [`[6.1]`](../any_gram/_core.cpp#L8216) `Empirical`, row and edge accumulators, `FastWriteCache`; [`[6.2]`](../any_gram/_core.cpp#L8694) `PerturbTurboBase<IdxT>` |
+| [`[6.3]`](../any_gram/_core.cpp#L8776) | Access states, organize candidates, and combine contributions | `StateRef`; [`[6.4]`](../any_gram/_core.cpp#L9238) `CandidateIndex` and `GenIndex`, [`[6.5]`](../any_gram/_core.cpp#L10171) backoff bridges, [`[6.6]`](../any_gram/_core.cpp#L10409) worker reduction, [`[6.7]`](../any_gram/_core.cpp#L11611) global settlement |
+| [`[6.8]`](../any_gram/_core.cpp#L13104) | Record per-token contributions and share a scan | `PerturbTurboEngine<IdxT>`; [`[6.9]`](../any_gram/_core.cpp#L15378) `scan_corpus_impl`, `AG_PART` instantiation groups |
+| [`[7]`](../any_gram/_core.cpp#L16000) | Enter a session through the C ABI | `build_index`, `load_model_dispatch`, `fit_joint`, `Session`, `extern "C"` |
 
 ## 2. Index structures and memory layout
 
@@ -318,7 +318,7 @@ The table stores full-corpus bins. Leave-one-document-out scoring adjusts affect
 
 Let $`a`$ be the total weight reaching the continuation distribution, including cache scaling. Every token receives at least $`a\cdot 10^{-4}/V`$. If this bound falls below the smallest normal `double`, `expand_em_plans` recomputes in log space using `LogMass`. Before returning, `ntp()` exponentiates and applies a floor of the smallest positive subnormal `double`.
 
-**Successive predictions: `gen()`.** `em_tree_generate` reuses the cursor, history, and probability buffer within a call. At temperature $`\tau=0`$, it chooses the smallest ID attaining the maximum probability. Greedy generation at order 1 without caching needs just one maximum lookup because the distribution is constant. Other cases expand the distribution at each step. For $`\tau\gt0`$, sampling weights are proportional to $`p_i^{1/\tau}`$. The ordinary path divides by the maximum probability first when $`\tau\ne1`$. The log-space path uses $`\exp((\log p_i-\max_j\log p_j)/\tau)`$ directly, preserving differences between tiny probabilities that can affect sampling at higher temperatures. The returned sequence includes `eos_token` if reached.
+**Successive predictions: `gen()`.** `em_tree_generate` reuses the cursor, history, and probability buffer within a call. At temperature $`\tau=0`$, it chooses the smallest ID attaining the maximum probability. For $`\tau\gt0`$, sampling weights are proportional to $`p_i^{1/\tau}`$. The ordinary path divides by the maximum probability first when $`\tau\ne1`$. The log-space path uses $`\exp((\log p_i-\max_j\log p_j)/\tau)`$ directly, preserving differences between tiny probabilities that can affect sampling at higher temperatures. The returned sequence includes `eos_token` if reached.
 
 ### 4.2 Shared computation in batch perturbation evaluation
 
@@ -330,31 +330,34 @@ Each rule starts from the same original corpus. Within each document it selects 
 
 | Query | Scope | Evaluation |
 | :--- | :--- | :--- |
-| `order=1, cache=False` | Any rule | `Unigram::dispatch_loo` or `Unigram::gain_no_loo` computes the exact difference from counts. |
-| `order=1, cache=True` | Nonempty corpus; the whole batch satisfies $`p=1,\quad 2\le q\le256`$ and uses target IDs below $`V`$, possibly including the source | `dispatch_unigram_cache_gains` uses a moment approximation with the 11 order-1 cache gates fixed. |
-| `order=2` | $`M\le 2^{25}`$; select in-vocabulary rules individually | `BigramDeltaEngine<IdxT>` shares unigram and bigram counts and rescores in full with the original gates. |
-| Other finite orders $`n\ge 2`$ | Select in-vocabulary rules individually, including bigram rules on longer streams | Edit the corpus per rule, build a lightweight index with `build_index`, and rescore in full with the original gates. |
+| `order=1` | Any rule | At depth zero, score each edit in full using the smoothed empirical distribution. With caching, update prefix counts token by token. With both caching and LOO disabled, compute the delta from frequency changes. |
+| Finite $`n\ge2`$ | $`K_f\ge2`$ rules pass the length, count and work limits, and $`K_f M\gt2^{14}`$ | `PerturbTurboEngine<IdxT>` shares the original scoring pass, selecting continuation and raw rows by edited depth. Recount other candidates separately. |
+| Remaining finite-order batches | A single rule, a small workload or a batch outside engine capacity | Apply each rule separately, rebuild a lightweight index with `build_index` and score in full with the original gates. |
 | `order='inf'` | `loo >= 0` or `cache=True`, and the whole batch meets the conditions below | `PerturbTurboEngine<IdxT>` shares one scoring pass over the original corpus, replays local windows, and estimates effects outside them (§4.3). |
 
-**Which folds get a unigram-cache correction?** In LOO mode the engine applies fold-specific corrections to documents with matches and unmatched documents containing at least $`1/32`$ of all tokens. Shorter unmatched documents use the global denominator. The fraction selects documents for correction and provides no bound on the estimation error.
+**Why does a recount visit every document?** A rule edits only matching documents but may change successor counts used elsewhere. With LOO, each prediction also excludes the current document’s edited counts. Call `delta_bits([rule], ...)` separately for each rule to obtain a fixed-gate reference at finite order. If the corpus contains only one nonempty document, its training fold is empty under LOO. With caching off, every finite order then predicts uniformly, so it suffices to compare $`N\log_2 V`$ before and after each edit.
 
-**Why rescore every document at order 2?** Counting `SEP` as the predecessor of each document's first token makes `tot_c1` the number of distinct bigrams ending in a vocabulary token. This sizes the count table. Each rule rewrites only matching documents and accumulates count changes. The new counts can also affect unmatched documents, so the engine rescores every nonempty document. In LOO mode it subtracts the current document's counts before scoring it and restores them afterward. After each rule it restores the original corpus counts.
+**How is scratch space bounded?** `EditBudget` estimates how many tokens and events each general replacement must retain around matches, including extra space for fold-specific votes. If the combined estimate exceeds $`2^{25}`$ units, the engine scans in blocks, preserving the sparse or dense layout chosen for the full active batch. Ordinary splits query the original index directly and use none of this budget.
 
-**Capacity limits at unbounded order.** The fast path requires $`N\gt0`$, $`M\ge4`$, and $`1\le p,q\le256`$ for every active rule. `can_run_turbo` also checks the number of documents, maximum document length, index ranges, candidate count, total target length, and local count capacity. Each token frequency must be below $`2^{30}`$ for a narrow index or $`2^{31}`$ for a wide one. Eligible batches with `n_states >= 4096` and $`24K\lt V`$ use [sparse accumulators](#44-accumulator-addressing-and-precision); the rest use dense accumulators.
+**Shared-scan limits.** The fast path requires $`N\gt0`$, $`M\ge4`$, and $`1\le p,q\le256`$ for every active rule. `can_run_turbo` also checks the number of documents, maximum document length, index ranges, candidate count, total target length, and local count capacity. Each token frequency must be below $`2^{30}`$ for a narrow index or $`2^{31}`$ for a wide one. At finite order the bound on emitted destination tokens per rule must also fit in a signed 32-bit count delta. Using the number of rules entering the scan for $`K`$, batches with `n_states >= 4096` and $`24K\lt V`$ use [sparse accumulators](#44-accumulator-addressing-and-precision); the rest use dense accumulators.
 
-**When are gates recalibrated?** Except for the uncached order-1 formula, `exact=True`, batches failing a whole-batch condition, and individual rules introducing new IDs at finite orders of two or above require per-rule refits. Each refit edits a copy of the corpus, then `fit_joint` rebuilds the index and calibrates from the built-in initial values. Rebuilds use one level of parallelism. When few rules can run concurrently and the corpus is large, the pool works on one rebuild at a time. Otherwise workers take different rules.
+**When are gates recalibrated?** With `exact=True`, each rule is evaluated against a refit. Recalibration has no effect on uncached unigram probabilities, which depend only on frequencies and vocabulary size. With `exact=False`, ineligible unbounded-order batches trigger per-rule refits. Finite orders keep the original gates, using the new vocabulary size for smoothing when a rule adds IDs. Rebuilds use one level of parallelism. When few rules can run concurrently and the corpus is large, the pool works on one rebuild at a time. Otherwise workers take different rules.
 
-### 4.3 Unbounded order: one scan for many rules
+### 4.3 Higher-order perturbations: sharing the original scoring pass
 
 `prepare_candidates` indexes a rule $`u\to v`$ in one of two ways. Both kinds can share a batch. Preparation costs depend on rule shape and matches.
 
 - **Ordinary splits.** For $`p=1`$ and $`q\ge 2`$, if the target uses only existing IDs and omits the source token, `CandidateIndex` links candidates by source token. The prefix, suffix, adjacent-pair, and first-step bridge tables are sized by the total target length of these rules. Rules with the same source and first piece share an index of predecessor overlaps. For $`r`$ distinct keys, the hash table allows $`O(\log(r+1))`$ probes. Keys that exhaust this budget or whose counts do not fit in a slot go into a sorted overflow array. Binary search there keeps the worst-case lookup cost logarithmic.
 - **General replacements.** `GenIndex` handles merges, equal-length edits, multi-token rewrites, and splits that introduce IDs or retain the source token. It looks up a one-token source by ID. For a longer source it looks up the first two tokens and checks the remainder. For example, `a b a → x` selects only the first match in `a b a b a`. Rules with the same source and boundary handling share match boundaries and some statistics. Each target receives its own score.
 
-**The shared work is a single scoring pass over the original corpus.** If a source can overlap itself and occurs more than once, preparation also counts non-overlapping matches per document. `scan_corpus_impl` advances in the original order within each document. Candidates read the same original history; local replay affects only the current rule's score. The pseudocode omits scheduling and empty-row checks:
+**Finite-order readout.** `top` is the maximum context depth $`n-1`$; unbounded order uses `UINT32_MAX`. `StepTraceT` records shorter continuation layers. When a split adds $`s`$ tokens to a depth-$`j`$ context, only layers with $`j+s\lt n-1`$ remain continuation layers. Once the edited prefix is long enough, `raw_after` recovers the raw frequency row at depth $`n-1`$. At order two the maximum depth is one, so the raw frequency row takes the continuation unigram as its input. If several original contexts expand to the same context, combine their successor counts before selecting discount bins. For example, a successor seen once in each of two rows removes two entries from the singleton bin and adds one to the doubleton bin. For wide rows, these corrections reuse the successor intersections described below.
+
+General replacements also require collecting non-overlapping matches by document. `GenEdits` indexes frequency changes near matches by suffix; LOO subtracts the current document's changes. Where two affected regions overlap, the first block stops at the start of the next. Temporary tables are released after the scan. See [Perturbation §4.2](perturbation_en.md#42-left-side-local-replay-of-a-matched-block).
+
+**Each block shares a single scoring pass over the original corpus.** If a source can overlap itself and occurs more than once, preparation also counts non-overlapping matches per document. `scan_corpus_impl` advances in the original order within each document. Candidates read the same original history; local replay affects only the current rule's score. The pseudocode omits scheduling and empty-row checks:
 
 ```text
-Prepare candidate indices, bridge statistics, and accumulators
+Prepare candidate indices, bridge statistics, and accumulators; collect local count changes for finite-order general rules
 For each nonempty document in parallel:
     Exclude the document for LOO; reset its prefix cache
     For each original position i:
@@ -375,11 +378,11 @@ For each candidate, merge count changes, settle costs outside the windows, and r
 | $`\min(q-1,32)`$ | Length of proper target suffixes replayed by the base model on the right of a general replacement; the full target is handled separately |
 | `kMaxRightDepth = 16` | Rightward search depth for count changes during global settlement of ordinary splits |
 
-Unbounded-order scoring of the original text retains the full suffix chain. Even when replay covers only a few positions, the original context at each position can reach the document start.
+The window bounds the number of positions to replay; the order bounds the prediction depth at each position. At unbounded order the original context can extend to the document start.
 
 **Backoff bridges and settlement.** `EdgeAccel` uses the cumulative continuation counts in `root_cs` to define quantile buckets for one-token contexts. These buckets and predecessor bitmaps narrow the search range. `FirstBridge` stores statistics of followers shared by the target suffix and source token. `BridgeBank` shares full-corpus intersections, and `BridgeMemo` reuses fold corrections within a worker. General replacements aggregate triples and quadruples inside blocks and across boundaries, with one vote per distinct predecessor for each context and successor. New IDs also change the smoothing mass through the new vocabulary size.
 
-`finalize_gains` sorts each rule's events by context and successor. A unit increment or decrement usually fits in the event itself. Transfers and changes that need more fields refer to an `EdgeMod` in a separate array. The engine combines all changes to the same edge before updating the row total and discount buckets. If an ordinary split yields a nonfinite estimate or `RowReach` detects possible overlap in row or bin-change contributions, `Session::delta_bits` rewrites the corpus and rescores it in full with the original gates. The figure shows the four sources of split events and the three settlement steps. See [Perturbation §4.4](perturbation_en.md#44-global-estimates-outside-the-local-window) for the derivation.
+`finalize_gains` sorts each rule's events by context and successor. A unit increment or decrement usually fits in the event itself. Transfers and changes that need more fields refer to an `EdgeMod` in a separate array. The engine combines all changes to the same edge before updating the row total and discount buckets. If an estimate is nonfinite or `RowReach` detects possible overlap in row or bin-change contributions for an ordinary split, `Session::delta_bits` recounts that rule in full with the original gates. At finite order the same applies if a reverse search or an edit table exceeds its resource allowance. The figure shows the four sources of split events and the three settlement steps. See [Perturbation §4.4](perturbation_en.md#44-global-estimates-outside-the-local-window) for the derivation.
 
 ![A local scan emits four types of contributions for three stages of aggregation by shared statistic](assets/perturbation_emit_settle_en.svg)
 
@@ -395,7 +398,7 @@ Unbounded-order scoring of the original text retains the full suffix chain. Even
 
 **Dense low-frequency edges.** Let $`h`$ be the longest context of an explicit row, $`k`$ its length, and $`y`$ the target token at position $`p`$ in the delimited stream. A leaf or pair destination implies full-corpus counts $`c(h)\ge 3`$ and $`c(hy)\lt 3`$. Fix the start $`s=p-k`$. As the string extends to the right, its occurrence count can only decrease or stay constant. It can cross this threshold at most once. Thus two low-frequency edge occurrences cannot share a start, even for the two occurrences of one pair edge.
 
-`AdjointWriter` stores each weight as BF16 at `alpha_by_start[s]`. Settlement recovers the end position from a leaf ID or `Pair2` and subtracts the row depth. Layers inactive in the fold and unscorable contexts containing `SEP` leave their slots at zero. On wide indices, depths beyond the scorable document length also yield zero.
+`AdjointWriter` stores nonnegative weights in 16-bit slots at `alpha_by_start[s]`, normally using BF16. Above the largest finite BF16 value it sets the sign bit and stores the nearest integer to $`32\log_2\alpha`$ in the low 15 bits, bounding rounding error in the logarithm by $`1/64`$ bit. If all matches come from one document and a leave-one-out estimate uses such an extreme weight, the rule receives a full recount at fixed gates. Settlement recovers the end position from a leaf ID or `Pair2` and subtracts the row depth. Layers inactive in the fold and unscorable contexts containing `SEP` leave their slots at zero. On wide indices, depths beyond the scorable document length also yield zero.
 
 The array takes $`2M`$ bytes. If the dense LOO scan has taken ownership of `PackedRep`, it first clears the separator positions. After building the exclusion table for a document, the worker clears that document's `lo16` slice and writes weights in place. Every write starts inside the current document, so workers use disjoint slices. Without a reusable position table, the engine allocates a separate zero-initialized array.
 
@@ -548,10 +551,10 @@ with TemporaryDirectory() as folder:
 
 | Translation unit | Explicit instantiations and exported code |
 | :--- | :--- |
-| `AG_PART=1` | `CompactModel<uint32_t>`, `build_model<uint32_t>`, and both index widths of `BigramDeltaEngine` |
+| `AG_PART=1` | `CompactModel<uint32_t>`, `build_model<uint32_t>` |
 | `AG_PART=2` | `CompactModel<uint64_t>` and `build_model<uint64_t>` |
 | `AG_PART=3` | `PerturbTurboBase<uint32_t>` and `PerturbTurboEngine<uint32_t>` |
-| `AG_PART=4` | `PerturbTurboBase<uint64_t>`, `PerturbTurboEngine<uint64_t>`, `dispatch_unigram_cache_gains`, `Session`, and the `extern "C"` interface |
+| `AG_PART=4` | `PerturbTurboBase<uint64_t>`, `PerturbTurboEngine<uint64_t>`, `Session`, and the `extern "C"` interface |
 
 The binding compiles a single translation unit if `os.cpu_count()` returns 1 or is unavailable, `ANY_GRAM_SINGLE_TU=1` is set, or `CXX` includes `-c`, `-S`, `-E`, or `-shared`.
 
@@ -572,7 +575,7 @@ For Python calls, `checked()` catches `std::exception` and returns a thread-loca
 
 **When can memory be returned?** `BigAlloc` uses anonymous `mmap` for allocations of at least 1 MiB. Tree construction and repacking can release consumed pages in batches. On Linux with glibc, `AgMallocTuner` adjusts the process-wide arena limit and mmap and trim thresholds. After releasing `transient_rep` or completing a batch of fixed-gate rebuilds, `ag_trim_heap()` calls `malloc_trim(0)` to try to reclaim free heap pages.
 
-**What can run concurrently?** An `RLock` serializes native calls on the same Python instance. Direct C ABI callers must exclude other access while editing, rebuilding, or freeing a handle. Within a session, `scores_mu` protects training totals, `gains_mu` serializes fast unbounded-order perturbation batches, and `rep_mu` permits concurrent readers of the position tables but requires exclusive access to transfer ownership.
+**What can run concurrently?** An `RLock` serializes native calls on the same Python instance. Direct C ABI callers must exclude other access while editing, rebuilding, or freeing a handle. Within a session, `scores_mu` protects training totals, `gains_mu` serializes shared scans for higher-order perturbations, and `rep_mu` permits concurrent readers of the position tables but requires exclusive access to transfer ownership.
 
 The native thread count is clamped to 1–256. The process-wide pool runs one parallel job at a time. Nested calls run sequentially on the calling worker. Block partitioning can leave empty trailing shards. `parallel_bucket_sort_desc` prepares a zeroed histogram for every shard before dispatch, so the prefix sum can read all shards uniformly.
 
@@ -634,8 +637,8 @@ For `900M`, section padding totals 350 B. Subtract the probability arrays from t
 
 | Corpus | Position index (bytes) | Estimated index size | Peak fit `VmHWM` | Steady-state `VmRSS` |
 | :--- | :--- | ---: | ---: | ---: |
-| `96M` | `3M + Q` | 92.88 | 711.93 | 442.68 |
-| `300M` | `3M + 2Q` | 295.15 | 1,913.42 | 974.70 |
-| `900M` | `4M + Q` | 1,141.43 | 5,886.64 | 2,806.14 |
+| `96M` | `3M + Q` | 92.88 | 712.54 | 440.79 |
+| `300M` | `3M + 2Q` | 295.15 | 1,915.44 | 974.70 |
+| `900M` | `4M + Q` | 1,141.43 | 5,886.76 | 2,806.07 |
 
 The `96M` position index takes 92.88 MiB, within the 256 MiB retention budget. `fit()` keeps it after calibration. The `300M` and `900M` estimates exceed 256 MiB but stay within 2,048 MiB, so fitting builds the tables and releases `transient_rep` after calibration. After `load()`, all three models reconstruct position states on demand. Resident memory then depends on the mapped pages accessed and the workspaces used by queries.

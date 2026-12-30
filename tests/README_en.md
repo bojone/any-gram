@@ -15,7 +15,7 @@ python3 -B -m unittest discover -s tests -v
 python3 -B tests/check_docs.py
 ```
 
-The [unit test suite](test_any_gram.py) has 8 classes and 83 cases. A complete pass ends with `Ran 83 tests` and `OK`. To run one class or case, pass a class name or `ClassName.method_name` after the script name. These commands run the scoring tests and the worked example in [Section 3.1](#31-numerical-check-of-a-unigram-replacement), respectively:
+The [unit test suite](test_any_gram.py) has 8 classes and 88 cases. A complete pass ends with `Ran 88 tests` and `OK`. To run one class or case, pass a class name or `ClassName.method_name` after the script name. These commands run the scoring tests and the worked example in [Section 3.1](#31-numerical-check-of-a-unigram-replacement), respectively:
 
 ```bash
 python3 -B tests/test_any_gram.py TestScoring
@@ -26,7 +26,7 @@ python3 -B tests/test_any_gram.py TestPerturbation.test_order1_closed_form_analy
 
 **Documentation only.** [`check_docs.py`](check_docs.py) uses only the Python standard library. It checks math markup, relative links and anchors, translation pairs, Python and C++ examples, source section references and version numbers. Two checks tie the documentation directly to the tests and API:
 
-- Count the `test_` methods in `test_any_gram.py` and compare the count with the number in `Ran 83 tests` in each test manual. The table below breaks down the total by class.
+- Count the `test_` methods in `test_any_gram.py` and compare the count with the number in `Ran 88 tests` in each test manual. The table below breaks down the total by class.
 - Check the parameter tables in both guides: `base_params` must be `float64[7, 4, 3]` and `cache_params` must be `float64[324]`. The checker also examines parameter array names and any stated dimensions throughout the documentation. [Section 4.1](#41-consistency-across-save-and-load) shows how to convert stored normalized gates to the discounts exposed by the API.
 
 Run the examples to verify numerical output and inspect the rendered pages to check figures and equation layout.
@@ -43,7 +43,7 @@ Run the examples to verify numerical output and inspect the rendered pages to ch
 | :--- | :--- | ---: |
 | How do token costs give [totals, BPB and perplexity](#22-token-losses-and-aggregate-scores)? What changes after exclusion or shuffling? | `TestScoring` | 11 |
 | Do [next-token probabilities](#21-consistency-of-next-token-probabilities-and-token-losses) explain the final token's cost and [sampling frequencies](#23-generation-and-sampling-checks)? | `TestNtpGen` | 2 |
-| How many bits does a split or merge save? [Which reference should I use](#32-validation-of-recalibration-and-fast-estimation) for fast estimates? | `TestPerturbation` | 34 |
+| How many bits does a split or merge save? [Which reference should I use](#32-validation-of-recalibration-and-fast-estimation) for fast estimates? | `TestPerturbation` | 39 |
 | Do [parameters and scores survive reloading](#41-consistency-across-save-and-load)? How does the loader handle [damaged and legacy files](#42-file-corruption-and-load-time-validation)? | `TestPersistence` | 8 |
 | What happens when the same documents arrive in [different input formats](#51-model-and-input-boundaries)? | `TestCoreAPI` | 10 |
 | How do [shared models, concurrent saves and child processes](#52-threads-and-processes) behave? | `TestConcurrency` | 3 |
@@ -145,7 +145,7 @@ For sampling, fix a prefix and draw one token for each of 10,000 seeds per setti
 | `test_loo_repeated_pair_blocks_across_sep`, `test_detect_own_corpus_oob_token_equals_vocab_raises` | Compare scores for `[a, b, a, b]` with two copies of the scores for `[a, b]`. Separately, an input ID equal to the vocabulary size must raise `ValueError`. |
 | `test_tiny_loo_miss_keeps_base_and_cache_credit`, `test_implicit_tail_full_length_and_geometric_credit` | Long chains of misses must still affect both base and cache gates. Recompute the last gate $`g`$ from a geometric sum, then check that the probabilities of the same missed token after prefixes of length 128 and 64 have ratio $`g^{64}`$. |
 | `test_repetitive_corpus_and_long_prefix_sampling` | Extrapolate from a prefix of length 512 to 4,000 and check the probability floor. Scale the short prefix's sampling temperature by the ratio of log probabilities. Compare the draws for 32 seeds with those for the long prefix at temperature 1,000. |
-| `test_loo_lightweight_rename`, `test_unigram_cache_loo_numerator_and_zero_owner_accuracy` | Renaming a token to an unused ID within the vocabulary should give zero delta at order 3 under leave-one-out scoring. For the unigram cache, compare fast split estimates with recalibrated deltas and check the effect of thread count. |
+| `test_loo_lightweight_rename`, `test_unigram_cache_loo_numerator_and_zero_owner_accuracy` | Renaming a token to an unused ID within the vocabulary should give zero delta at order 3 under leave-one-out scoring. For the unigram cache, compare split deltas at fixed and recalibrated gates and check the effect of thread count. |
 | `test_cache_match_history_and_split_octaves`, `test_cache_bridge_self_containing_rule_finite_and_stable` | Swap two new tokens to cancel common costs, then recompute the remaining terms from match history and depth bins. For rules containing the source on the right, require finite deltas and agreement between batch and individual results. |
 
 **How can I check the calibration gradient?** `test_meta_init_one_step_and_pullback` first verifies the seed, vocabulary and output digests and the task ranges in the [recipe](../tools/README_en.md#reproducing-the-built-in-table). It then runs two checks on a synthetic task:
@@ -180,7 +180,7 @@ Reload the same saved model for each rule and compare the change in `train_bits(
 
 **`test_unigram_loo_across_batches`**
 
-A batch of 1,025 distinct merges, one split and one duplicate crosses the 1,024-rule boundary for multi-token matches. The reference recomputes each leave-one-out probability directly from the rewritten documents. Both `exact` settings must agree within $`10^{-11}`$ bits.
+One batch of 1,025 distinct merges, a split and a duplicate checks vocabulary growth and the placement of duplicate results. The reference recomputes each leave-one-out probability directly from the rewritten documents. Both `exact` settings must agree within $`10^{-11}`$ bits.
 
 ### 3.2 Validation of recalibration and fast estimation
 
@@ -191,13 +191,41 @@ A batch of 1,025 distinct merges, one split and one duplicate crosses the 1,024-
 | Changes in counts and contexts | Frozen-gate delta $`\Delta_{\mathrm{fix}}`$ | Rebuild the index on the edited corpus. `_fixed_gates` copies parameter section `0x200` from the original file, retaining all 408 gates. Rescore the entire corpus and subtract the original total. |
 | The combined effect of editing and recalibration | Refit delta $`\Delta_{\mathrm{refit}}`$ | Apply `replace()` to a separate model and use the difference in `train_bits()` to check `exact=True`. The unigram base model admits the direct count formula in Section 3.1. |
 
-For a fast estimate $`\widehat\Delta`$, the difference $`\Delta_{\mathrm{fix}}-\widehat\Delta`$ measures estimation error with the gates frozen. The difference $`\Delta_{\mathrm{refit}}-\Delta_{\mathrm{fix}}`$ measures the effect of recalibration. For rules within the vocabulary, a finite `order >= 2` with `exact=False` gives the frozen-gate reference at that order. For new IDs, consult the [dispatch table](../docs/perturbation_en.md#14-evaluation-paths-for-rule-batches). The correlation and decision thresholds below apply to these particular tests. See [Benchmarks §4.2](../docs/benchmarks_en.md#42-checking-48-individual-rules) for errors on corpus data.
+For a fast estimate $`\widehat\Delta`$, the difference $`\Delta_{\mathrm{fix}}-\widehat\Delta`$ measures estimation error with the gates frozen. The difference $`\Delta_{\mathrm{refit}}-\Delta_{\mathrm{fix}}`$ measures the effect of recalibration. The correlation and decision thresholds below apply to these particular tests. See [Benchmarks §4.2](../docs/benchmarks_en.md#42-checking-48-individual-rules) for errors on corpus data.
+
+**When should I score rules individually?** At finite orders, `exact=False` keeps the original gates even when the vocabulary grows. `_fixed_deltas` passes one rule per call to obtain the full frozen-gate delta at that order. To check an unbounded estimate, choose a finite order strictly greater than every document length before and after the edit. Neither corpus then reaches the raw-count layer. A batch can still return estimates even at such a high order.
+
+**How do I exercise the shared scan?** Discard rules with no matches or identical sides, then deduplicate by both token sequences. Let `K` count the remaining rules that pass length, count and work checks. The stream length `M` includes separators: add the token count, the document count and 1. At finite orders of two or more, `exact=False` attempts a shared scan when `M >= 4`, `K >= 2` and `K * M > 16384`. If any condition fails, the engine computes full deltas. In a shared batch, it still computes the full delta for each ineligible or flagged rule. See the [dispatch table](../docs/perturbation_en.md#14-evaluation-paths-for-rule-batches).
+
+#### Finite orders: frozen gates and batch estimates
+
+**`test_finite_single_vocab_growth_fixed_gates`**
+
+Merging `[0, 1]` into `[7]` grows the vocabulary from 4 to 8. Pass the new size to `_fixed_gates` and check both gate arrays against the original model element by element. At orders 2 and 6, for all four combinations of `loo` and `cache`, the single-rule delta must match the rebuilt reference within $`10^{-10}`$ bits. Append an identity rule, an unmatched rule and a duplicate of the original rule, in that order. There is still only one effective rule. The batch must return the original delta, 0, 0 and the original delta.
+
+**`test_finite_batch_implicit_suffixes`**
+
+Repeat `[0, 1, 2, 3, 4, w]` twice per document and take 3 copies of each document. The 64 values of `w` are interchangeable, so one rebuild gives a reference for all 64 splits `[w] → [5, 6]`. At the second match, the order-6 query uses only the last 5 tokens of context but must retain the shorter continuation layers in the same compressed state. The leave-one-out base deltas must agree within $`10^{-6}`$ bits at both index widths.
+
+**`test_finite_implicit_top_and_long_rule_fallback`**
+
+Three documents share a six-token sequence followed by `2`, `0` and `1`, respectively. The five-token top row at order 6 is implicit in the state for this sequence. With the first document held out, splitting `[0] → [2, 3]` gives the row an occurrence of follower `2` in the second document. Adding 8,192 empty documents keeps the token count at 24. With two effective rules, `K * M = 2 * 8220 = 16440`. With either cache setting, the estimate and rebuilt delta must both be negative and differ by at most 1 bit. On this input the difference stays nonzero when rounded to 6 decimal places, making a full-batch recount detectable.
+
+Next, put a rule with 257 tokens on the right, including the new ID `16`, at the front of the batch. Duplicate this rule and one ordinary split. The rule exceeding the 256-token limit gets an individual recount. Both copies must agree with the expanded-vocabulary rebuild within $`10^{-10}`$ bits. The ordinary splits and the duplicate must match their original batch values exactly.
+
+**`test_finite_batch_top_after_expansion`**
+
+For each of 64 document-start markers, a split and a multi-token replacement produce the same edit. Each rule grows 5 documents from 6 to 9 tokens, so only the edited corpus reaches the raw-count layer at order 9. Test orders 2, 3, 6, 9 and `2**31 - 1` with all four combinations of `loo` and `cache`. All 128 deltas must agree with the frozen-gate reference within 0.05 bits. The reference for the highest order uses full unbounded scoring. At order 9, `exact=True` must also agree with an independent refit within $`10^{-9}`$ bits.
+
+**`test_finite_batch_nonoverlapping_empty_fold`**
+
+The only nonempty document contains 64 types in runs of 5. With `loo=0`, holding it out gives a uniform base costing 7 bits per token for a vocabulary of 128. Merging two disjoint pairs in one run saves 14 bits. Expanding each occurrence of one type into itself followed by another token costs 35 extra bits. Merging into ID `255` makes all 318 remaining tokens cost 8 bits each, giving a delta of $`318\times8-320\times7=304`$ bits. Check all 192 rules at orders 2, 6, 12, `2**31 - 1` and unbounded order within $`10^{-10}`$ bits. Also check the values returned for duplicate, unmatched and identity rules.
 
 #### Count updates and split decisions
 
 **`test_bigram_delta_matches_fixed_gate_rebuild`**
 
-Apply each of 4 rules with `bytes.replace()` to each document. Rebuild the index, copy both gate arrays from the original model and recompute the bigram score. Repeat on a single thread with an extra document containing all 256 bigrams over a 16-token vocabulary to exercise table growth and count restoration between documents and rules. For all 4 combinations of `loo` and `cache`, the shared-count delta must match the rebuilt result within $`10^{-10}`$ bits.
+Apply each of 4 rules with `bytes.replace()` to each document. Rebuild the index, copy both gate arrays from the original model and recompute the bigram score. Repeat on a single thread with an extra document containing all 256 bigrams over a 16-token vocabulary to cover a vocabulary in which all successor pairs occur. For all 4 combinations of `loo` and `cache`, the small-batch recount must match the independent reference within $`10^{-10}`$ bits.
 
 **`test_wide_cross_document_depth`**
 
@@ -207,7 +235,7 @@ A suffix state can represent several match depths. In a 64-bit index, construct 
 
 Apply `[20] → [1, 2]` to 80 synthetic documents. In each mode, use `replace()` on a separate model and subtract the original `train_bits()` from the new total. The difference must agree with `delta_bits(..., exact=True)` within $`10^{-8}`$ bits. Both paths use unbounded order, `loo=1`, and one thread.
 
-Next use 20 splits. Pearson correlation measures the linear relationship between the two sets of deltas. Decision agreement measures how often both results give the same answer to $`\Delta\lt0`$. Compare the fast estimates at unbounded order with each reference:
+Next use 20 splits. Each document starts with 150 tokens. Splitting one type into two tokens per occurrence gives at most 300 tokens per document, so `_fixed_deltas` can compute the frozen-gate reference one rule at a time at order 364. Pearson correlation measures the linear relationship between the two sets of deltas. Decision agreement measures how often both results give the same answer to $`\Delta\lt0`$. Compare the fast estimates at unbounded order with each reference:
 
 | Reference | Pearson correlation | Decision agreement, base | Decision agreement, cache enabled |
 | :--- | ---: | ---: | ---: |
@@ -262,6 +290,12 @@ Five documents share a 1,024-token block, long enough for a final-token probabil
 
 Use a long single-token run, an interrupted three-token period, and a run padded with 100,000 unrelated tokens. Independently rebuild the edited corpus and install the original 408 gates to compute the full bit difference. In a mixed batch, the flagged split and its duplicate must match this reference, and the other rules must match separate evaluation. Both cache modes use an absolute tolerance of $`10^{-8}`$ bits. A separate case reverses the training documents with exclusion disabled and checks that the split delta agrees within $`10^{-10}`$ bits when the local row has no recorded overlap.
 
+**Which splits need a recount on BF16 overflow?** The same test uses three documents at unbounded order with a shared sequence followed by `2`, `0` and `1`, respectively. The first document contains the sequence and its follower once for length 2,048 and twice for length 4,096. With that document held out, the probability of `2` is tiny. The coefficient measuring how a change in follower count affects the loss can exceed the largest finite value in the 16-bit BF16 format. Such coefficients use logarithmic encoding. A rule that has matches in only one document and uses such an extreme coefficient receives a frozen-gate recount.
+
+`[0] → [2, 3]` adds `2` as a follower of the long sequence, while the control `[0] → [3, 2]` adds `3`. The first split and its duplicate must match the rebuilt reference within $`10^{-8}`$ bits. The other two rules must agree within the same tolerance with their results in a separate two-rule batch. The control must differ from its own rebuilt reference by more than $`10^{-6}`$ bits, confirming that it still uses the estimate. Both cache settings must meet these conditions.
+
+Add a second document with successor `0`, so two documents supply the source token. Choose vocabulary sizes for which rounding $`32\log_2\alpha`$ gives consecutive integers. The estimated cost at finite and unbounded orders must fall by $`1/32`$ bit within $`10^{-6}`$ bit.
+
 **`test_sparse_dense_frequent_row_parity`**
 
 Insert periodic high-frequency tokens in 500 documents of 1,024 tokens each (`V=4,096`). Start with 12 splits for a sparse batch ($`12\times 24\lt V`$) and append 168 rules for a dense batch ($`180\times 24\ge V`$). Use one and four threads for three `(loo, cache)` settings: `(1, False)`, `(1, True)`, and `(-1, True)`. For the first 12 rules, compare sparse against dense and one thread against four, with relative tolerance $`10^{-6}`$ and absolute tolerance $`10^{-4}`$ bits.
@@ -281,13 +315,13 @@ A generator reuses the same pair of arrays for successive rules. Compare its res
 
 Test the unbounded base. Splits whose right side contains the source stay on the fast path; values must be finite and correlate with `exact=True` above 0.90. A batch containing a 260-token right side falls back to recalibration, and the maximum absolute difference from `exact=True` must be below $`10^{-10}`$ bits. For splits into two identical tokens, correlation between fast estimates and recalibration must exceed 0.90. The batch with a 64-token right side is checked for finite values only. See the [dispatch table](../docs/perturbation_en.md#14-evaluation-paths-for-rule-batches).
 
-**`test_order1_independent_cache_and_fast_perturb`**
+**`test_order1_independent_cache_and_fixed_perturb`**
 
-Choose a set of topic tokens from a vocabulary of 96 for each document and make them frequent within that document. Use 80 documents of 90 tokens each to check the independent unigram cache and its fast perturbation path, `dispatch_unigram_cache_gains`:
+Choose a set of topic tokens from a vocabulary of 96 for each document and make them frequent within that document. Use 80 documents of 90 tokens each to check the unigram cache, token scores and perturbation results:
 
 - All 324 gates in `cache_params` must be finite and lie in $`(0, 1)`$. Compare the two groups of gates in the final 11 entries with the corresponding groups for within-document token frequencies at higher orders. Both groups must show differences.
 - With the cache enabled, compare token costs from `ntp()` and `bits(..., token_wise=True)` at orders 1 and 2 and at unbounded order. The maximum absolute difference must be below $`10^{-12}`$ bits. On this corpus, enabling the cache must reduce leave-one-out training loss at order 1.
-- For 20 splits at `order=1, cache=True` under both `loo` values, the default and explicit `exact=False` deltas must differ by less than $`10^{-11}`$ bits. Pearson correlation between fast and `exact=True` deltas must exceed 0.99, and at least 95% of split decisions must agree.
+- For 20 splits at `order=1, cache=True` under both `loo` values, the default and explicit `exact=False` deltas must differ by less than $`10^{-11}`$ bits. Pearson correlation between fixed-gate and `exact=True` deltas must exceed 0.99, and at least 95% of split decisions must agree.
 
 Also expand each token of `[0, 0]` into 256 copies of `0` or 256 copies of `1`. The training fold is empty and each nonempty prefix has one type. Compute the cost of the 510 additional positions directly from the unigram gates to check the multiplicity limit for repeated pieces and self-containing splits. The absolute tolerance is $`10^{-10}`$ bits.
 

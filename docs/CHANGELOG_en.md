@@ -32,7 +32,7 @@ The old `score()` returned both total bits and the token count. `bits()` returns
 ### Sequence replacement and corpus editing
 
 - **Evaluate.** The old return values were `left_gain, right_gain, counts`, giving a deletion cost of `-(left_gain + right_gain)`. The new `delta_bits()` returns the cost after each edit minus the cost before it. Negative values indicate savings. `delta_bpb()` divides by the original byte count. Each rule acts independently on the same training corpus.
-- **Verify.** The unbounded-order fast path supports mixed batches of splits, merges, boundary shifts and rules introducing new IDs. Use `exact=True` to check candidates individually. See the [mixed batch example](guide_en.md#4-sequence-replacement-and-corpus-editing) and [error decomposition](perturbation_en.md#22-fixed-parameter-and-refitted-references).
+- **Screen and verify.** A batch can mix splits, merges, boundary shifts and rules introducing new IDs. At every finite order, `exact=False` keeps the original gates. Order one gives the full delta for each rule. From order two to unbounded order, rules can share a scan to estimate deltas. Use `exact=True` to recalibrate and check each rule individually. See the [mixed batch example](guide_en.md#4-sequence-replacement-and-corpus-editing) and [error decomposition](perturbation_en.md#22-fixed-parameter-and-refitted-references).
 - **Apply.** `replace()` edits non-overlapping matches from left to right within each document. Successive edits take effect in order. The next operation requiring the index triggers one rebuild and calibration. BytePiece 1.0.2 scores splits through native callbacks with the document-prefix cache enabled by default for higher-order pruning.
 
 ### Calibration and storage

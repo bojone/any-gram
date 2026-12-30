@@ -2,7 +2,7 @@
 
 # Benchmarks
 
-With the tokenizer and the 24 MB held-out set fixed, increasing the training corpus from 96 MB to 900 MB reduced the unbounded base model’s bits per byte (BPB) from 1.848738 to 1.473325. On the 900 MB model, enabling the document-prefix cache reduced BPB to **1.165945** and increased the time to score the full set from 0.266 to 0.358 seconds.
+With the tokenizer and the 24 MB held-out set fixed, increasing the training corpus from 96 MB to 900 MB reduced the unbounded base model’s bits per byte (BPB) from 1.848738 to 1.473325. On the 900 MB model, enabling the document-prefix cache reduced BPB to **1.165945** and increased the time to score the full set from 0.306 to 0.415 seconds.
 
 | What varies? | What stays fixed? | Where to look |
 | :--- | :--- | :--- |
@@ -62,21 +62,23 @@ The three size columns answer different questions. **Peak resident memory** (`Vm
 
 | Training set | `fit()` (s) | VmHWM (MiB) | VmRSS (MiB) | Model file (MiB) |
 | :--- | ---: | ---: | ---: | ---: |
-| 96M | 1.732 | 712 | 443 | 298.425 |
-| 300M | 5.513 | 1,913 | 975 | 896.918 |
-| 900M | 18.505 | 5,887 | 2,806 | 2,758.155 |
-| byte96M | 8.124 | 2,143 | 829 | 781.511 |
+| 96M | 1.715 | 713 | 441 | 298.425 |
+| 300M | 5.906 | 1,915 | 975 | 896.918 |
+| 900M | 19.348 | 5,887 | 2,806 | 2,758.155 |
+| byte96M | 8.761 | 2,140 | 829 | 781.511 |
 
-We saved each model once. File sizes include the training corpus, the index and all 408 gates. For all four `.agm` files, the measured length matched the byte count computed from the [section directory and alignment rules](implementation_en.md#72-file-size-accounting).
+File sizes include the training corpus, the index and all 408 gates. For all four `.agm` files, the measured length matched the byte count computed from the [section directory and alignment rules](implementation_en.md#72-file-size-accounting).
 
-| Training set | `save()` (s) | `load()` (ms) | `load(verify=True)` (ms) |
-| :--- | ---: | ---: | ---: |
-| 96M | 0.317 | 7.2 | 15.6 |
-| 300M | 0.495 | 22.0 | 57.0 |
-| 900M | 1.269 | 62.6 | 161.0 |
-| byte96M | 0.388 | 28.4 | 59.0 |
+**Storage and model state.** Each freshly fitted model was saved to a shared filesystem. We then loaded and verified the file and saved the mapped model to local `tmpfs`. We timed each write once. Both files were byte-identical. Network traffic and other jobs can affect shared storage timings.
 
-In the same process we loaded each file three times per setting and report the median time until `load()` returned. File pages may already be in the operating system cache. The default loader maps the file and checks the structure and parameter bounds. `verify=True` adds a full-file checksum and further index checks. Both modes reproduced every gate value and the unbounded held-out BPB with and without caching.
+| Training set | Shared `save()` (s) | `save()` tmpfs (s) | `load()` (ms) | `load(verify=True)` (ms) |
+| :--- | ---: | ---: | ---: | ---: |
+| 96M | 0.191 | 0.108 | 7.4 | 18.5 |
+| 300M | 1.261 | 0.314 | 21.5 | 52.4 |
+| 900M | 14.221 | 1.113 | 62.8 | 170.5 |
+| byte96M | 3.792 | 0.285 | 41.1 | 60.1 |
+
+In the same process we loaded each file from shared storage three times per setting and report the median time until `load()` returned. File pages may already be in the operating system cache. The default loader maps the file and checks the structure and parameter bounds. `verify=True` adds a full-file checksum and further index checks. Both modes reproduced every gate value and the unbounded held-out BPB with and without caching.
 
 ### 2.2 Large corpora and index widths
 
@@ -117,14 +119,14 @@ Each row reports median time over three `bpb()` calls on the entire held-out set
 
 | Training set | Setting | Overall BPB ↓ | Reduction | Chinese | English | Code | Time (s) |
 | :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: |
-| 96M | Base | 1.848738 | — | 2.033278 | 1.806767 | 1.705850 | 0.139 |
-| 96M | Base + Cache | 1.378904 | 25.41% | 1.670684 | 1.515031 | 0.950511 | 0.233 |
-| 300M | Base | 1.664553 | — | 1.900999 | 1.668790 | 1.423469 | 0.171 |
-| 300M | Base + Cache | 1.276641 | 23.30% | 1.581982 | 1.422059 | 0.825376 | 0.270 |
-| 900M | Base | 1.473325 | — | 1.735326 | 1.557467 | 1.126745 | 0.266 |
-| 900M | Base + Cache | 1.165945 | 20.86% | 1.474187 | 1.348827 | 0.674311 | 0.358 |
-| byte96M | Base | 1.846123 | — | 2.040703 | 1.805405 | 1.691925 | 0.771 |
-| byte96M | Base + Cache | 1.416990 | 23.25% | 1.728643 | 1.541673 | 0.980136 | 1.138 |
+| 96M | Base | 1.848738 | — | 2.033278 | 1.806767 | 1.705850 | 0.159 |
+| 96M | Base + Cache | 1.378904 | 25.41% | 1.670684 | 1.515031 | 0.950511 | 0.242 |
+| 300M | Base | 1.664553 | — | 1.900999 | 1.668790 | 1.423469 | 0.207 |
+| 300M | Base + Cache | 1.276641 | 23.30% | 1.581982 | 1.422059 | 0.825376 | 0.293 |
+| 900M | Base | 1.473325 | — | 1.735326 | 1.557467 | 1.126745 | 0.306 |
+| 900M | Base + Cache | 1.165945 | 20.86% | 1.474187 | 1.348827 | 0.674311 | 0.415 |
+| byte96M | Base | 1.846123 | — | 2.040703 | 1.805405 | 1.691925 | 0.810 |
+| byte96M | Base + Cache | 1.416990 | 23.25% | 1.728643 | 1.541673 | 0.980136 | 1.277 |
 
 **Compare cache settings at a fixed training size.** On 900M, enabling the cache lowered overall BPB by 20.86%. Code showed the largest relative reduction of the three domains, from 1.126745 to 0.674311 (40.15%).
 
@@ -170,15 +172,15 @@ The next table gives scoring time for the full set in milliseconds, with **Base 
 
 | Order | 96M | 300M | 900M | byte96M |
 | :--- | ---: | ---: | ---: | ---: |
-| 1 | 7.6 / 12.8 | 8.2 / 11.7 | 7.4 / 12.2 | 18.0 / 30.5 |
-| 2 | 59.4 / 76.3 | 78.2 / 75.7 | 79.2 / 93.8 | 95.5 / 158.6 |
-| 3 | 88.6 / 130.8 | 106.4 / 135.6 | 143.1 / 179.3 | 150.0 / 262.2 |
-| 4 | 107.8 / 168.4 | 139.6 / 199.3 | 192.4 / 269.2 | 225.8 / 390.7 |
-| 5 | 121.4 / 186.0 | 154.5 / 225.5 | 225.6 / 319.7 | 300.4 / 510.5 |
-| 6 | 133.3 / 211.4 | 164.7 / 234.9 | 245.9 / 340.1 | 389.0 / 639.7 |
-| 8 | 140.8 / 223.0 | 169.8 / 253.4 | 262.3 / 363.0 | 508.5 / 818.6 |
-| 16 | 142.1 / 232.4 | 171.6 / 259.7 | 273.4 / 358.0 | 738.3 / 1159.1 |
-| ∞ | 139.4 / 232.8 | 171.3 / 269.7 | 265.7 / 358.2 | 770.7 / 1137.8 |
+| 1 | 10.0 / 16.8 | 10.1 / 16.3 | 9.0 / 14.9 | 20.4 / 36.3 |
+| 2 | 60.9 / 88.5 | 72.1 / 88.8 | 89.2 / 101.5 | 100.2 / 166.7 |
+| 3 | 98.1 / 142.6 | 125.3 / 160.7 | 179.6 / 202.5 | 157.0 / 276.7 |
+| 4 | 125.4 / 186.6 | 172.3 / 217.4 | 227.1 / 291.3 | 244.0 / 413.0 |
+| 5 | 140.1 / 213.3 | 181.0 / 245.9 | 260.4 / 344.4 | 317.7 / 555.1 |
+| 6 | 150.7 / 227.2 | 194.8 / 265.8 | 291.9 / 350.6 | 404.0 / 699.8 |
+| 8 | 163.2 / 236.5 | 194.3 / 282.9 | 312.6 / 373.5 | 565.2 / 903.1 |
+| 16 | 161.5 / 239.6 | 207.9 / 289.7 | 319.8 / 412.1 | 832.7 / 1184.8 |
+| ∞ | 158.5 / 242.3 | 207.3 / 293.2 | 305.9 / 414.5 | 810.4 / 1277.2 |
 
 ## 4. Batched splits: speed and accuracy
 
@@ -186,18 +188,24 @@ The next table gives scoring time for the full set in milliseconds, with **Base 
 
 For each multi-byte token observed in training, we excluded the token itself and used dynamic programming to find the decomposition with the highest sum of BytePiece scores over the remaining vocabulary. Each source token has one rule that preserves its original bytes. `K` counts rules. For 300M we also drew 60 rules without replacement from the full list sorted by source ID, using `np.random.default_rng(42)`.
 
-Each batch and setting starts in a fresh process that loads the model file. Timing covers one call to `delta_bits(rules, order='inf', loo=1, exact=False, cache=...)`. Memory columns report the process high-water mark `VmHWM` through the end of the call. Each rule applies independently to the same original corpus.
+All rows use the same fixed vocabulary. Each order and cache setting starts in a fresh process that loads the corresponding model. We time one call to `delta_bits(rules, order=n, loo=1, exact=False, cache=...)`. Memory columns report the process high-water mark `VmHWM` through the end of the call. Each rule applies independently to the original corpus.
 
-| Training set | K | Base (s) | + Cache (s) | Base (MiB) | + Cache (MiB) |
-| :--- | ---: | ---: | ---: | ---: | ---: |
-| 96M | 28,297 | 5.17 | 7.73 | 834 | 913 |
-| 300M | 60 | 4.28 | 5.39 | 1,134 | 1,278 |
-| 300M | 28,977 | 19.09 | 27.04 | 2,316 | 2,304 |
-| 900M | 29,551 | 71.70 | 96.54 | 6,765 | 6,764 |
+| Training set | K | Order | Base (s) | + Cache (s) | Base (MiB) | + Cache (MiB) |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 96M | 28,297 | 6 | 6.94 | 11.79 | 845 | 969 |
+| 96M | 28,297 | ∞ | 5.06 | 7.61 | 831 | 914 |
+| 300M | 60 | 6 | 4.73 | 6.06 | 1,196 | 1,346 |
+| 300M | 60 | ∞ | 4.06 | 5.22 | 1,143 | 1,285 |
+| 300M | 28,977 | 6 | 27.04 | 41.13 | 2,262 | 2,335 |
+| 300M | 28,977 | ∞ | 19.38 | 27.32 | 2,313 | 2,344 |
+| 900M | 29,551 | 6 | 104.69 | 149.88 | 6,607 | 6,590 |
+| 900M | 29,551 | ∞ | 71.89 | 97.99 | 6,777 | 6,762 |
 
-On 300M, increasing the batch from 60 to 28,977 rules (about 483×) increased scoring time by 4.46× for Base and 5.02× for Base + Cache. Each batch shares one corpus scan across rules, but the two batches use different [accumulator layouts](implementation_en.md#44-accumulator-addressing-and-precision): sparse for 60 rules ($`24K \lt V`$) and dense for the full batch ($`24K \ge V`$). Mixing in other rule types can also change the [evaluation path for the whole batch](perturbation_en.md#14-evaluation-paths-for-rule-batches).
+On 300M, increasing the batch from 60 to 28,977 rules (about 483×) increased unbounded-order scoring time by 4.78× for Base and 5.23× for Base + Cache. Each batch shares one corpus scan across rules, but the two batches use different [accumulator layouts](implementation_en.md#44-accumulator-addressing-and-precision): sparse for 60 rules ($`24K \lt V`$) and dense for the full batch ($`24K \ge V`$). Mixing in other rule types can also change the [evaluation path for the whole batch](perturbation_en.md#14-evaluation-paths-for-rule-batches).
 
-![Batch time on 16 threads and error and agreement for 48 rules against fixed gates and per-rule refits](assets/perf_perturbation_overview.svg)
+**Why can order six take longer?** For the same 29,551 rules on 900M, order six took 1.46× the unbounded time for Base and 1.53× with caching. Unbounded scoring can propagate probabilities along the continuation chain. Order six also reconstructs raw successor frequencies for edited five-token contexts. Several original contexts can map to one row, requiring their counts to be merged before choosing discount bins. See [Replacement perturbation §4.2](perturbation_en.md#42-left-side-local-replay-of-a-matched-block).
+
+![Unbounded-order batch time on 16 threads and error and agreement for 48 rules against fixed gates and per-rule refits](assets/perf_perturbation_overview.svg)
 
 ### 4.2 Checking 48 individual rules
 
@@ -205,7 +213,7 @@ The first 1,500 documents of 96M contain 898,518 tokens. We remapped the observe
 
 **Two references for one estimate.** For each rule, compute the leave-one-document-out cost over all 1,500 documents after the edit minus the cost before it. Compare the unbounded-order fast estimate (`exact=False`) with two references:
 
-- **Fixed gates:** `order=2**31-1, exact=False` rebuilds counts and scores the entire edited corpus with the original gates. The order exceeds the length of every document before and after the edit, and all IDs stay within the vocabulary. This isolates the error of the fast scoring approximation.
+- **Fixed gates:** call `lm.delta_bits([rule], order=2**31-1, exact=False, **opts)[0]` separately for each rule to recount and rescore the entire corpus with the original gates. The order exceeds every document length before and after the edit, so both predictions agree with unbounded order. This comparison isolates the error of the fast estimate.
 - **Per-rule refit:** `order='inf', exact=True` also recalibrates the gates. The difference from the estimate now includes the effect of recalibration. The two errors can reinforce or cancel each other. See [Perturbation §8](perturbation_en.md#8-fast-estimates-versus-per-rule-refits).
 
 Divide the absolute error for rule $`r`$ by its source count $`m_r`$, then take the unweighted mean or median across rules to get MAE or MedAE in bits per occurrence. Pearson and Spearman measure linear and rank correlation between the two sets of **total bit deltas**.
@@ -234,8 +242,8 @@ Each tokenizer re-encodes the training documents and the held-out set from §1. 
 
 | Pruning | Training (s) | Vocabulary | Held-out tokens | B/Tok ↑ | Base BPB ↓ | + Cache BPB ↓ |
 | :--- | ---: | ---: | ---: | ---: | ---: | ---: |
-| Base | 3.675 | 6,293 | 12,698,821 | 1.8910 | 2.039490 | 1.501554 |
-| Base + Cache | 4.286 | 10,382 | 10,202,232 | 2.3537 | 2.047105 | 1.486598 |
+| Base | 3.746 | 6,293 | 12,698,821 | 1.8910 | 2.039490 | 1.501554 |
+| Base + Cache | 4.264 | 10,382 | 10,202,232 | 2.3537 | 2.047105 | 1.486598 |
 
 On this corpus, Base pruning gave lower BPB under Base scoring, and cache-enabled pruning gave lower BPB under cache-enabled scoring. The latter retained 4,089 more vocabulary entries and reduced the held-out token count by 19.66%.
 
@@ -248,20 +256,20 @@ We loaded each model file with `n_threads=1` and passed the first 32 tokens of i
 
 | Training set | Base · μs | + Cache · μs | Base · tok/s | + Cache · tok/s |
 | :--- | ---: | ---: | ---: | ---: |
-| 96M | 69.44 | 70.10 | 14,571 | 16,597 |
-| 300M | 669.17 | 665.63 | 10,429 | 10,826 |
-| 900M | 80.09 | 71.32 | 6,005 | 6,860 |
-| byte96M | 9.22 | 10.04 | 198,142 | 148,175 |
+| 96M | 70.86 | 73.01 | 11,788 | 13,513 |
+| 300M | 687.49 | 719.61 | 8,564 | 8,835 |
+| 900M | 75.38 | 77.46 | 4,227 | 4,053 |
+| byte96M | 10.15 | 9.93 | 183,074 | 138,410 |
 
 **Why does the 300M row stand out?** The first table changes both the model and the prefix. To separate the two, we timed all nine combinations under Base scoring with the same warm-up and timing protocol. Each row below fixes the model. Each column fixes a 32-token prefix taken from the training set named in its heading.
 
 | Model | 96M (μs) | 300M (μs) | 900M (μs) |
 | :--- | ---: | ---: | ---: |
-| 96M | 69.85 | 477.38 | 69.04 |
-| 300M | 69.59 | 662.51 | 68.78 |
-| 900M | 69.71 | 945.84 | 70.84 |
+| 96M | 70.41 | 482.67 | 71.23 |
+| 300M | 73.38 | 706.82 | 72.37 |
+| 900M | 71.68 | 978.17 | 71.27 |
 
-All three models were slowest on the prefix from 300M. For the 300M model alone, latency ranged from 68.78 to 662.51 μs across prefixes. To compare models, read down one column or average over the same set of prefixes.
+All three models were slowest on the prefix from 300M. For the 300M model alone, latency ranged from 72.37 to 706.82 μs across prefixes. To compare models, read down one column or average over the same set of prefixes.
 
 **Probability checks.** For both settings on all four models, we tested prefixes of length 0, 1, 2, 4, 8, 16 and 32 in the first document, for 56 checks. The maximum absolute deviation of the probability sum from one was `4.44e-16`. The negative base-2 log probability of the observed next token differed from `bits(..., token_wise=True)` by at most `1.42e-14` bits.
 
@@ -327,10 +335,11 @@ def bench(train, test, n_bytes, vocab, rules, prefix, threads=2):
                 np.testing.assert_allclose(actual, expected[cache], rtol=1e-10)
 
         for cache in (False, True):
-            with AnyGram.load(path, n_threads=threads) as lm:
-                t = perf_counter()
-                deltas = lm.delta_bits(rules, loo=1, cache=cache)
-                print(cache, 'delta_bits (s), rules:', perf_counter() - t, len(deltas))
+            for order in (6, 'inf'):
+                with AnyGram.load(path, n_threads=threads) as lm:
+                    t = perf_counter()
+                    deltas = lm.delta_bits(rules, order=order, loo=1, cache=cache)
+                    print(order, cache, 'delta_bits (s), rules:', perf_counter() - t, len(deltas))
 
         with AnyGram.load(path, n_threads=1) as lm:
             for cache in (False, True):
