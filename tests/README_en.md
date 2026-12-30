@@ -15,7 +15,7 @@ python3 -B -m unittest discover -s tests -v
 python3 -B tests/check_docs.py
 ```
 
-The [unit test suite](test_any_gram.py) contains 79 cases in eight classes. It uses locally generated corpora and the bundled initialization recipe. A complete pass ends with `Ran 79 tests` and `OK`. The script accepts a class name or `ClassName.method_name`, as in this example for the unigram perturbation case in §3.1:
+The [unit test suite](test_any_gram.py) contains 83 cases in eight classes. It uses locally generated corpora and the bundled initialization recipe. A complete pass ends with `Ran 83 tests` and `OK`. The script accepts a class name or `ClassName.method_name`, as in this example for the unigram perturbation case in §3.1:
 
 ```bash
 python3 -B tests/test_any_gram.py TestPerturbation.test_order1_closed_form_analytical_exactness
@@ -35,7 +35,7 @@ The [documentation checker](check_docs.py) uses only the Python standard library
 | :--- | :--- | ---: |
 | Totals, per-token costs, BPB, perplexity, and document order | `TestScoring` | 11 |
 | Next-token probabilities or sampling | `TestNtpGen` | 2 |
-| Cost differences after replacement (including order-1 cache, general rules, and frequent-row parity) | `TestPerturbation` | 30 |
+| Cost differences after replacement (including order-1 cache, general rules, and frequent-row parity) | `TestPerturbation` | 34 |
 | Parameter section, parameter isolation, migration, and damaged files | `TestPersistence` | 8 |
 | Argument checks, input format, or edits | `TestCoreAPI` | 10 |
 | Sharing a model, threads, or child processes | `TestConcurrency` | 3 |
@@ -182,6 +182,10 @@ Compare a batch against separate calls for each rule on one thread. The maximum 
 
 Repeat a token every third position in 160 documents of 768 tokens each so a few rows receive many updates. Load the same model with one and four threads and compare the unbounded fast deltas for 512 splits. The absolute tolerance is $`10^{-3}`$ bits and the relative tolerance is $`3\times 10^{-5}`$.
 
+**`test_private_predecessor_thread_stability`**
+
+Merging `[2, 3]` into `[5]` removes a predecessor of `[1, 2]` found only in the document containing the match. On each of two corpora, compare the fast deltas from the same model with one and two threads to an absolute tolerance of $`10^{-4}`$ bits. The two-thread estimate and the fixed-gate rebuild must also agree on whether the merge saves bits.
+
 **`test_nonoverlapping_window_coverage`**
 
 Select disjoint occurrences of `[0, 3, 0]` from left to right in a periodic sequence. Move `[1, 2]` from just past the last valid window two positions further right. The difference between deltas for two rules that swap only these destination tokens must stay constant. Extending the window for a skipped match would omit the global contribution of `[1, 2]` at its first placement. Test both index widths with caching on and off.
@@ -199,6 +203,10 @@ Use pairs of identical documents with repeated source tokens. When the entire do
 **`test_long_chain_adjoint_capture`**
 
 Check fast perturbation attribution on long runs. On a 151-token run, combine a full layer-by-layer replay with the document-start cost changes computed independently from per-document counts and lengths, then compare sparse and dense batches on runs of 96 and 301 tokens across both index widths and all three fast scoring paths. The absolute tolerance is $`10^{-6}`$ bits.
+
+**`test_rounded_unit_probability_keeps_row_credit`**
+
+Five documents share a 1,024-token block, long enough for a final-token probability to round to 1. Replace one token midway through the block with each document's first token, leaving 512 shared tokens. With the same gates, check that the final-token cost rises from below $`10^{-15}`$ to above $`10^{-14}`$ bits while the fast delta for `[1] → [2, 3]` changes by at most $`10^{-8}`$ bits.
 
 **`test_split_overlapping_row_feedback`**
 
@@ -229,6 +237,10 @@ Also expand each token of `[0, 0]` into 256 copies of `0` or 256 copies of `1`. 
 **`test_general_prefix_and_source_support`**
 
 Use sources with several distinct predecessors. In the first corpus, shorten a sequence to its proper prefix. In the second, insert a token before every occurrence of the source. With either index width and with caching on or off, the fast estimate, full fixed-gate score difference and refit delta must all be negative in the first case and positive in the second. Repeating the initial token of eight singleton documents also checks that local replay and the global numerator correction do not count the same change twice.
+
+**`test_general_prefix_followers`, `test_general_right_count_coverage`**
+
+Contract three or four consecutive `0` tokens to a proper prefix of at least two tokens. Check base-model follower counts for contexts crossing the new boundary at different offsets. Then batch expansions or merges with the same source, leaving the right-hand token with a positive or zero count after exclusion. Check that local replay and global correction account for each change once across all three unbounded fast paths. Both tests compare against order-8 fixed-gate rebuilds with an absolute tolerance of $`10^{-10}`$ bits.
 
 **`test_general_full_target_right_context`, `test_general_adjacent_matches_have_one_boundary`**
 
@@ -358,13 +370,21 @@ Compare the exported `ag_*` declarations in the C++ source with all 18 bound sym
 
 ## 6. Native checks
 
-This optional check requires Linux and the corresponding GCC runtime libraries. Save the code as `smoke.cpp` in the project root. It includes the C++ engine directly. Two threads score the same model. After joining them, the program checks the perturbation value from §3.1 and releases the handle.
+This optional check requires Linux and the corresponding GCC runtime libraries. Save the code as `smoke.cpp` in the project root. It includes the C++ engine directly. The program checks bucket sorting with empty shards in a nested parallel call. It then scores the same model on two threads, checks the perturbation value from §3.1 and releases the handle.
 
 ```cpp
 #include <cassert>
 #include "any_gram/_core.cpp"
 
 int main() {
+    ag::parallel_for(2, 2, [](size_t, size_t, int) {
+        std::vector<uint32_t> order;
+        ag::PerturbTurboBase<uint32_t>::parallel_bucket_sort_desc(
+            16384, 2, 1, [](size_t i) { return i; }, order);
+        assert(order.size() == 16383);
+        for (size_t i = 0; i < order.size(); ++i) assert(order[i] == 16383 - i);
+    });
+
     const uint32_t ids[] = {0, 2, 0, 1}, lengths[] = {2, 2};
     ag::Session* model = nullptr;
     assert(!ag_new(ids, lengths, 2, 3, 2, &model));

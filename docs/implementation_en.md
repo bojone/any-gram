@@ -6,6 +6,8 @@ The Python interface calls the C++17 core through a C ABI. Each model handle ref
 
 [Algorithm](algorithm_en.md) derives the hierarchical gated model and one-pass stationary calibration. [Replacement perturbation](perturbation_en.md) describes batch rule evaluation. [Section 5](#5-model-file-format) specifies the `.agm` header, section directory and validation rules.
 
+**Upgrading from 0.1.3.** Version 0.2.0 stores the corpus, index, and calibrated gates together in `ANYGRAM2`. For an existing `ANYGRAM1` file, use the [converter](../tools/convert_v1.py) to recover the training corpus and refit the model ([§5.1](#51-fixed-header-modelheader-128-b)). The lifecycle below distinguishes model data from workspace used only during a call.
+
 ## 1. Model lifecycle and interface layers
 
 ![Fit or load a queryable model. An effective edit leaves a pending corpus until the next operation that needs the index.](assets/architecture_en.svg)
@@ -65,7 +67,7 @@ The numbers below refer to the section map at the top of [`_core.cpp`](../any_gr
 | `[4]` | Online document-prefix cache: `PatriciaTrie`, `TrieCursor`, and Turbo perturbation split/bridge helpers |
 | `[4b]` | `namespace gated`: 408-gate layout, `kSchemaTag`, 16-bit initialization table `kInitU16`, `eval_token`, `eval_ord1_cache`, and the projected fixed-point step `update` |
 | `[5]` | `ModelBase` and `CompactModel<IdxT>`: `[5.1]` compact layout, `[5.2]` root-1 edge ranges, quantile buckets, and reverse bitmap, `[5.3]` node and edge accessors, `[5.4]` `ExclTable`/`Cursor`, `[5.5]` LOO batch walks and `raw_buckets`, `[5.6]` scoring helpers, `[5.7]` sampling and prefix cursors, `[5.8]` gate calibration and scoring, `[5.9]` prediction and generation, `[5.10]` corpus rewriting, persistence, and hot/cold repacking, `[5.11]` `build_model` |
-| `[6]` | Batched perturbations: `[6.1]` `Unigram`, row and edge accumulators, `TaggedSink`, and `FastWriteCache`; `[6.2]` through `[6.7]` shared state, edge lookup, bridging, and global settlement in `PerturbTurboBase<IdxT>`; `[6.8]` per-token kernels and local scans in `PerturbTurboEngine<IdxT>`; `[6.9]` unified streaming scan for base and cache (`scan_corpus_impl`), `BigramDeltaEngine`, `dispatch_unigram_cache_gains`, and `AG_PART` explicit instantiation splits |
+| `[6]` | Batched perturbations: `[6.1]` `Unigram`, row and edge accumulators, and `FastWriteCache`; `[6.2]` through `[6.7]` `StateRef`, `CandidateIndex`, `GenIndex`, backoff bridges, and global settlement in `PerturbTurboBase<IdxT>`; `[6.8]` per-token scoring and reverse accumulation in `PerturbTurboEngine<IdxT>`; `[6.9]` unified scan (`scan_corpus_impl`), `BigramDeltaEngine`, `dispatch_unigram_cache_gains`, and `AG_PART` instantiation groups |
 | `[7]` | `Session` state machine (`std::variant<FittedState, PendingWords>`), `build_index`, `load_model_dispatch`, fitting, and the `extern "C"` interface |
 
 ## 2. Index structures and memory layout
@@ -83,7 +85,9 @@ Strings with identical end-position sets share a state (see [Algorithm §3](algo
 | `[S, L)` | Two occurrences: `Pair2` | 8 / 8–10 | `pair2.get(dst - S)` holds two end positions. Read neighboring tokens as needed. |
 | `[L, L + M)` | Implicit leaf | 0 / 0 | `dst - L` gives a corpus position directly. |
 
-**Compact `Pair2Store`.** `Pair2Store` chooses a single packed width for the entire table from the corpus length $`M`$, avoiding 32-to-64-bit doubling of two-occurrence storage. Each end position lies in $`[0, M)`$:
+Non-root explicit nodes represent strings with at least three occurrences. The perturbation engine calls them `Node3`. An edge lookup returns `0` for a miss; traversal starts at the root explicitly. A temporary `StateRef` uses two `IdxT` values (8 or 16 B total). For a pair, both are end positions. The three largest values of the second field encode an empty reference, an explicit node, or a leaf, outside the range of valid positions.
+
+**Compact `Pair2Store`.** A new model chooses one packed width for the entire table from the corpus length $`M`$. Each end position lies in $`[0, M)`$:
 
 - $`M \le 2^{32}`$: 32 bits per position, **8 bytes** per pair;
 - $`2^{32} \lt M \le 2^{36}`$: 36 bits per position, **9 bytes** per pair;
@@ -153,7 +157,7 @@ The overflow table uses 64-bit keys and values. The key is `8 * v + field`. Fiel
 
 ### 2.3 Edge table formats and width selection
 
-`EdgeStore` sorts each row by token ID. By default it scans rows of up to 12 edges linearly and uses binary search on longer rows. A single edge can live in the node itself if its label differs from `SEP` and the edge and counts fit. A 32-bit node has 6 B for an inline edge, supporting 5- and 6-byte layouts.
+`EdgeStore` sorts each row by token ID. `find_impl` narrows the search interval using the midpoint and a probe on either side, then checks the candidate label. A row of degree $`d`$ takes $`O(\log(d+1))`$ comparisons. A single edge can live in the node itself if its label differs from `SEP` and the edge and counts fit. A 32-bit node has 6 B for an inline edge, supporting 5- and 6-byte layouts.
 
 All 9 edge encodings are driven by a single descriptor table `kEdgeLayout` in `[1b]` (`width`, `dst_bits`, `lsh`, `s_key`, `dmask`, `vmask`). Write $`B=L+M`$ for the exclusive upper bound on destination IDs. `select_edge_mode(V, B)` selects the first matching format from the table below, with `tok` in the high bits and `dst` in the low bits.
 
@@ -185,20 +189,21 @@ For example, with $`V=50{,}000`$ and $`B=2^{28}`$, `Pack20_28` takes precedence.
 
 Let $`Q=8\lceil M/64\rceil`$ be the bytes in an $`M`$-bit bitmap. Mode 3 uses exactly $`2M+Q`$ bytes. For `V = 256` with all documents empty, the vocabulary selects Mode 2 with zero entries.
 
-Two additional tables **look up states by position**: `PackedRep` stores representative states and `P2BitSet` marks positions associated with two-occurrence states, accelerating LOO scans. Once `count_suffix_states` yields the exact `S_rep = chunk_base.back()`, `build_model` uses `PackedRep::est_bytes(M, S_rep)` to estimate the combined footprint (including the P2 bitmap) before `fill_suffix_tree`:
+**Position tables for LOO scans.** `CompactModel::Positions` groups two in-memory tables. `PackedRep` maps each end position to a representative node. `P2BitSet` marks positions where the scanner needs to reconstruct a pair. The `cache=True` option separately controls the document-prefix cache.
 
-| Condition | Bytes | Components |
-| :--- | ---: | :--- |
-| 32-bit and $`S \le 2^{24}`$ | $`3M+Q`$ | Low 16 and high 8 bits per entry, plus one bitmap |
-| 32-bit and $`2^{24} \lt S \le 2^{25}`$ | $`3M+2Q`$ | A second bitmap holds bit 25 |
-| Otherwise | `sizeof(IdxT) * M + Q` | Full-width IDs and one bitmap |
+Once `count_suffix_states` has computed the explicit node count $`S`$, `PackedRep::est_bytes(M, S)` gives the budget estimate. The table compares this estimate with the actual array sizes, including the pair bitmap $`Q`$ and excluding allocator overhead. Every layout stores the low 16 bits in a separate `lo16` array.
 
-A full build uses the following budgets to decide whether to build the two tables. Lightweight builds for finite-order perturbations omit both. When the tables are omitted, `fill_suffix_tree` skips P2 bitmap allocation and atomic bit sets but still records the two-occurrence data needed to build the tree.
+| Index and node count | Budget estimate | Array bytes | ID bits above `lo16` |
+| :--- | ---: | ---: | :--- |
+| 32-bit, $`S \le 2^{24}`$ | $`3M+Q`$ | $`3M+Q`$ | 8 bits in `hi8` |
+| 32-bit, $`2^{24} \lt S \le 2^{25}`$ | $`3M+2Q`$ | $`3M+2Q`$ | `hi8` plus a `hi1` bitmap |
+| 32-bit, $`S \gt 2^{25}`$ | $`4M+Q`$ | $`4M+Q`$ | 16 bits in `hi` |
+| 64-bit | $`8M+Q`$ | $`6M+Q`$ | 32 bits in `hi`, giving 48 bits for IDs of up to 40 bits |
 
-- **Permanent retention budget ($`\le 256`$ MiB).** When the combined estimate is at most 256 MiB, `build_weiner_links` scatters `rep_at_pos` directly and the model keeps both tables after calibration. On the unbounded fast LOO perturbation path, sparse batches keep existing position tables for reuse, whereas dense batches release them after the corpus scan to free headroom (see Section 4.2).
-- **One-shot `transient_rep` ($`256\dots 2048`$ MiB).** During a full `fit()` (`!lightweight`), if the combined estimate exceeds 256 MiB but stays within 2048 MiB, `build_model` sets `m->transient_rep = true` and `build_weiner_links` scatters `rep_at_pos` once so calibration avoids recomputing matches. Immediately after calibration, the fitting routine calls `release_transient_rep()` (dropping `cached_rep` and `cached_has_p2` and invoking `ag_trim_heap()`) to return pages to the OS before handing the model to Python. Above 2048 MiB or when loaded from disk, traversals compute matches in batches.
+A full build creates the tables only if `M <= UINT32_MAX` and the budget estimate is at most 2,048 MiB. Lightweight builds and model files omit both tables. The scanner can reconstruct matches in batches when needed.
 
-This budget governs only position lookup tables; `cache=True` controls the **document-prefix cache**. Position tables are never written to `.agm` files.
+- At or below 256 MiB, ordinary `fit()` keeps the tables after calibration. Above 256 MiB, `fit_joint` releases the transient tables after calibration. The native `ag_fit_trainer` entry point keeps any transient tables it built for subsequent pruning.
+- Sparse LOO perturbation borrows the tables. Dense LOO perturbation takes ownership. Once a document's representative nodes have been read, the scanner reuses its `lo16` slice for low-frequency edge weights ([§4.4](#44-accumulator-addressing-and-precision)). Later calls can reconstruct matches in batches.
 
 ## 3. Index construction and one-pass stationary calibration
 
@@ -213,7 +218,7 @@ This budget governs only position lookup tables; `cache=True` controls the **doc
 
 3. **Heavy-light decomposition.** When `max_depth > 512`, `build_hld` builds chains for lowest common ancestor queries. It counts children in `hld_top` and computes subtree sizes and heavy children bottom up in `sz` and `heavy`. It then frees `sz` and writes the chain heads back into `hld_top`.
 
-4. **Recover forward transitions and repack.** `build_weiner_links` records each explicit state’s outgoing edge cursor in `EdgeHeadT<IdxT>`. With a 64-bit index it uses a six-byte `PackedPos<6>`. Bit 40 (counting from zero) holds `kInlineBit`, leaving the low 40 bits for the destination ID.
+4. **Recover forward transitions and repack.** `build_weiner_links` groups end positions by successor. One or two positions give a leaf or a pair; for three or more, a lowest common ancestor query identifies the explicit destination. The temporary `EdgeHeadT<IdxT>` array stores outgoing edge write cursors in 4 B for a 32-bit index or a 6 B `PackedPos<6>` for a 64-bit index. `kInlineBit` occupies bit 31 or 40, respectively, counting from zero. The lower bits encode an offset in the edge table or temporary inline array.
 
    With `PackedRep`, set $`p=M-1-\mathrm{sa}[r]`$ and store `leaf_parent[r]` in `rep_at_pos[p]`. Prepending a symbol in the reversed stream advances the original position from $`p`$ to $`p+1`$. The builder can release `leaf_parent` and look up parents by position when writing edges. Without the position table it uses suffix ranks.
 
@@ -251,15 +256,24 @@ Buckets with no attribution retain the prior center $`c_j`$. Every `fit()` and p
 
 **Document-prefix cache.** `State::longest` stores the current longest match in the document. Before inserting a token, `walk_and_update_trie` reads its successor counts and applies the [longest-match recurrence](algorithm_en.md#61-hierarchical-gated-cache-structure-324-parameters) to obtain the next depth, capped at $`n-1`$ for finite order $`n`$. Each compressed edge of `PatriciaTrie` requires a lookup of its first token. The match ends at the smaller of the edge depth and `longest`. Per-worker buffers grow with the number of segments and gating steps and are reused. Long copied passages can skip entire compressed edges. A short-period string with explicit nodes at every depth can still take quadratic time over the document.
 
-A single follower is stored inline and multiple followers use a linked list. When the distinct follower count reaches 16 (`kIndexAt`), the node indexes its followers in the same `edge` hash table used for trie edges. The high bit (bit 63) is set for followers and clear for trie edges. The remaining bits of a follower key encode a stable row ID and token ID.
+A node uses `token_or_row` differently as its follower set grows. With one follower it stores the token ID. With 2–15 it holds a 32-bit presence mask: use the low five bits of the ID to rule out definite misses, then check the full ID in the short list. At 16 distinct followers (`kIndexAt`), it stores a stable row ID and indexes followers in the `edge` hash table. The high bit of the key distinguishes followers from trie edges.
 
-`prepare_em_tree_query` sizes the workspace from the longest context reachable in the query. If every target is at the beginning of a document, the prefix is empty and the scorer uses the unigram frequency distribution directly. For a finite order $`n \ge 2`$, it reserves `raw_buckets` slots for top-layer raw counts only if a context can reach length $`n-1`$. For `gen()`, the context bound is the prefix length plus `max_tokens - 1`.
+The LOO workspace also reuses storage across phases. `ExclTable` expands only states touched by the document. After propagating deductions along suffix links, `ExclNode` reuses the slots for the global count and pending child count to store the local ID of the nearest surviving node and the parent depth. For $`V\le 262144`$, `DocCounts` uses direct addressing and clears only the entries touched by the document. Larger vocabularies use a hash table.
+
+`prepare_em_tree_query` sizes the workspace from the longest context reachable in the query. If every target is at the beginning of a document, the prefix is empty and the scorer uses the unigram frequency distribution directly. For finite order $`n \ge 2`$, it initializes `top_counts` only if a context can reach length $`n-1`$. `raw_buckets` uses these slots to cache bucket counts for the raw top layer. For `gen()`, the context bound is the prefix length plus `max_tokens - 1`.
 
 ## 4. Queries and batched perturbation
 
 ### 4.1 Single-token scoring and full-vocabulary prediction
 
-`bits()` knows the target at each position and needs only its probability; `ntp()` returns all $`V`$ probabilities. Both start at the state matched by `Cursor`, while `ntp()` precomputes backoff and cache gating coefficients shared across all candidates.
+`bits()` knows the target at each position and needs only its probability. `ntp()` returns all $`V`$ probabilities and can precompute the backoff and cache weights shared by all candidates.
+
+**Suffix length and choice of counts.** `Cursor` tracks both the matching state and the actual match length. A compressed state can represent several lengths, and a document boundary limits the usable suffix. Let $`\ell`$ be the longest match before the target:
+
+- At finite order $`n\ge 2`$, `Cursor::trim` limits the suffix to $`n-1`$ tokens. Only when $`\ell\ge n-1`$ does the top layer at depth $`n-1`$ use raw occurrences. Shorter layers use continuation counts. If $`\ell\lt n-1`$, even the longest match uses continuation counts.
+- At unbounded order (`order='inf'`, encoded as `0` in the C ABI), the cursor keeps the full matching suffix. All nonempty contexts use continuation distributions. A product of backoff factors combines uniform spans between explicit rows. Document starts and order-1 queries use the empirical frequency base.
+
+For example, suppose the first three tokens match as a group when predicting token four. At depth 3, `order=4` uses raw counts, whereas both `order=5` and `order='inf'` use continuation counts at this position.
 
 At the top layer of a finite-order query, `raw_buckets` reads the raw count bucket from each destination ID: a leaf occurs once, a position pair twice, and any other non-root explicit node at least three times, skipping the separator. For rows with at least 16 successors, the slot index is the first edge offset divided by 16, rounded down. These rows are disjoint, so their starts are at least 16 edges apart and the indices are unique. For an edge array of length $`E`$, `ZeroBuf` reserves $`\lfloor E/16\rfloor`$ zero-initialized slots. Each 8-byte slot holds two bucket counts; subtracting both from the degree gives the third. All finite orders share these integers; concurrent first visits atomically write the same pair of counts.
 
@@ -273,32 +287,62 @@ At the top layer of a finite-order query, `raw_buckets` reads the raw count buck
 
 `delta_bits()` packs both sides of each rule in input order into a contiguous token array with offsets. For example, `[([3], [1, 2]), ([4], [2, 1])]` gives `ids = [3, 1, 2, 4, 2, 1]` and `offsets = [0, 1, 3, 4, 6]`. The C++ `Rule` borrows these spans for the call. `Batch` deduplicates rules and records the output slots.
 
-`CandidateIndex` references the replacement spans and sizes the prefix, suffix, adjacent-pair and bridge tables by the total destination length of ordinary splits. In a mixed batch each general replacement occupies an empty range in all four tables.
+Each rule starts from the same original corpus. An identity rule or one with no matches gives zero. For every other rule, matches are selected left to right within each document, without overlap. Output tokens are never matched again in that edit. `delta_bits` returns the edited cost minus the original cost, in input order.
 
-With `exact=False`, `Session::delta_bits` selects a fast path by order, `loo`, `cache`, and rule shape. These paths reuse the original model’s calibrated gates. See the [dispatch table](perturbation_en.md#14-evaluation-paths-for-rule-batches) for the full conditions.
+With `exact=False`, `Session::delta_bits` dispatches by order, `loo`, `cache`, and rule shape. See the [dispatch table](perturbation_en.md#14-evaluation-paths-for-rule-batches) for the full conditions.
 
-1. **Unbounded-order batches (`PerturbTurboEngine<IdxT>`).** At `order='inf'`, both 32-bit and 64-bit indices use the same template. With `loo >= 0`, the engine supports scoring with or without the prefix cache. With `loo < 0`, it requires an active prefix cache. Storage is sparse only when `n_states >= 4096` and $`24K \lt V`$, where $`K`$ counts distinct active candidates. All other cases use dense storage.
-   - **Cross-row overlap.** During split settlement, `RowReach` checks whether several context rows affect the same positions. `Session::delta_bits` rebuilds the index and rescores at the original gates only for flagged candidates. See [Replacement perturbations §4.4](perturbation_en.md#44-global-estimates-outside-the-local-window).
-   - **Accumulator precision.** In dense storage, low-frequency rows and edges use compact slots (`RowGradF` 28 B, `EdgeSlot12` 12 B). `TaggedSink<LoT, HiT>` redirects tagged high-frequency rows and edges into double-precision tables: `hi_row_grad` holds `RowGradD` and `hi_n3_slot` holds `EdgeSlotD`. In sparse storage, all active entries go directly into double-precision tables.
+1. **Unbounded-order batches (`PerturbTurboEngine<IdxT>`).** At `order='inf'`, either `loo >= 0` or `cache=True` enables fixed-gate estimation. Eligibility is checked for the entire batch: a nonempty corpus, at least four symbols including separators, 1–256 tokens on each side of every active rule, and valid ID and count ranges in `can_run_turbo`. Each token frequency must be below $`2^{30}`$ on a 32-bit index or $`2^{31}`$ on a 64-bit index.
 2. **Shared bigram counts (`BigramDeltaEngine<IdxT>`).** At `order=2` with stream length $`M \le 2^{25}`$ including separators, in-vocabulary rules share the original unigram and bigram counts and skip suffix-array construction. Counting the separator as the predecessor of each document’s first token makes the sum of distinct predecessor counts, `tot_c1`, exactly the number of distinct bigrams. The engine uses this number to size the count table. For each rule, it rewrites only matching documents and accumulates count changes. It then rescores **all nonempty documents** with the updated counts and original gates. In LOO mode it subtracts each document’s counts before scoring that document and restores them afterward. Once the rule has been scored, it restores the original corpus counts.
 3. **Lightweight finite-order index.** In-vocabulary rules at `order >= 3` and in-vocabulary bigram rules above the shared-table length limit use a lightweight index. For each rule, the engine rewrites the corpus, builds this index, and scores the result with the original gates.
-4. **Independent 11-gate unigram-cache path (`dispatch_unigram_cache_gains`).** For `order == 1, cache=True` on in-vocabulary single-token splits of length 2–256, the engine fixes the 11 unigram-cache gates and uses a moment approximation for the delta. In LOO mode it applies fold-specific corrections to documents with matches and to unmatched documents containing at least $`1/32`$ of all tokens. Shorter unmatched documents use the global denominator. This fraction selects folds for correction; it does not bound the delta error. At `order == 1, cache=False`, both `exact=False` and `exact=True` use the exact count formulas `Unigram::dispatch_loo` and `Unigram::gain_no_loo`.
+4. **Independent 11-gate unigram-cache path (`dispatch_unigram_cache_gains`).** At `order=1, cache=True`, this path requires a nonempty corpus and every active rule to replace one token with 2–256 in-vocabulary tokens, possibly including the source token. It fixes the 11 unigram-cache gates and uses a moment approximation for the delta. In LOO mode it applies fold-specific corrections to documents with matches and to unmatched documents containing at least $`1/32`$ of all tokens. Shorter unmatched documents use the global denominator. This fraction selects folds for correction; it does not bound the delta error. At `order == 1, cache=False`, both `exact=False` and `exact=True` use the exact count formulas `Unigram::dispatch_loo` and `Unigram::gain_no_loo`.
 
 Except for the uncached unigram count formula, `exact=True` and rules without an applicable fast path require individual refits. Each refit edits a copy of the corpus, rebuilds the index and recalibrates the gates from the built-in initial values.
 
 The thread pool parallelizes one level at a time. With few rules and large rebuilds, it processes the rules sequentially and devotes the entire pool to each rebuild. Otherwise, different threads process different rules.
 
-For unbounded split batches, three structures amortize repeated lookups and writes:
+### 4.3 Unbounded order: one scan for many rules
 
-| Accelerator | Section | Mechanism |
-| :--- | :--- | :--- |
-| `EdgeAccel` | `[5.2]` | Stores non-SEP edge ranges of unigram rows, quantile bucket directories for high-degree unigram rows to narrow binary search, and predecessor bitmaps for frequent successors to filter most misses before lookup. |
-| `BridgeBank`, `BridgeMemo` | `[6.4]` | Threads share common backoff bridge results; a private memo table avoids repeated intersections. |
-| `FastWriteCache` + `TaggedSink` | `[6.1]` | Coalesces updates in FP64 per thread (default 8,192 slots, 256-entry flush batches) and flushes under striped locks via `TaggedSink` into compact low-frequency slots or FP64 hot tables. |
+Let $`p,q`$ be the lengths of the two sides of a rule $`A\to B`$. `prepare_candidates` distinguishes two kinds of rules that can share a batch.
 
-After the local scan, the engine accounts for shared statistics separately for each candidate. It groups changes by context and successor, merges updates to the same edge, and reads the corresponding accumulators in blocks. All successors of a context stay in one block, so the engine computes changes to the row total and discount buckets once per context. Blocking bounds the temporary lookup storage and preserves the order of summation over rows and edges. The figure corresponds to `[6.7]` and `[6.8]`; see [Perturbation](perturbation_en.md) for the derivation of each term.
+- **Ordinary splits.** For $`p=1`$ and $`q\ge 2`$, if the target uses only existing IDs and omits the source token, `CandidateIndex` links candidates by source token. The prefix, suffix, adjacent-pair, and first-step bridge tables are sized by the total target length of these rules. Rules with the same source and first piece share an index of predecessor overlaps. For $`r`$ distinct keys, the hash table allows $`O(\log(r+1))`$ probes. Keys that exhaust this budget or whose counts do not fit in a slot go into a sorted overflow array. Binary search there keeps the worst-case lookup cost logarithmic.
+- **General replacements.** `GenIndex` handles merges, equal-length edits, multi-token rewrites, and splits that introduce IDs or retain the source token. It looks up a one-token source by ID. For a longer source it looks up the first two tokens and checks the remainder. For example, `a b a → x` selects only the first match in `a b a b a`. Rules with the same source and boundary handling share match boundaries and some statistics. Each target receives its own score.
+
+`scan_corpus_impl` scores each original document in order. All candidates see the same original history; a local replay affects only its own score. The pseudocode omits scheduling and empty-row checks:
+
+```text
+Prepare candidate indices, bridge statistics, and accumulators
+For each nonempty document in parallel:
+    Exclude the document for LOO; reset its prefix cache
+    For each original position i:
+        Score the token and record the backoff chain; read the cache path before updating
+        Accumulate sensitivities to the base distribution, rows, and edges in reverse
+        Rescore matched blocks and right windows; record pending changes per rule
+        If another prediction follows, update the prefix cache with the original token
+Reduce worker contributions
+For each candidate, merge count changes, settle costs outside the windows, and rescore if needed
+```
+
+**Windows and suffix chains.** `del_score_split` scores a split piece by piece. Interior layers depend only on the rule and the current fold. `SplitMemo` can replay them on repeated matches in the document, recomputing them if they exceed its document-length budget. The 16 entries of `CurStepCache` limit only how much of the left path can be reused. Local replay to the right covers at most six original positions, or eight with caching. At each position the original suffix chain can still reach the document start. For a general replacement, the base model handles the full target separately and considers proper suffixes up to length $`\min(q-1,32)`$. Fixed rule buffers, local windows, and model order bound different quantities.
+
+**Backoff bridges and settlement.** `EdgeAccel` uses the cumulative continuation counts in `root_cs` to define quantile buckets for one-token contexts. These buckets and predecessor bitmaps narrow the search range. `FirstBridge` stores statistics of followers shared by the target suffix and source token. `BridgeBank` shares full-corpus intersections, and `BridgeMemo` reuses fold corrections within a worker. General replacements aggregate triples and quadruples inside blocks and across boundaries, with one vote per distinct predecessor. New IDs also change the smoothing mass through the new vocabulary size.
+
+`finalize_gains` sorts each rule's events by context and successor. A unit increment or decrement usually fits in the event itself. Transfers and changes that need more fields refer to an `EdgeMod` in a separate array. The engine combines all changes to the same edge before updating the row total and discount buckets. If an ordinary split yields a nonfinite estimate or `RowReach` detects possible overlap in row or bin-change contributions, `Session::delta_bits` rewrites the corpus and rescores it in full with the original gates. The figure shows the four sources of split events and the three settlement steps. See [Perturbation §4.4](perturbation_en.md#44-global-estimates-outside-the-local-window) for the derivation.
 
 ![A local scan emits four types of contributions for three stages of aggregation by shared statistic](assets/perturbation_emit_settle_en.svg)
+
+### 4.4 Accumulator addressing and precision
+
+Let $`K`$ count the distinct active rules. The engine uses sparse storage only when `n_states >= 4096` and $`24K \lt V`$. It first identifies the rows and edges needed by the candidates. Active rows and edges to explicit nodes use double-precision slots. Leaf and pair edges get 16-bit weight slots on demand. Other batches use dense storage.
+
+**Dense rows and edges to explicit nodes.** A node ID addresses its row. `RankBits` sets bit $`e`$ for each non-`SEP` edge to a `Node3` destination at physical edge offset $`e`$. The number of set bits before that offset, `rank(e)`, is its compact slot index. The row itself handles inline edges. `RowGradF` and `EdgeSlot12` take 28 B and 12 B, respectively. Tagged slots redirect updates to `RowGradD` (56 B) or `EdgeSlotD` (24 B). Rows and edges use separate frequency cutoffs, based on the row frequency and destination frequency respectively. Depth-one rows always use double precision. Settlement reads the type and document ownership from the slot.
+
+`FastWriteCache` combines row and explicit-edge updates in double precision within each worker, then writes them in batches. Even a single worker groups updates to reduce the loss of small contributions in a long sequence of single-precision additions. With multiple writers, the slot index selects a striped lock.
+
+**Dense low-frequency edges.** Let $`h`$ be the longest context of an explicit row, $`k`$ its length, and $`p`$ the position of the target token $`y`$ in the delimited stream. A leaf or pair destination implies full-corpus counts $`C(h)\ge 3`$ and $`C(hy)\lt 3`$. Fix the start $`s=p-k`$. As the string extends to the right, its occurrence count can only decrease or stay constant. It can cross this threshold at most once. Thus two low-frequency edge occurrences cannot share a start, even for the two occurrences of one pair edge.
+
+`AdjointWriter` stores each weight as BF16 at `alpha_by_start[s]`. Settlement recovers the end position from a leaf ID or `Pair2` and subtracts the row depth. Layers inactive in the fold and unscorable contexts containing `SEP` leave their slots at zero. On wide indices, depths beyond the scorable document length also yield zero.
+
+The array takes $`2M`$ bytes. If the dense LOO scan has taken ownership of `PackedRep`, it first clears the separator positions. After building the exclusion table for a document, the worker clears that document's `lo16` slice and writes weights in place. Every write starts inside the current document, so workers use disjoint slices. Without a reusable position table, the engine allocates a separate zero-initialized array.
 
 ## 5. Model file format
 
@@ -438,24 +482,23 @@ with TemporaryDirectory() as folder:
 
 | Translation unit | Explicit instantiations and exported code |
 | :--- | :--- |
-| `AG_PART=1` | `CompactModel<uint32_t>`, `build_model<uint32_t>`, `BigramDeltaEngine<uint32_t>`, `dispatch_unigram_cache_gains<uint32_t>` |
-| `AG_PART=2` | `CompactModel<uint64_t>`, `build_model<uint64_t>`, `BigramDeltaEngine<uint64_t>`, `dispatch_unigram_cache_gains<uint64_t>` |
-| `AG_PART=3` | `PerturbTurboEngine<uint32_t>` |
-| `AG_PART=4` | `PerturbTurboEngine<uint64_t>`, `Session`, and the `extern "C"` interface |
+| `AG_PART=1` | `CompactModel<uint32_t>`, `build_model<uint32_t>`, and both index widths of `BigramDeltaEngine` |
+| `AG_PART=2` | `CompactModel<uint64_t>` and `build_model<uint64_t>` |
+| `AG_PART=3` | `PerturbTurboBase<uint32_t>` and `PerturbTurboEngine<uint32_t>` |
+| `AG_PART=4` | `PerturbTurboBase<uint64_t>`, `PerturbTurboEngine<uint64_t>`, `dispatch_unigram_cache_gains`, `Session`, and the `extern "C"` interface |
 
 When `n_cpu == 1`, `ANY_GRAM_SINGLE_TU=1` is set, or `CXX` includes `-c`, `-S`, `-E`, or `-shared`, `_compile_core()` automatically falls back to single-TU compilation.
 
 **C ABI.** `_core.cpp` exports `extern "C"` functions with `AG_API` visibility and compiles other symbols with `-fvisibility=hidden`.
 
 - **Python bindings.** `ag_new` and `ag_load` create handles; `ag_free` releases them. `ag_bits`, `ag_next_probs`, `ag_generate`, and `ag_delta_bits` take a Boolean `use_cache` argument to select the document-prefix cache. `ag_save` takes a session handle and file path. Functions wrapped by `checked()` catch `std::exception` and return a thread-local error string that Python’s `errcheck` converts to `ValueError`.
-- **Native BytePiece trainer.** The trainer obtains the library through `get_lib()`, fits with `ag_fit_trainer` and releases the handle with `ag_free`. During growth BytePiece 1.0.1 calls `ag_score_loo` to score candidate vocabularies. During pruning it calls `ag_score_delete_words` for split gains and occurrence counts. Both use the base model.
-
-  The extended calls `ag_score_ex` and `ag_score_delete_words_ex` also take `options=0` (base) or `options=1` (base plus document-prefix cache). Split rules borrow the trainer’s arrays. Counts come from the root frequency table. Pruning gain subtracts the edited cost from the original cost, so `left + right = -delta_bits`. See the [vocabulary pruning experiment](benchmarks_en.md#5-bytepiece-vocabulary-pruning).
+- **Native BytePiece trainer.** `get_lib()` returns the library, `ag_fit_trainer` fits the model and retains available position tables, and `ag_free` releases the handle. `ag_score_ex` scores the supplied documents. `ag_score_delete_words_ex` evaluates splits on the session's stored corpus and returns occurrence counts from the root frequency table. Both accept `options=0` for the base model or `options=1` to include the document-prefix cache. `ag_score_loo` and `ag_score_delete_words` call their counterparts with `options=0`. Pruning gain subtracts the edited cost from the original cost, so `left + right = -delta_bits`. See the [vocabulary pruning experiment](benchmarks_en.md#5-bytepiece-vocabulary-pruning).
 
 ### 6.2 Memory sharing and concurrency control
 
 - **Input and model.** Contiguous `uint32` and nonnegative `int32` arrays can reuse their buffers. Lists, strided arrays, or type conversions may require additional storage. `MappedVec` owns arrays during training and refers directly to mapped sections on load. `BigAlloc` uses anonymous `mmap` for allocations of at least 1 MiB, and tree building and repacking release consumed pages incrementally. On Linux glibc, `AgMallocTuner` caps malloc arenas and tightens mmap/trim thresholds, and `ag_trim_heap()` (`malloc_trim(0)`) returns free heap pages after releasing `transient_rep` and completing finite-order perturbation batches.
-- **One process.** An `RLock` serializes native calls on the same Python instance. Each call can use a thread pool internally. Exiting a `with` block or calling `free()` releases the handle and its mappings. `weakref.finalize` provides cleanup on garbage collection.
+- **Handles and shared tables.** An `RLock` serializes native calls on the same Python instance. Direct C ABI callers must exclude other access when editing, rebuilding, or freeing a handle. `scores_mu` protects the training-score table, and `gains_mu` serializes fast unbounded perturbation batches in a session. `rep_mu` permits concurrent readers of the position tables and requires exclusive access to transfer ownership. Exiting a `with` block or calling `free()` releases the handle and its mappings. `weakref.finalize` provides cleanup on garbage collection.
+- **Worker pool.** The native thread count is clamped to 1–256. The process-wide pool runs one parallel job at a time. Nested calls run sequentially on the calling worker. Block partitioning can leave empty trailing shards. `parallel_bucket_sort_desc` prepares a zeroed histogram for every shard before dispatch, so the prefix sum can read all shards uniformly.
 - **Multiple processes.** Have each worker `load()` the same file so the OS can share read-only file pages. Derived arrays and query workspaces still take space per process. The `pthread_atfork` child callback registered by `PoolHolder` clears the thread pool pointer and `in_pool` flag, allowing a fresh pool on demand. Let active model calls finish before forking.
 
 ## 7. Measured memory use and calculated file sizes
@@ -514,8 +557,8 @@ During fitting, the [position-to-state table and two-occurrence bitmap in §2.4]
 
 | Corpus | Position index (bytes) | Estimated index size | Peak fit `VmHWM` | Steady-state `VmRSS` |
 | :--- | :--- | ---: | ---: | ---: |
-| `96M` | `3M + Q` | 92.88 | 712.07 | 440.31 |
-| `300M` | `3M + 2Q` | 295.15 | 1,885.97 | 945.50 |
-| `900M` | `4M + Q` | 1,141.43 | 5,885.50 | 2,806.05 |
+| `96M` | `3M + Q` | 92.88 | 712.43 | 442.52 |
+| `300M` | `3M + 2Q` | 295.15 | 1,913.02 | 974.63 |
+| `900M` | `4M + Q` | 1,141.43 | 5,886.51 | 2,806.06 |
 
 The `96M` position index fits within the 256 MiB budget and can remain resident after `fit()`. For `300M` and `900M`, estimates exceed 256 MiB but stay within 2,048 MiB, so `fit()` releases `transient_rep` after one-pass calibration. The position index is omitted from `.agm` files. Peak fitting memory also includes input and temporary workspaces. After loading, resident memory depends on the file pages accessed and query workspaces allocated.

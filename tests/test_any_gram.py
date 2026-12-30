@@ -900,6 +900,24 @@ class TestPerturbation(unittest.TestCase):
                     multi.delta_bits(rules), single.delta_bits(rules), rtol=3e-5, atol=1e-3,
                 )
 
+    def test_private_predecessor_thread_stability(self):
+        rules = [([2, 3], [5])]
+        a = [1, 0, 5, 3, 1, 0, 0] * 2 + [5, 3, 0, 1, 6, 1, 2]
+        b = [0, 0, 1, 1, 0, 5, 1, 1, 5, 0, 3, 3, 5, 0, 5, 3, 5, 1, 3,
+             0, 5, 5, 0, 5, 5, 3, 3, 5, 1, 3, 0, 5, 5, 3, 1, 6, 1, 2]
+        for doc, hit, vocab in ((a, [4, 1, 2, 3], 32), (b, [1, 2, 3], 64)):
+            docs = [doc, doc, hit, [3, 1, 2, 4], [7, 1, 1]]
+            with self.subTest(vocab=vocab), tempfile.TemporaryDirectory() as td:
+                path = Path(td) / 'model.agm'
+                with AnyGram(1).fit(docs, vocab) as m:
+                    m.save(path)
+                    single = m.delta_bits(rules)[0]
+                    fixed = m.delta_bits(rules, order=64)[0]
+                with AnyGram.load(path, n_threads=2) as m:
+                    multi = m.delta_bits(rules)[0]
+                self.assertEqual(multi < 0, fixed < 0)
+                self.assertAlmostEqual(multi, single, delta=1e-4)
+
     def test_nonloo_cache_pair2_positive_counts(self):
         rule = [([5], [2])]
         for pairs in ([[1, 0, 2, 3, 0, 2]], [[1, 0, 2], [3, 0, 2]]):
@@ -991,6 +1009,16 @@ class TestPerturbation(unittest.TestCase):
                             sparse = m.delta_bits(rule, loo=loo, cache=cache)[0]
                             dense = m.delta_bits(rule + pad, loo=loo, cache=cache)[0]
                             self.assertAlmostEqual(sparse, dense, delta=1e-6)
+
+    def test_rounded_unit_probability_keeps_row_credit(self):
+        common = list(range(20, 1044))
+        docs = [[10 + i] + common + ([1, 4] if i < 2 else [2, 5]) for i in range(5)]
+        shorter = [d[:512] + [d[0]] + d[513:] for d in docs]
+        rules = [([1], [2, 3])]
+        with AnyGram(1).fit(docs, 2048) as m, _fixed_gates(m, shorter) as other:
+            self.assertLess(m.bits(docs[-1:], loo=1, token_wise=True)[0][-1], 1e-15)
+            self.assertGreater(other.bits(shorter[-1:], loo=1, token_wise=True)[0][-1], 1e-14)
+            self.assertAlmostEqual(m.delta_bits(rules)[0], other.delta_bits(rules)[0], delta=1e-8)
 
     def test_split_overlapping_row_feedback(self):
         split = ([2], [0, 0])
@@ -1303,6 +1331,24 @@ class TestPerturbation(unittest.TestCase):
         with AnyGram(1).fit([[0]] * 8, 3) as m:
             rules = [([0], [0, 0]), ([0], [0, 1, 0])]
             np.testing.assert_allclose(m.delta_bits(rules), m.delta_bits(rules, order=4), rtol=0, atol=1e-9)
+
+    def test_general_prefix_followers(self):
+        for p in (3, 4):
+            rules = [([0] * p, [0] * q) for q in range(2, p)]
+            with self.subTest(p=p), AnyGram(1).fit([[0] * (p + 2) + [1]] * 2) as m:
+                np.testing.assert_allclose(m.delta_bits(rules), m.delta_bits(rules, order=8), rtol=0, atol=1e-10)
+
+    def test_general_right_count_coverage(self):
+        expand = [([0], [1, 0]), ([0], [0, 1])]
+        merge = [([0, 1], [3]), ([0, 1], [1])]
+        for doc, rules in (([0, 1], expand), ([0, 2, 1], expand), ([0, 1, 2], merge)):
+            for other in (doc, doc[:-1]):
+                with AnyGram(1).fit([doc, other], 4) as m:
+                    for loo, cache in ((1, False), (1, True), (-1, True)):
+                        opts = dict(loo=loo, cache=cache)
+                        with self.subTest(doc=doc, other=other, **opts):
+                            np.testing.assert_allclose(m.delta_bits(rules, **opts), m.delta_bits(rules, order=8, **opts),
+                                                       rtol=0, atol=1e-10)
 
     def test_general_full_target_right_context(self):
         for src, suffix, extra in [

@@ -15,7 +15,7 @@ python3 -B -m unittest discover -s tests -v
 python3 -B tests/check_docs.py
 ```
 
-[单元测试](test_any_gram.py)分为 8 个测试类、79 个用例。测试使用本地生成的语料和随附的初值配方。全部通过时输出 `Ran 79 tests` 和 `OK`。脚本接受类名或 `类名.方法名`，例如单独运行 §3.1 的一阶微扰用例：
+[单元测试](test_any_gram.py)分为 8 个测试类、83 个用例。测试使用本地生成的语料和随附的初值配方。全部通过时输出 `Ran 83 tests` 和 `OK`。脚本接受类名或 `类名.方法名`，例如单独运行 §3.1 的一阶微扰用例：
 
 ```bash
 python3 -B tests/test_any_gram.py TestPerturbation.test_order1_closed_form_analytical_exactness
@@ -35,7 +35,7 @@ python3 -B tests/test_any_gram.py TestPerturbation.test_order1_closed_form_analy
 | :--- | :--- | ---: |
 | 总分、逐词分数、BPB、困惑度、文档重排 | `TestScoring` | 11 |
 | 下一词概率或采样 | `TestNtpGen` | 2 |
-| 替换前后的代价差（含一阶缓存、通用替换与高频行一致性） | `TestPerturbation` | 30 |
+| 替换前后的代价差（含一阶缓存、通用替换与高频行一致性） | `TestPerturbation` | 34 |
 | 参数区段、参数隔离、格式迁移与文件损坏 | `TestPersistence` | 8 |
 | 参数校验、输入格式与编辑 | `TestCoreAPI` | 10 |
 | 共享模型、线程或子进程 | `TestConcurrency` | 3 |
@@ -182,6 +182,10 @@ $$
 
 在 160 篇各含 768 个词的文档中，每隔三个位置放入同一个词，让少数行累积大量更新。用 1 个和 4 个线程分别加载同一份模型，比较 512 条拆分的无穷阶快速增量。绝对容差为 $`10^{-3}`$ 比特，相对容差为 $`3\times 10^{-5}`$。
 
+**`test_private_predecessor_thread_stability`**
+
+将 `[2, 3]` 合并为 `[5]`，使 `[1, 2]` 失去一个仅在命中文档中出现的前驱。两组语料都在同一份模型上比较单线程与双线程的快速增量，绝对容差为 $`10^{-4}`$ 比特。双线程结果还须与固定门控重建对是否节省比特给出相同判断。
+
 **`test_nonoverlapping_window_coverage`**
 
 在周期串中从左向右选取不重叠的 `[0, 3, 0]`。把 `[1, 2]` 从最后一个有效窗口之后再向右移动两个位置，比较仅交换这两个目标词的两条规则。两者的增量之差应保持一致。若被跳过的匹配也会延长窗口，第一次放置的 `[1, 2]` 将漏计全局项。覆盖两种索引位宽和缓存开关。
@@ -199,6 +203,10 @@ $$
 **`test_long_chain_adjoint_capture`**
 
 用长重复串检查快速微扰的归因记录。在 151 词重复段上，将完整逐层回放的参照值与按各篇词频和篇长独立计算的文首代价变化相加，再用 96 和 301 词重复段比较稀疏与稠密批次，覆盖两种索引位宽和三种快速打分路径。绝对容差为 $`10^{-6}`$ 比特。
+
+**`test_rounded_unit_probability_keeps_row_credit`**
+
+五篇文档共享 1,024 个词，末词预测概率可舍入为 1。在共享段中间换入各篇的文首词，使共享后缀缩短为 512 个词。沿用相同门控，核对末词代价从低于 $`10^{-15}`$ 升到高于 $`10^{-14}`$ 比特，拆分 `[1] → [2, 3]` 的快速增量之差须在 $`10^{-8}`$ 比特以内。
 
 **`test_split_overlapping_row_feedback`**
 
@@ -229,6 +237,10 @@ $$
 **`test_general_prefix_and_source_support`**
 
 用具有多个不同左邻的源串，分别检查缩短为真前缀和在源词前插入一词两种规则。两种索引位宽和缓存开关下，快速估计、固定门控完整打分与逐条重拟合的增量均须在前一例为负、后一例为正。另在 8 篇单词文档中重复文首词，检查局部重算和全局分子修正不会重复计数。
+
+**`test_general_prefix_followers`、`test_general_right_count_coverage`**
+
+把连续的 3 或 4 个 `0` 缩为至少含两个词的真前缀，核对基座在多个偏移处跨过新边界的后继计数。另将同源展开或合并规则成批打分，让右侧词在留一后保留计数或降为零，检查局部重算与全局修正只计一次。后一项覆盖三种无穷阶快速路径。两项都与八阶固定门控重建比较，绝对容差为 $`10^{-10}`$ 比特。
 
 **`test_general_full_target_right_context`、`test_general_adjacent_matches_have_one_boundary`**
 
@@ -358,13 +370,21 @@ $$
 
 ## 6. 原生代码检查
 
-以下可选检查适用于已安装相应 GCC 运行库的 Linux 环境。将代码保存为项目根目录下的 `smoke.cpp`，编译时直接包含 C++ 引擎。程序使用两个线程对同一模型打分，线程结束后核对 §3.1 的微扰值并释放句柄。
+以下可选检查适用于已安装相应 GCC 运行库的 Linux 环境。将代码保存为项目根目录下的 `smoke.cpp`，编译时直接包含 C++ 引擎。程序在嵌套并行调用中验证空分片的桶排序，再用两个线程对同一模型打分，核对 §3.1 的微扰值并释放句柄。
 
 ```cpp
 #include <cassert>
 #include "any_gram/_core.cpp"
 
 int main() {
+    ag::parallel_for(2, 2, [](size_t, size_t, int) {
+        std::vector<uint32_t> order;
+        ag::PerturbTurboBase<uint32_t>::parallel_bucket_sort_desc(
+            16384, 2, 1, [](size_t i) { return i; }, order);
+        assert(order.size() == 16383);
+        for (size_t i = 0; i < order.size(); ++i) assert(order[i] == 16383 - i);
+    });
+
     const uint32_t ids[] = {0, 2, 0, 1}, lengths[] = {2, 2};
     ag::Session* model = nullptr;
     assert(!ag_new(ids, lengths, 2, 3, 2, &model));
