@@ -1,8 +1,16 @@
-[Home](../README_en.md) · [Guide](guide_en.md) · [Algorithm](algorithm_en.md) · [Perturbation](perturbation_en.md) · [Implementation](implementation_en.md) · **Benchmarks** · [Comparison](distinction_en.md) · [Changelog](CHANGELOG_en.md) · [Tests](../tests/README_en.md) &nbsp;|&nbsp; [中文](benchmarks.md)
+[Home](../README_en.md) · [Guide](guide_en.md) · [Algorithm](algorithm_en.md) · [Perturbation](perturbation_en.md) · [Implementation](implementation_en.md) · **Benchmarks** · [Comparison](distinction_en.md) · [Tools](../tools/README_en.md) · [Changelog](CHANGELOG_en.md) · [Tests](../tests/README_en.md) &nbsp;|&nbsp; [中文](benchmarks.md)
 
 # Benchmarks
 
-With the tokenizer and held-out set fixed, increasing the training corpus from 96 MB to 900 MB reduced the unbounded base model’s bits per byte (BPB) from 1.848738 to 1.473325. On the 900M model, enabling the document-prefix cache reduced BPB to **1.165945** and increased the time to score the full set from 0.266 to 0.358 seconds.
+With the tokenizer and the 24 MB held-out set fixed, increasing the training corpus from 96 MB to 900 MB reduced the unbounded base model’s bits per byte (BPB) from 1.848738 to 1.473325. On the 900 MB model, enabling the document-prefix cache reduced BPB to **1.165945** and increased the time to score the full set from 0.266 to 0.358 seconds.
+
+| What varies? | What stays fixed? | Where to look |
+| :--- | :--- | :--- |
+| Training size, query order or cache | Vocabulary, document boundaries and held-out set | The 96M, 300M and 900M rows in [Fitting and storage](#21-fixed-tokenizer-and-byte-level-control) and [Held-out scoring](#3-held-out-scoring) |
+| Byte-level or word-level input | Original training and held-out text | [96M and byte96M](#33-byte-level-comparison-and-timing-by-order) |
+| Error in the estimated cost of a split | Original model, replacement rule and exclusion setting | [48 rules](#42-checking-48-individual-rules) with two references: fixed gates and per-rule refits |
+| Pruning method | Text, training budget and evaluation settings | [BytePiece pruning](#5-bytepiece-vocabulary-pruning), comparing vocabularies down a column |
+| Next-token prediction latency | The same observed prefix | The cross-timings in [Single-thread prediction and generation](#6-single-thread-prediction-and-generation) |
 
 [1. Data and metrics](#1-data-and-metrics) · [2. Fitting and storage](#2-fitting-and-storage) · [3. Held-out scoring](#3-held-out-scoring) · [4. Perturbation](#4-batched-splits-speed-and-accuracy) · [5. Pruning](#5-bytepiece-vocabulary-pruning) · [6. Inference](#6-single-thread-prediction-and-generation) · [7. Measurement code](#7-measurement-code)
 
@@ -19,9 +27,9 @@ The main benchmark uses complete documents from three domains. Chinese and Engli
 | 900M | 439,889 | 900,019,621 | 289,712,857 | 29,814 |
 | byte96M | 47,918 | 96,151,981 | 96,151,981 | 256 |
 
-The three word-level training sets in this section use the same BytePiece 1.0.1 tokenizer trained on 900M. BytePiece 1.0.2 encodes all splits with this tokenizer. Each model uses its full vocabulary, including three reserved IDs. The tokenizer file has SHA-256 prefix `31dddff5caeeb5a2`. For every document we checked that concatenating the bytes of its tokens reproduced the input. This comparison measures the effect of **language model training size with a fixed tokenizer**. `byte96M` uses the same documents as 96M, with one token per byte.
+**Fixed vocabulary.** The word-level experiments use one tokenizer trained on 900M with BytePiece 1.0.1. We encoded all documents with BytePiece 1.0.2 and checked that concatenating the bytes of the pieces reproduced each input. The tokenizer file has SHA-256 prefix `31dddff5caeeb5a2`. Each model uses the full vocabulary, including three reserved IDs. The byte-level control `byte96M` uses the same documents as 96M, with one token per byte.
 
-The initial gates were learned on documents drawn from the 900M training pool. The meta-learning tasks exclude the complete 96M and 300M training sets and all held-out documents. The three sizes share one held-out set. We checked whole documents for exact byte matches after normalization against the union of all training sets, then removed duplicates within the held-out set. Removing three duplicate English documents gave these totals:
+**Fixed held-out set.** The three sizes share one held-out set. We compared whole documents by their UTF-8 bytes after NFC normalization against all training sets, then removed three duplicate English documents from the held-out set. The 11,496 documents below have no whole-document matches in the fitting corpora or in the [meta-training and development tasks for gate initialization](../tools/README_en.md#data-and-checks). The initialization tasks draw from the 900M training pool after excluding all 96M and 300M training documents. The [engine comparison](distinction_en.md#4-matched-corpus-results) uses separate held-out sets.
 
 | Domain | Documents | NFC bytes | Word-level tokens |
 | :--- | ---: | ---: | ---: |
@@ -40,13 +48,17 @@ $$
 \qquad R=1-\frac{\mathrm{BPB}(\mathrm{Base+Cache})}{\mathrm{BPB}(\mathrm{Base})}.
 $$
 
-- **Environment:** any-gram 0.2.0, Linux x86-64, Intel Xeon Platinum 8575C, GCC 11.4 (C++17, `-O3 -pthread`), Python 3.12.2, NumPy 2.5.5. The main benchmarks use 16 threads, the large-corpus stress tests use 64, and Section 6 uses one. OpenBLAS, OpenMP and MKL thread counts are set to one. Timings are wall-clock intervals measured with `perf_counter()`. File and memory sizes use MiB ($`2^{20}`$ bytes).
+**Environment.** The benchmarks used any-gram 0.2.0, Linux x86-64, an Intel Xeon Platinum 8575C, GCC 11.4 (C++17, `-O3 -pthread`), Python 3.12.2 and NumPy 2.5.5. The main runs used 16 threads, the large-corpus stress tests used 64 and §6 used one. OpenBLAS, OpenMP and MKL each used one thread.
+
+**Units.** `perf_counter()` measures wall-clock time on a shared machine. Corpus sizes use decimal MB and GB. File and memory sizes use MiB ($`2^{20}`$ bytes) or GiB ($`2^{30}`$ bytes). For example, the 900M file is 2,892.13 MB in the [overview](../README_en.md#performance) and 2,758.155 MiB in §2.1.
 
 ## 2. Fitting and storage
 
 ### 2.1 Fixed tokenizer and byte-level control
 
-Each run starts in a fresh process with contiguous `uint32` arrays `(flat, lengths)`. The timer covers one `fit()` call, including index construction and calibration of all 408 gates. Tokenization, file reads and initial compilation take place before timing. `VmHWM` is the process high-water mark at the end of fitting, including input and workspace. We read `VmRSS` after releasing the input arrays.
+Each run starts in a fresh process with contiguous `uint32` arrays `(flat, lengths)`. Timing covers one `fit()` call, including index construction and calibration of all 408 gates. Tokenization, file reads and initial compilation take place before timing.
+
+The three size columns answer different questions. **Peak resident memory** (`VmHWM`) includes the input arrays and workspace through the end of fitting. **Current resident memory** (`VmRSS`) is measured after releasing the input arrays. **File size** counts the bytes needed to store the model. For example, the 900M run peaked at 5,887 MiB, occupied 2,806 MiB after releasing the input and produced a 2,758.155 MiB file.
 
 | Training set | `fit()` (s) | VmHWM (MiB) | VmRSS (MiB) | Model file (MiB) |
 | :--- | ---: | ---: | ---: | ---: |
@@ -114,11 +126,13 @@ Each row reports median time over three `bpb()` calls on the entire held-out set
 | byte96M | Base | 1.846123 | — | 2.040703 | 1.805405 | 1.691925 | 0.771 |
 | byte96M | Base + Cache | 1.416990 | 23.25% | 1.728643 | 1.541673 | 0.980136 | 1.138 |
 
-Overall BPB on 900M fell by 20.86%. Code showed the largest relative reduction of the three domains, from 1.126745 to 0.674311 (40.15%).
+**Compare cache settings at a fixed training size.** On 900M, enabling the cache lowered overall BPB by 20.86%. Code showed the largest relative reduction of the three domains, from 1.126745 to 0.674311 (40.15%).
+
+**Check the vocabulary when comparing projects.** The 1.165945 BPB in this table uses the fixed 29,814-entry vocabulary. In the [BytePiece pruning experiment](https://github.com/bojone/bytepiece/blob/main/docs/benchmarks_en.md#21-higher-order-pruning), cached pruning on the same 900 MB of training documents produced a 30,204-entry vocabulary and a cached score of 1.166264 BPB. The two measurements have the same denominator but predict different token sequences.
 
 ### 3.2 Query order in the word-level models
 
-The upper panels plot BPB by order. The lower panels show the **absolute gap** to unbounded order for the same model, multiplied by 1,000. The horizontal axis spaces the measured orders equally.
+The upper panels plot BPB by order. Starting at order four, the lower panels show the absolute gap from the unbounded-order score for the same model and cache setting, in bits per 1,000 bytes. The horizontal axis spaces the measured orders equally.
 
 ![BPB at nine query orders for Base and Base + Cache at three training sizes, with the gap to unbounded order from order four onward](assets/bpb_order_curves.svg)
 
@@ -181,7 +195,7 @@ Each batch and setting starts in a fresh process that loads the model file. Timi
 | 300M | 28,977 | 19.09 | 27.04 | 2,316 | 2,304 |
 | 900M | 29,551 | 71.70 | 96.54 | 6,765 | 6,764 |
 
-On 300M, increasing the batch from 60 to 28,977 rules (about 483×) increased scoring time by 4.46× for Base and 5.02× for Base + Cache. Each batch shares one corpus scan across rules, but the two batches use different [accumulator layouts](implementation_en.md#42-shared-computation-in-batch-perturbation-evaluation): sparse for 60 rules ($`24K \lt V`$) and dense for the full batch ($`24K \ge V`$). Mixing in other rule types can also change the [evaluation path for the whole batch](perturbation_en.md#14-evaluation-paths-for-rule-batches).
+On 300M, increasing the batch from 60 to 28,977 rules (about 483×) increased scoring time by 4.46× for Base and 5.02× for Base + Cache. Each batch shares one corpus scan across rules, but the two batches use different [accumulator layouts](implementation_en.md#44-accumulator-addressing-and-precision): sparse for 60 rules ($`24K \lt V`$) and dense for the full batch ($`24K \ge V`$). Mixing in other rule types can also change the [evaluation path for the whole batch](perturbation_en.md#14-evaluation-paths-for-rule-batches).
 
 ![Batch time on 16 threads and error and agreement for 48 rules against fixed gates and per-rule refits](assets/perf_perturbation_overview.svg)
 
@@ -189,7 +203,10 @@ On 300M, increasing the batch from 60 to 28,977 rules (about 483×) increased sc
 
 The first 1,500 documents of 96M contain 898,518 tokens. We remapped the observed IDs in ascending order to 20,042 contiguous local IDs. Requiring at least three source occurrences and a target of 2 to 16 observed IDs left 12,935 splits. We sorted by source frequency and then ID, used `np.array_split` to form eight groups, and sampled six rules per group without replacement with `np.random.default_rng(42)`. Source frequencies ranged from 3 to 520, with a median of 10.5.
 
-For each rule, the leave-one-document-out bit delta is the loss after editing minus the loss before editing across all 1,500 documents. Fast estimates and per-rule refits use unbounded order with `exact=False` and `exact=True`, respectively. The fixed-gate reference rebuilds counts with `order=2**31-1, exact=False`. This order exceeds the longest document before and after editing, and all IDs remain in vocabulary. See [Perturbation, Section 8](perturbation_en.md#8-fast-estimates-versus-per-rule-refits).
+**Two references for one estimate.** For each rule, compute the leave-one-document-out cost over all 1,500 documents after the edit minus the cost before it. Compare the unbounded-order fast estimate (`exact=False`) with two references:
+
+- **Fixed gates:** `order=2**31-1, exact=False` rebuilds counts and scores the entire edited corpus with the original gates. The order exceeds the length of every document before and after the edit, and all IDs stay within the vocabulary. This isolates the error of the fast scoring approximation.
+- **Per-rule refit:** `order='inf', exact=True` also recalibrates the gates. The difference from the estimate now includes the effect of recalibration. The two errors can reinforce or cancel each other. See [Perturbation §8](perturbation_en.md#8-fast-estimates-versus-per-rule-refits).
 
 Divide the absolute error for rule $`r`$ by its source count $`m_r`$, then take the unweighted mean or median across rules to get MAE or MedAE in bits per occurrence. Pearson and Spearman measure linear and rank correlation between the two sets of **total bit deltas**.
 
@@ -205,7 +222,7 @@ $$
 | Base + Cache | Fixed gates | 0.271 | 0.207 | 0.9718 | 0.8679 | 42 / 48 | 5 / 1 |
 | Base + Cache | Refit | 0.265 | 0.169 | 0.9735 | 0.8921 | 42 / 48 | 5 / 1 |
 
-A split is selected when $`\Delta\lt0`$. With caching enabled, the fast estimate selected 16 splits. Five of them saved no bits after refitting, and one rejected split saved bits after refitting. The [per-rule CSV](assets/perturbation_48.csv) contains two rows per rule, with `cache` set to 0 or 1. Section 7 shows how to recompute the errors.
+**From scores to decisions.** Select a split when $`\Delta\lt0`$. With caching enabled, the fast estimate selected 16 splits. Five saved no bits after refitting (false positives), and one rejected split did save bits (a false negative). That leaves 42 agreements out of 48, even though the Pearson correlation is 0.9735. The [per-rule CSV](assets/perturbation_48.csv) contains two rows per rule, with `cache` set to 0 or 1. See [§7.2](#72-recomputing-errors-from-the-csv) to reproduce the error statistics.
 
 ## 5. BytePiece vocabulary pruning
 
@@ -213,9 +230,9 @@ This experiment varies the scoring configuration **during pruning**. It trains B
 
 Both runs evaluate 27,745 rules in the first round. The second round evaluates 10,476 rules for the base model and 13,709 with caching. Training time includes growth and pruning. We recorded the rule counts in separate replays, which produced `.bpk` files identical byte for byte to those from the timed runs.
 
-We re-encoded this training set and the held-out set from Section 1 with each tokenizer, fitted a language model for each token stream, and measured unbounded-order BPB under both settings. `B/token` divides held-out bytes by token count. The two BPB columns identify the settings used at evaluation time.
+Each tokenizer re-encodes the training documents and the held-out set from §1. We fit one language model per training stream and measure unbounded-order BPB with and without the cache. **Rows specify pruning; the last two columns specify evaluation.** B/Tok is the held-out byte count divided by the held-out token count. Higher B/Tok means fewer tokens; lower BPB means lower prediction cost.
 
-| Pruning | Training (s) | Vocabulary | Test tokens | B/token | Base BPB | + Cache BPB |
+| Pruning | Training (s) | Vocabulary | Held-out tokens | B/Tok ↑ | Base BPB ↓ | + Cache BPB ↓ |
 | :--- | ---: | ---: | ---: | ---: | ---: | ---: |
 | Base | 3.675 | 6,293 | 12,698,821 | 1.8910 | 2.039490 | 1.501554 |
 | Base + Cache | 4.286 | 10,382 | 10,202,232 | 2.3537 | 2.047105 | 1.486598 |
@@ -236,13 +253,15 @@ We loaded each model file with `n_threads=1` and passed the first 32 tokens of i
 | 900M | 80.09 | 71.32 | 6,005 | 6,860 |
 | byte96M | 9.22 | 10.04 | 198,142 | 148,175 |
 
-**Prefix sensitivity.** The 300M model took longer to predict from its first document. To separate the effects of the prefix and the model, we timed all nine combinations under Base scoring with the same warm-up and timing protocol. Each row fixes the model and each column fixes a 32-token prefix. All three models were slowest on the 300M prefix. Use a fixed prefix or average over the same set of prefixes when comparing `ntp()` latency.
+**Why does the 300M row stand out?** The first table changes both the model and the prefix. To separate the two, we timed all nine combinations under Base scoring with the same warm-up and timing protocol. Each row below fixes the model. Each column fixes a 32-token prefix taken from the training set named in its heading.
 
 | Model | 96M (μs) | 300M (μs) | 900M (μs) |
 | :--- | ---: | ---: | ---: |
 | 96M | 69.85 | 477.38 | 69.04 |
 | 300M | 69.59 | 662.51 | 68.78 |
 | 900M | 69.71 | 945.84 | 70.84 |
+
+All three models were slowest on the prefix from 300M. For the 300M model alone, latency ranged from 68.78 to 662.51 μs across prefixes. To compare models, read down one column or average over the same set of prefixes.
 
 **Probability checks.** For both settings on all four models, we tested prefixes of length 0, 1, 2, 4, 8, 16 and 32 in the first document, for 56 checks. The maximum absolute deviation of the probability sum from one was `4.44e-16`. The negative base-2 log probability of the observed next token differed from `bits(..., token_wise=True)` by at most `1.42e-14` bits.
 

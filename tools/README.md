@@ -1,38 +1,40 @@
-[首页](../README.md) · [指南](../docs/guide.md) · [原理](../docs/algorithm.md) · [微扰](../docs/perturbation.md) · [实现](../docs/implementation.md) · [基准](../docs/benchmarks.md) · [对比](../docs/distinction.md) · [日志](../docs/CHANGELOG.md) · [测试](../tests/README.md) &nbsp;|&nbsp; [English](README_en.md)
+[首页](../README.md) · [指南](../docs/guide.md) · [原理](../docs/algorithm.md) · [微扰](../docs/perturbation.md) · [实现](../docs/implementation.md) · [基准](../docs/benchmarks.md) · [对比](../docs/distinction.md) · **工具** · [日志](../docs/CHANGELOG.md) · [测试](../tests/README.md) &nbsp;|&nbsp; [English](README_en.md)
 
 # 工具脚本
 
-本目录提供模型格式迁移与门控初值学习工具。请在源码仓库或解压后的源码包根目录运行。
+用自己的语料拟合 any-gram 0.2.0 时，直接调用 `AnyGram.fit()` 即可。它从内置表读取门控初值，再在这份语料上做单遍驻点校准。以下三个工具分别用于迁移旧模型、复现内置表和学习新表。
 
-| 脚本 | 用途 |
-| :--- | :--- |
-| [`convert_v1.py`](convert_v1.py) | 从 0.1.3 的 `ANYGRAM1` 文件读取训练 token 流，重新拟合保存为 0.2.0 的 `ANYGRAM2` 文件 |
-| [`reproduce_init.py`](reproduce_init.py) | [复现内置初值](#复现内置初值)：从公开语料重建任务、重跑元学习、核对源码中的 408 个整数 |
-| [`meta_init.py`](meta_init.py) | [重新搜索初值](#重新搜索初值)：在指定任务上训练，导出 `uint16` 参数表 |
+| 任务 | 脚本 | 如何核对结果 |
+| :--- | :--- | :--- |
+| [迁移 0.1.3 模型](#命令行用法) | [`convert_v1.py`](convert_v1.py) | 从 `ANYGRAM1` 恢复文档，重新拟合并加载新生成的 `ANYGRAM2` 文件 |
+| [复现内置初值](#复现内置初值) | [`reproduce_init.py`](reproduce_init.py) | 从公开语料重建任务，按固定配方重跑搜索，逐项核对源码中的 408 个整数 |
+| [重新搜索初值](#重新搜索初值) | [`meta_init.py`](meta_init.py) | 在自定义任务上学习共享初值，按开发集损失选出一张 `uint16` 表 |
+
+在源码仓库或解压后的源码包根目录运行以下命令。三个脚本都需要 NumPy。迁移时若缺少匹配的原生库，any-gram 会在首次拟合时编译；搜索初值时，工具会单独编译[原生辅助代码](meta_init.cpp)。两者都需要 C++17 编译器，可用 `CXX` 指定。
 
 ## `convert_v1.py`
 
-0.2.0 的 `AnyGram.load()` 读取 `ANYGRAM2` 文件。将 0.1.3 的 `ANYGRAM1` 模型迁移到新格式时，`convert_v1.py` 以只读方式映射旧文件并校验文件头和块长度。它从文件头读取词表大小，按分隔符 `SEP` 从第 23 号块恢复文档序列（保留空文档），再调用 0.2.0 的 `AnyGram.fit()` 和 `save()`。
+0.2.0 的 `AnyGram.load()` 读取 `ANYGRAM2` 文件。迁移 0.1.3 的 `ANYGRAM1` 文件时，先确认它保存了训练文档。**0.1.3 的 `order=1` 专用文件只存词频**，无法还原词序和篇界；脚本会报错。此时请从原始分词结果重新调用 `AnyGram.fit()`。
 
 ### 命令行用法
 
-在源码仓库或解压后的源码包根目录执行，指定一个尚不存在的目标路径：
+指定一个尚不存在的目标路径。目标文件系统须支持硬链接，且当前用户须有权创建硬链接。
 
 ```bash
 python tools/convert_v1.py old.agm new.agm
 ```
 
-目标目录所在的文件系统须支持硬链接，并允许当前用户创建硬链接。工具只读源文件，将新模型写入目标目录下的临时目录，保存完成后用 `os.link()` 原子创建目标文件。若目标已存在（包括悬空符号链接），或在转换期间被其他进程创建，转换会报错并保留该目录项。成功或报错后都会清理临时目录。
-
-可选参数：
-
 | 参数 | 默认值 | 说明 |
 | :--- | :--- | :--- |
-| `--threads N` | `32` | 重训与保存使用的线程数 |
+| `--threads N` | `32` | 重新拟合与保存时使用的线程数 |
+
+脚本以只读方式映射源文件，检查文件头、存储布局和块长度。从文件头取得 `vocab_size` 后，脚本按 `SEP = vocab_size` 切分第 23 号块中的 token 流。相邻两个 `SEP` 之间对应一篇空文档。脚本保留文档顺序和空篇，用恢复出的文档及原词表大小调用 0.2.0 的 `fit()`。
+
+新模型先保存到目标目录下的临时目录，写完后由 `os.link()` 原子创建目标文件。若目标已存在（包括悬空符号链接），或另一进程在转换期间创建了目标，脚本会报错并保留该目录项。成功或报错后都会清理临时目录。
 
 ### Python 调用
 
-`convert(source, target, n_threads=32)` 调用 `save(path)` 保存训练语料、索引和全部 408 个校准后的门控。
+也可调用 `convert(source, target, n_threads=32)`。两种入口任选其一；若已运行上面的命令，请另选目标路径。
 
 ```python
 from tools.convert_v1 import convert
@@ -42,62 +44,87 @@ convert('old.agm', 'new.agm', n_threads=16)
 
 ### 兼容性
 
-- 0.1.3 中 `order=1` 的一阶专用文件仅保存了词频，不包含文档 token 流，无法通过本脚本转换；脚本会直接报错，请从原始分词结果重新调用 `AnyGram.fit()`。
-- 转换结果与在 0.2.0 中使用相同语料和词表大小直接调用 `fit()` 和 `save()` 生成的 `ANYGRAM2` 文件等价。
-- 详见[使用指南 §6](../docs/guide.md#6-保存与加载)与[代码实现 §5](../docs/implementation.md#5-模型文件格式)。
+`save(path)` 写入训练语料、索引和全部 408 个校准后的双精度门控。迁移结果等价于在 0.2.0 中用相同文档和词表大小直接调用 `fit()` 和 `save()`。后续编码仍需使用原来的分词器和 ID 映射。
+
+执行 `from any_gram import AnyGram` 后，用 `with AnyGram.load('new.agm', verify=True) as lm:` 加载并校验文件。在 `with` 块内，将 `lm.vocab_size` 和 `lm.total_tokens` 与原语料记录比对。详见[使用指南 §6](../docs/guide.md#6-保存与加载)和[代码实现 §5](../docs/implementation.md#5-模型文件格式)。
 
 ## 复现内置初值
 
-复现涉及三组数值：
+`reproduce_init.py` 从公开语料重建 15 个元训练任务和 9 个开发任务。元训练任务提供梯度，开发任务决定保留哪张表。核对结果时，先分清搜索的起点、搜索的产物和拟合后写入模型的门控：
 
-| 名称 | 用途 |
+| 数值 | 来源与用途 |
 | :--- | :--- |
 | [`seed.npy`](meta/seed.npy) | 离线搜索的固定起点。408 个整数可与[指定源码快照中的 `kInitU16`](https://github.com/bojone/any-gram/blob/d7f62fc7ee3b6b0b74ca76c5df785ee7a76fb546/any_gram/_core.cpp#L3476-L3503)逐项核对。 |
-| `replay/init.npy` | 离线搜索选出的 16 位整数表。复现成功时，408 项与当前 `_core.cpp` 的 `kInitU16` 逐项相同。 |
-| 目标语料的门控 | `fit()` 解码内置表，以解码值为初值和先验中心，执行单遍驻点校准。`save()` 保存校准后的 408 个双精度数。 |
-
-`reproduce_init.py` 从公开语料重建 15 个元训练任务和 9 个开发任务，按固定配方学习初值并核对输出。普通的 `fit()` 直接使用内置表。
+| `replay/init.npy` | 开发任务选出的 16 位整数表。复现成功时，408 项与当前 `any_gram/_core.cpp` 中的 `kInitU16` 逐项相同。 |
+| 目标语料的门控 | `fit()` 解码内置表，以解码值为归因计算的起点和先验中心。`save()` 保存这份语料经过单遍驻点校准得到的 408 个双精度数。 |
 
 ### 运行方法
 
-参考环境为 Linux x86-64、GCC 11.4、Python 3.12.2（Unicode 15.0.0）。以下依赖用于还原公开语料和分词。原始分片合计约 825 MB，任务文件约 335 MB。输出目录须为新路径。
+参考环境为 Linux x86-64、GCC 11.4、Python 3.12.2（Unicode 15.0.0）。原始分片合计约 825 MB，任务文件约 335 MB。输出目录 `replay/` 须为新路径。安装复现依赖后，在 `--download` 和 `--raw` 中选一种输入方式：
 
 ```bash
 python -m pip install numpy==2.5.5 bytepiece==1.0.1 pyarrow==27.0.0 huggingface_hub
 python tools/reproduce_init.py replay --download
 ```
 
-已有原始分片时，使用 `python tools/reproduce_init.py replay --raw /path/to/raw`。将以下文件按表中的相对路径放入 `raw/`。数据集版本与 SHA-256 见[复现配方](meta/recipe.json)。
+已有分片时，将第二条命令换成 `python tools/reproduce_init.py replay --raw /path/to/raw`。下表列出相对于该目录的路径和读取顺序。[复现配方](meta/recipe.json)固定了数据集版本、各分片的 SHA-256 和各领域的文档区间。
 
-| 数据集 | 相对路径（按读取顺序） |
-| :--- | :--- |
-| [中文维基百科](https://huggingface.co/datasets/wikimedia/wikipedia/tree/b04c8d1ceb2f5cd4588862100d08de323dccfbaa/20231101.zh) | `20231101.zh/train-00002-of-00006.parquet`、`20231101.zh/train-00001-of-00006.parquet` |
-| [英文维基百科](https://huggingface.co/datasets/wikimedia/wikipedia/tree/b04c8d1ceb2f5cd4588862100d08de323dccfbaa/20231101.en) | `20231101.en/train-00028-of-00041.parquet` |
-| [CodeParrot Clean](https://huggingface.co/datasets/codeparrot/codeparrot-clean/tree/35a59fb025bc0a102f7d96eac09d145b896d487b) | `file-000000000001.json.gz` |
+| 数据集 | 相对路径（按读取顺序） | 过滤后的 `range` |
+| :--- | :--- | :--- |
+| [中文维基百科](https://huggingface.co/datasets/wikimedia/wikipedia/tree/b04c8d1ceb2f5cd4588862100d08de323dccfbaa/20231101.zh) | `20231101.zh/train-00002-of-00006.parquet`、`20231101.zh/train-00001-of-00006.parquet` | `[125039, 271900)` |
+| [英文维基百科](https://huggingface.co/datasets/wikimedia/wikipedia/tree/b04c8d1ceb2f5cd4588862100d08de323dccfbaa/20231101.en) | `20231101.en/train-00028-of-00041.parquet` | `[47974, 148455)` |
+| [CodeParrot Clean](https://huggingface.co/datasets/codeparrot/codeparrot-clean/tree/35a59fb025bc0a102f7d96eac09d145b896d487b) | `file-000000000001.json.gz` | `[10925, 31033)` |
+
+只需重建并核验任务时，追加 `--prepare-only`。脚本生成 `replay/train/` 和 `replay/dev/` 后即退出。要完整复现，请用新输出路径运行完整命令。
 
 ### 数据与校验
 
-1. 按表中顺序读取完整文档，跳过空白文本。代码还排除标记为 `autogenerated` 的文件，只保留 `license` 属于 [`LICENSES`](reproduce_init.py) 的记录。配方的 `range` 指过滤后的文档序号区间，左闭右开。每个领域排除[主基准](../docs/benchmarks.md#11-训练集与留出集)预留的约 8 MB 评测集及随后约 100 MB 训练集，从该领域 300 MB 训练池的其余部分选取文档。对 NFC 规范化后的 UTF-8 字节计算整篇 SHA-256，先排除所有领域的预留文档，再按 `zh`、`en`、`code` 的优先顺序跨领域去重。各领域的剩余文档按摘要升序排列，随后按 `tasks` 的切点划分。
-2. 按字节或用随附的两份 BytePiece 词表（15,789、29,649 个 ID）编码。`bp16.tsv.gz` 与 `bp30.tsv.gz` 每行依次为词条的十六进制字节串和整数频次，以制表符分隔，ID 从 3 递增，0–2 保留。各任务在 `tasks` 中记录编码方式、中文/英文/代码三组切点及校验值。切点 `[a, b, c]` 表示 `[a, b)` 用于内层校准，`[b, c)` 用于留出打分；`null` 表示省略该领域。混合任务按各域内文档起始 token 偏移升序交错，平局按领域名排序。
-3. 每组都核对输入数组的哈希。元训练任务共 49,052,913 个校准 token 和 5,529,032 个留出 token；开发任务分别为 26,127,489 和 2,873,429。加 `--prepare-only` 时到此结束，输出 `replay/train/` 和 `replay/dev/`。
-4. 使用 32 线程、8 步全批量 Adam、学习率 0.035。开发损失最低的是第 8 步，输出 `replay/init.npy`。对按小端 `uint16` 排列的 408 个整数（不含 `.npy` 文件头）计算 SHA-256，参考值为 `b0fc112c4d6df736dcafbf34667b9c105868118f05bb2a285efd7c88d9cbbc44`。若有差异，脚本保留结果并报错；先核对输入和版本，再检查浮点归约与量化边界。
+**1. 筛选完整文档。** 脚本先核对原始分片的 SHA-256，再按上表顺序读取，跳过空白文本。代码领域还排除标记为 `autogenerated` 的文件，只保留 `license` 属于 [`LICENSES`](reproduce_init.py) 的记录。各领域独立从 0 编号，`range` 左闭右开。起点之前是[主基准](../docs/benchmarks.md#11-训练集与留出集)预留的约 8 MB 评测文档及随后约 100 MB 训练文档。候选文档取自该领域 300 MB 训练池的其余部分。
 
-以下数值可用于核对中间结果。第 0 步使用固定起点，第 8 步使用选中的量化表。每个开发任务先在自己的训练文档上做一次校准，再计算留出 BPB。前两列分别对 `2, 3, 4, 5, 6, 7, inf` 七个阶数等权平均，第三列单独评测一阶缓存。最后对 9 个开发任务等权平均，以三列之和选表。
+**2. 去重并切分。** 对每篇文档做 NFC 规范化，按 UTF-8 编码，取整篇字节串的 SHA-256。先排除与任一领域预留文档同摘要的文档，再按 `zh`、`en`、`code` 的优先顺序去重。各领域剩余文档按摘要升序排列。配方中每个 `tasks` 条目依次给出编码方式、中文/英文/代码三组切点和任务摘要。切点 `[a, b, c]` 将 `[a, b)` 分给内层校准，`[b, c)` 分给外层留出打分；`null` 表示省略该领域。
+
+**3. 编码并交错。** 可直接用字节作 ID（词表大小 256），也可用随附的 BytePiece 词表 `bp16.tsv.gz` 或 `bp30.tsv.gz`（分别含 15,789 和 29,649 个 ID）。脚本核验解压后 TSV 的 SHA-256。每行依次是词片字节的十六进制表示和整数频次，以制表符分隔；ID 从 3 递增，0–2 保留。混合任务的两组文档分别交错：按每篇在本领域、本组中的起始 token 偏移升序排列，偏移相同时按领域名排序。
+
+**4. 核验任务。** 依次对 `train`、`lengths`、`valid`、`valid_lengths`、`vocab_size`、`valid_bytes` 计算一份 SHA-256。每项先写入 8 字节小端元素个数，再写入小端 `uint32` 数据。可按下表核对所有任务的 token 总数：
+
+| 目录 | 任务数 | 校准 token | 留出 token |
+| :--- | ---: | ---: | ---: |
+| `replay/train/` | 15 | 49,052,913 | 5,529,032 |
+| `replay/dev/` | 9 | 26,127,489 | 2,873,429 |
+
+**5. 搜索并核验整数表。** 配方使用 32 个线程，执行 8 步全批量 Adam 更新，学习率为 0.035。第 0 步评测固定起点；参考运行中，第 8 步的开发损失之和最低。下面三列是各开发任务先校准、再打分所得的 BPB，按任务等权平均。各列的阶数与缓存设置见[内层校准与外层打分](#内层校准与外层打分)。
 
 | 步数 | `dev_base` | `dev_cache` | `dev_order1` |
 | ---: | ---: | ---: | ---: |
 | 0 | 2.49589184 | 1.84374441 | 3.65292042 |
 | 8 | 2.49453423 | 1.84064507 | 3.65219420 |
 
+两张表都按 408 个小端 `uint16` 的连续字节计算 SHA-256，排除 `.npy` 文件头：
+
+| 文件 | SHA-256 |
+| :--- | :--- |
+| `tools/meta/seed.npy` | `f87700e23cefb42ef45455defeaa79672c6c5db2180df83a76e4f121e303cd8b` |
+| `replay/init.npy` | `b0fc112c4d6df736dcafbf34667b9c105868118f05bb2a285efd7c88d9cbbc44` |
+
+脚本在准备任务前检查起点。搜索结束后，先写入 `replay/init.npy`，再核对摘要和源码中的每个整数。参考运行的末行以 `Step 8: all 408 gates match kInitU16.` 开头。若输出校验失败，脚本保留结果并报错。先核对输入摘要和软件版本，再检查浮点归约顺序与量化边界。
+
 ## 重新搜索初值
 
-一个任务由 `train` 和 `valid` 两组完整文档组成。内层在 `train` 上执行一次与 `fit()` 相同的文档级留一校准。外层用 `train` 的完整统计给 `valid` 打分（相当于 `bits(..., loo=-1)`），通过单步校准反向求导，更新任务间共享的初值。
+`meta_init.py` 学习的是各任务共享的起点。理解输入时要区分两层划分：
 
-任务文件所在目录决定其用途：`train/` 中的任务提供梯度，`dev/` 中的任务只用于选择量化表。最终评测文档应另行保留。每个任务可以有自己的词表和 ID 映射。
+- **任务之间按目录划分。** `train/` 中的任务提供梯度，`dev/` 中的任务只用于选表。两个目录须分开，各含至少一个 `.npz` 文件。另留一批文档做最终评测。
+- **任务内部按文档划分。** 每个 `.npz` 都有自己的 `train` 和 `valid`，前者用于校准，后者用于打分。两组文档使用同一套 ID 映射。不同任务可使用不同词表。
 
 ### 数据格式
 
-每个任务存为一个 `.npz`。`train` 和 `valid` 是展平的一维 token ID 数组，取值范围为 `[0, vocab_size)`；`lengths` 和 `valid_lengths` 存各篇长度，允许空篇，两个集合都至少有一个 token。`valid_bytes` 可选，取留出文档分词前的总字节数，须为正整数（内置配方取 NFC 规范化后的 UTF-8 字节数）；省略时按 token 数归一化。建议对所有任务采用相同的计量单位。
+| 字段 | 要求 |
+| :--- | :--- |
+| `vocab_size` | 整数，`0 < vocab_size < 2**23` |
+| `train`、`valid` | 分别展平的一维整数数组，ID 在 `[0, vocab_size)` 内；每组至少含一个 token |
+| `lengths`、`valid_lengths` | 按文档顺序记录长度的一维整数数组，单篇长度在 `[0, 2**32)` 内；各组长度之和须等于对应的 token 数。空篇记为 0 |
+| `valid_bytes`（可选） | 分词前留出文档的总字节数，取正整数。内置配方统计 NFC 规范化后的 UTF-8 字节数。省略时改按留出 token 数归一化 |
+
+所有任务应使用同一计量单位。下面的最小示例把每个 token 视作一个字节，因此两组留出文档的 `valid_bytes` 都是 3。
 
 ```python
 from pathlib import Path
@@ -118,37 +145,105 @@ save_task('tasks/train/a.npz', [[0, 1, 2], [1, 2, 1]], [[0, 1, 0]], 3, 3)
 save_task('tasks/dev/b.npz', [[2, 0, 2], [0, 2]], [[2, 0, 1]], 3, 3)
 ```
 
+### 训练与导出
+
+输出须为尚不存在的 `.npy` 文件，父目录须已存在。运行上例：
+
+```bash
+python tools/meta_init.py tasks/train tasks/dev init.npy --threads 1
+```
+
+| 选项 | 默认值 | 作用 |
+| :--- | :--- | :--- |
+| `--start PATH` | 当前源码的 `kInitU16` | 传入同布局的一维 `uint16` 表。要从复现配方的原始起点开始，用 `--start tools/meta/seed.npy` |
+| `--neutral` | 关闭 | 从精确的 `0.5` 开始，与 `--start` 互斥 |
+| `--steps N` | `8` | Adam 更新次数，取正整数。第 0 步也参与选表 |
+| `--rate R` | `0.035` | 学习率，取有限正数 |
+| `--threads N` | `1` | 线程数，范围为 1–256。单线程便于复核；并行归约可能影响末位 |
+
+`meta_init.cpp` 直接包含 `_core.cpp`。脚本按文件名顺序汇总各目录中的任务，进程内复用所有任务的训练索引，峰值内存随任务总规模增长。每一步打印元训练与开发任务各三列损失。最后查看 `Best step`、保存的 `.npy` 文件和终端打印的 `kInitU16` 数组定义。主库运行时使用编入 `any_gram/_core.cpp` 的表；要采用新表，需用导出的数组替换该定义并重新构建原生库。
+
+### 内层校准与外层打分
+
+**内层：给一个任务拟合门控。** 在任务的 `train` 上执行与 `fit()` 相同的文档级留一：预测某篇时，从基座统计中扣除整篇，文档前缀缓存只看本篇已读部分。无穷阶目标联合校准 84 个基座门控和 313 个高阶缓存门控；一阶目标独立校准另外 11 个缓存门控。两组都以共享初值为先验中心，各做一次同步投影更新，见[原理 §2.3](../docs/algorithm.md#23-联合留一目标与居中-beta-先验)。
+
+**外层：检验这次校准的预测效果。** 固定校准所得门控，使用 `train` 的完整统计给 `valid` 打分，相当于 `bits(..., loo=-1)`。每篇留出文档的缓存从空前缀开始。各项只计预测比特数，除以 `valid_bytes` 得 BPB；省略该字段时，单位为比特/token。
+
+| 元训练列 | 开发列 | 预测路径 | 阶数与权重 |
+| :--- | :--- | :--- | :--- |
+| `base` | `dev_base` | 基座，`cache=False` | 对 `2, 3, 4, 5, 6, 7, inf` 这七个阶数等权平均 |
+| `cache` | `dev_cache` | 基座加文档前缀缓存，`cache=True` | 同上，`inf` 表示无穷阶 |
+| `order1` | `dev_order1` | 经验词频加一阶文档前缀缓存，`cache=True` | 单独评测 `order=1` |
+
+每个任务的损失是三项之和。元训练与开发分别在各自目录内对任务等权平均。因此大任务和小任务对均值的权重相同。`cache` 列给出启用缓存后的完整代价；要看节省了多少，用 `base` 减去 `cache`。
+
 ### 通过单步校准求导
 
-对一个任务，设 $`c`$ 为初值兼先验中心，$`A(c),B(c)`$ 为训练文档上的两组非负归因（[原理 §2.5](../docs/algorithm.md#25-从逐词梯度到单次投影不动点更新)的 $`\tilde A,\tilde B`$），$`p`$ 为投影后的校准结果，$`L(p)`$ 为留出损失。记 $`D_j=A_j+B_j+\kappa`$（$`\kappa=2`$），$`r_j=(\partial L/\partial p_j)/D_j`$。实现对落在上下界上的 $`p_j`$ 取 $`r_j=0`$，局部归因的符号判据等于零时取非负分支。在可微区间内由商法则得
+对一个元训练任务，设连续初值为 $`c`$，校准后的门控为 $`p`$，留出损失为 $`L(p)`$。把[原理 §2.5](../docs/algorithm.md#25-从逐词梯度到单次投影不动点更新)在起点处的两组非负归因 $`\tilde A(c),\tilde B(c)`$ 简记为 $`A(c),B(c)`$。记 $`\Pi_j`$ 为投影到 $`[\varepsilon_j,1-\varepsilon_j]`$ 的算子。单遍驻点校准计算
+
+$$
+D_j=A_j(c)+B_j(c)+\kappa,\qquad
+p_j=\Pi_j\left(\frac{B_j(c)+\kappa c_j}{D_j}\right),\qquad \kappa=2.
+$$
+
+$`c`$ 既决定归因，又是居中 Beta 先验的众数。求导要保留这两条路径。这里对实际执行的一步求导；更新后的点仍可能有驻点残差。
+
+**投影内点。** 固定计数、分档、匹配路径与归因分支。在留出损失和归因均可微、且投影前的商严格位于区间内部时，由商法则得
+
+$$
+D_j\thinspace\mathrm d p_j=\kappa\thinspace\mathrm d c_j+(1-p_j)\thinspace\mathrm d B_j-p_j\thinspace\mathrm d A_j.
+$$
+
+内点取 $`r_j=(\partial L/\partial p_j)/D_j`$。若 $`p_j`$ 落在任一边界上，实现取 $`r_j=0`$，包括投影前的商恰等于边界的情形。将各坐标的微分相加，得到
 
 $$
 \nabla_c L = \kappa r + \nabla_c \sum_j \bigl[\beta_j B_j(c) - \alpha_j A_j(c)\bigr],
 \qquad \alpha_j=r_j p_j,\quad \beta_j=r_j(1-p_j).
 $$
 
-右侧求导时固定 $`\alpha,\beta`$。第一项来自先验中心，第二项来自归因对起点的依赖。`meta_init.cpp` 在额外一次训练集扫描中计算第二项：对每个词沿门控链传播概率及一个方向导数，再逆序求导。共享参数在不同层的归因符号可以不同，须逐次确定方向；隐式长区间使用与校准相同的几何尾归因。
+右侧求导时固定 $`\alpha,\beta`$。第一项来自先验中心；第二项来自归因随起点的变化。`meta_init.cpp` 为第二项额外扫描一次训练集：对每个 token 沿门控链正向传播概率和一个方向导数，再逆序求导。
 
-### 训练与导出
+**分支与边界。** 同一参数在不同层的局部归因可能异号，须逐次判定，判据为零时取非负分支。隐式均匀区间沿用校准时的几何尾归因。高阶留出打分只在目标词概率 $`10^{-300}\lt P\lt1`$ 时累加比特代价的梯度。核对导数时，在光滑分支内用中心差分；在归因换号处沿实现选定的分支用单侧差分。
 
-```bash
-python tools/meta_init.py tasks/train tasks/dev init.npy --threads 1
-```
+### 连续初值、Adam 更新与量化选表
 
-脚本使用 NumPy 和 C++17 编译器（可用 `CXX` 指定）。[原生辅助代码](meta_init.cpp)直接包含 `_core.cpp`，仅在工具运行时编译。各任务的训练索引在进程内复用，峰值内存随任务总规模增长。按文件名顺序汇总全部任务，单线程适合复现实验；多线程的归约顺序可能影响末位。
+每一步从同一组 logit $`z`$ 出发，元训练任务使用连续初值，开发任务使用量化后再解码的初值。两组任务各自在自己的文档上重新校准、打分。
 
-- **起点。** 默认从当前源码内置的 `kInitU16` 继续搜索。用 `--start tools/meta/seed.npy` 可指定复现配方的原始起点，也可传入布局相同的其他 `uint16` 表。用 `--neutral` 则从精确的 0.5 开始。`--start` 与 `--neutral` 互斥。
-- **目标。** 内层使用[无穷阶联合目标与独立一阶目标](../docs/algorithm.md#23-联合留一目标与居中-beta-先验)。外层取上述三个留出损失之和，各任务等权。脚本逐轮输出元训练和开发任务的三个分项。
-- 外层使用全批量 Adam 更新初值的 logit，默认 `--steps 8 --rate 0.035`。元训练任务使用投影后的连续初值；开发任务先按 `floor(65536 * c)` 量化为 16 位整数（从整数表起步时，未移动的坐标保留原整数，避免边界投影改变起点），再按[原理 §2.3](../docs/algorithm.md#23-联合留一目标与居中-beta-先验)解码后重做单步校准与打分。保留开发损失之和最低的表，包含第 0 步；平局取较早的一步。
-- 输出路径须为新的 `.npy` 文件。终端同时打印可替换 `any_gram/_core.cpp` 中 `kInitU16` 的数组定义。主库运行时只读取内置表。
+**连续初值。** 设起始概率 $`s_j`$ 为起始表的解码值，或 `--neutral` 指定的 `0.5`。初始化 $`z_{0,j}=\ln(s_j/(1-s_j))`$。在任意一步，取 $`u_j=1/(1+\exp(-z_j))`$、$`c_j=\Pi_j(u_j)`$。若某坐标的 logit 仍等于初始值，脚本直接取起始概率作为 $`u_j`$，以免 logit 往返的舍入误差使边界起点越界。设 $`g`$ 是上节梯度在元训练任务上的均值，传给 Adam 的梯度为
+
+$$
+h_j=g_j\thinspace u_j(1-u_j)\thinspace\mathbf{1}[u_j=c_j].
+$$
+
+这里的投影作用于**初值**：越界时截断梯度，恰在边界时保留梯度。上节作用于**校准结果**的投影在边界取零导数。
+
+**全批量 Adam。** 从 $`m_0=v_0=0`$ 开始。第 $`t`$ 次更新所用的全批量梯度 $`h`$ 在第 $`t-1`$ 步计算。以下运算逐坐标进行，学习率为 $`\rho`$：
+
+$$
+\begin{aligned}
+m_t &= 0.9m_{t-1}+0.1h,\qquad v_t=0.999v_{t-1}+0.001h^2, \\
+z_t &= z_{t-1}-\rho\frac{m_t/(1-0.9^t)}{\sqrt{v_t/(1-0.999^t)}+10^{-8}}.
+\end{aligned}
+$$
+
+**量化与选表。** 先按 `floor(65536 * c)` 得到 16 位整数，再按[原理 §2.3](../docs/algorithm.md#23-联合留一目标与居中-beta-先验)取区间中点并投影：
+
+$$
+Q_j=\lfloor65536c_j\rfloor,\qquad
+c_j^{\mathrm{dev}}=\Pi_j\left(\frac{Q_j+0.5}{65536}\right).
+$$
+
+从整数表起步时，logit 仍等于初始值的坐标保留原整数。例如第 0 个基座坐标的下界为 $`10^{-4}`$，整数 `0` 解码后投影到下界，直接量化会得到 `6`。`0` 和 `6` 解码后给出相同的门控，却有不同的字节表示。保留原整数才能在第 0 步逐项还原起始表。用 `--neutral` 时，连续起点是精确的 `0.5`，第 0 步用于开发集打分的整数表则全部填 `32768`。
+
+开发任务只评测 $`c^{\mathrm{dev}}`$，量化过程不参与反向传播。脚本在第 0 步和每次更新后比较三列开发损失之和，保留总和最低的表；平局取较早的一步。
 
 ### 模型扩展后的更新流程
 
-若只更换语料或分词器，按上文格式提供新任务即可。若增加门控、改变分桶或校准公式，按以下步骤重新搜索：
+若只更换语料或分词器，按上文格式提供新任务即可。增加门控、改变分桶或修改校准公式时，按以下步骤重新搜索：
 
-1. **对齐参数和前向计算。** 更新 `_core.cpp` 的门控布局、约束与校准逻辑。`meta_init.py` 从 C++ 的 `meta_size()` 读取维度。保留语义相同的旧坐标，新坐标可先填 `32768`（接近 0.5）。若布局重排，按含义映射坐标。完整重搜可直接使用 `--neutral`。
-2. **对齐梯度。** 在 `meta_init.cpp` 的 `heldout` 中覆盖新增预测路径，在 `Tape` 与 `pullback` 中补齐对应归因的导数。检查独立目标之间的归一化和 `evaluate` 中的单步更新。扩展 `tests/test_any_gram.py` 的 `test_meta_init_one_step_and_pullback`，核对 `fit()`、留出打分和各参数组的中心差分。若校准改成多步，须对每一步反传。
-3. **固定任务，比较起点。** 可用 `reproduce_init.py --prepare-only` 生成的两组目录，对比从中性值和映射后的初值开始的搜索。训练和选表完成后，用另外保留的语料核对各阶 BPB、缓存开关及快速微扰与重拟合的一致性。
+1. **对齐参数和前向计算。** 更新 `_core.cpp` 的门控布局、约束与校准逻辑。`meta_init.py` 从 C++ 的 `meta_size()` 读取维度。按含义映射保留的坐标，新坐标可先填 `32768`（接近 0.5）。完整重搜可用 `--neutral`。
+2. **对齐梯度。** 在 `meta_init.cpp` 的 `heldout` 中覆盖新增预测路径，在 `Tape` 与 `pullback` 中补齐归因的导数。检查各独立目标的归一化和 `evaluate` 中的更新。扩展 `tests/test_any_gram.py` 的 `test_meta_init_one_step_and_pullback`，核对 `fit()`、留出打分、各参数组的中心差分和换号处的单侧差分。若校准改成多步，须对每一步反传。
+3. **固定任务，比较起点。** 复用 `reproduce_init.py --prepare-only` 生成的两组目录，将中性起点与映射后的 `mapped.npy` 对照。选表后，在另外保留的语料上核对各阶 BPB、缓存开关及快速微扰与重拟合的一致性。
 
 ```bash
 python tools/meta_init.py replay/train replay/dev neutral.npy --neutral --threads 32

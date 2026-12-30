@@ -1,32 +1,33 @@
 <div align="center">
 
 <p>
-  <img src="docs/assets/banner.svg" alt="any-gram — Statistical language models from order one to infinity" width="860"/>
+  <img src="https://raw.githubusercontent.com/bojone/any-gram/main/docs/assets/banner.svg" alt="any-gram — Statistical language models from order one to infinity" width="860"/>
 </p>
 
 <p align="center">
   <a href="https://pypi.org/project/any-gram/"><img src="https://img.shields.io/badge/any--gram-0.2.0-6D28D9?style=flat-square&labelColor=334155" alt="any-gram 0.2.0"/></a>
   <a href="https://www.python.org/"><img src="https://img.shields.io/badge/Python-3.8%2B-D97706?style=flat-square&labelColor=334155" alt="Python 3.8+"/></a>
-  <a href="LICENSE"><img src="https://img.shields.io/badge/License-Apache_2.0-64748B?style=flat-square&labelColor=334155" alt="Apache-2.0"/></a>
+  <a href="https://github.com/bojone/any-gram/blob/main/LICENSE"><img src="https://img.shields.io/badge/License-Apache_2.0-64748B?style=flat-square&labelColor=334155" alt="Apache-2.0"/></a>
 </p>
 
 <p align="center">
-  <a href="docs/guide_en.md">Guide</a> ·
-  <a href="docs/algorithm_en.md">Algorithm</a> ·
-  <a href="docs/perturbation_en.md">Perturbation</a> ·
-  <a href="docs/implementation_en.md">Implementation</a> ·
-  <a href="docs/benchmarks_en.md">Benchmarks</a> ·
-  <a href="docs/distinction_en.md">Comparison</a> ·
-  <a href="docs/CHANGELOG_en.md">Changelog</a> ·
-  <a href="tests/README_en.md">Tests</a> &nbsp;|&nbsp;
-  <a href="README.md">中文</a>
+  <a href="https://github.com/bojone/any-gram/blob/main/docs/guide_en.md">Guide</a> ·
+  <a href="https://github.com/bojone/any-gram/blob/main/docs/algorithm_en.md">Algorithm</a> ·
+  <a href="https://github.com/bojone/any-gram/blob/main/docs/perturbation_en.md">Perturbation</a> ·
+  <a href="https://github.com/bojone/any-gram/blob/main/docs/implementation_en.md">Implementation</a> ·
+  <a href="https://github.com/bojone/any-gram/blob/main/docs/benchmarks_en.md">Benchmarks</a> ·
+  <a href="https://github.com/bojone/any-gram/blob/main/docs/distinction_en.md">Comparison</a> ·
+  <a href="https://github.com/bojone/any-gram/blob/main/tools/README_en.md">Tools</a> ·
+  <a href="https://github.com/bojone/any-gram/blob/main/docs/CHANGELOG_en.md">Changelog</a> ·
+  <a href="https://github.com/bojone/any-gram/blob/main/tests/README_en.md">Tests</a> &nbsp;|&nbsp;
+  <a href="https://github.com/bojone/any-gram/blob/main/README.md">中文</a>
 </p>
 
 </div>
 
-**any-gram** is a statistical language modeling library for token ID sequences grouped by document. Call `fit()` once to compare unigram, finite-order and unbounded-order predictions on the same index. The library supports document-level leave-one-out scoring, a document-prefix cache, next-token prediction and autoregressive generation.
+**any-gram** is a statistical language modeling library that predicts the next token and measures prediction cost in bits. Supply token IDs grouped by document and call `fit()` once. The same index supports queries at any order, from unigram to unbounded.
 
-For tokenizer experiments, use `delta_bits()` to estimate the cost of splits, merges and boundary shifts in one batch. Apply an edit to the training corpus with `replace()`. See the [sequence replacement example](docs/guide_en.md#4-sequence-replacement-and-corpus-editing).
+After reading `abcab`, for example, is the next byte more likely to be `c` or `d`? The base model looks up suffixes such as `b`, `ab` and `cab` in the training corpus and counts the bytes that follow them. With the **document-prefix cache** enabled, the model also draws on the earlier `ab → c` in the current document.
 
 ## Quickstart
 
@@ -65,41 +66,52 @@ order    base  +cache
   inf  1.3799  1.1420
 ```
 
-`byte_lens` counts bytes before tokenization. The test set here contains six bytes, so the `base` value on the `inf` row is the total prediction cost divided by six. Using the original byte count lets you compare different vocabularies on the same text. See the [user guide](docs/guide_en.md).
+**One position.** Consider the last byte of `abcabc`. In the training corpus, `ab` is followed by `c` once and `d` once, and ends a document once. The unbounded base model assigns about 24.47% to each of `c` and `d`. With the earlier `ab → c` in the cache, the probabilities become 60.87% and 10.95%, respectively. To check the first value, evaluate `lm.ntp(list(b'abcab'), cache=True)[ord('c')]` inside the `with` block.
+
+**The whole document.** If the model assigns probability *p* to the observed byte, the prediction costs −log₂ *p* bits. A probability of 1/2 costs one bit; 1/4 costs two. Sum these costs and divide by the six input bytes to get BPB. Even when tokens span several bytes, `byte_lens` counts bytes before tokenization. This gives different vocabularies a common denominator on the same text.
 
 ## Core features
 
-- **Any-order queries.** With `order=n`, the base model uses at most `n-1` preceding tokens. The default `order='inf'` uses all matching suffixes. `bits()` and `bpb()` accept multiple orders in one call.
-- **Document-level leave-one-out scoring.** `bits()` uses the full corpus by default (`loo=-1`). `train_bits()` and `delta_bits()` exclude one copy of the current document by default (`loo=1`). For external queries, a threshold in `[0, 1]` excludes at most one training document based on an exact match or coverage by unique spans. See the [matching rules](docs/guide_en.md#22-document-level-leave-one-out-scoring).
-- **Document-prefix cache.** Set `cache=True` to use frequencies in the current document prefix. Orders two and above also use the successors of matching suffixes. The model updates the cache after each prediction and clears it at document boundaries.
-- **Prediction and generation.** `ntp()` returns the full next-token distribution. `gen()` supports greedy decoding and temperature sampling. `bits(..., token_wise=True)` returns per-token negative log probabilities in bits.
-- **Sequence replacement.** `delta_bits()` and `delta_bpb()` return the change in total bits and BPB, respectively. Each rule is evaluated independently. Negative deltas indicate savings. Use `exact=True` to verify candidates. See [replacement perturbation](docs/perturbation_en.md).
-- **Single-file storage.** `save(path)` writes the training corpus, index and all 408 calibrated gates to one `.agm` file. `AnyGram.load()` opens a read-only memory map for both base and prefix-cache queries.
+| Question | Interface and conventions |
+| :--- | :--- |
+| How far back does the model look? | With `order=n`, the base model uses at most the last `n-1` tokens. The default, `order='inf'`, uses all matching suffixes. `bits()` and `bpb()` accept multiple orders in one call. |
+| Which training documents count? | `bits()` uses all training documents by default (`loo=-1`). `train_bits()` and `delta_bits()` exclude one copy of the current document by default (`loo=1`). External queries can exclude at most one document by [exact match or unique-span coverage](https://github.com/bojone/any-gram/blob/main/docs/guide_en.md#22-document-level-leave-one-out-scoring). |
+| What can the current document tell us? | `cache=True` uses frequencies in the observed prefix. At orders two and above, it also uses the tokens that followed earlier matches of the current suffixes. The cache updates after each prediction and starts empty in each document. |
+| How likely is the next token? | `ntp()` returns the full vocabulary distribution. `gen()` uses it for greedy decoding or temperature sampling. `bits(..., token_wise=True)` returns the cost of each observed token. |
+| Would a different segmentation save bits? | `delta_bits()` scores each split, merge or boundary shift independently. It returns the cost after the edit minus the cost before it. `delta_bpb()` divides this change by the original byte count. Negative values indicate savings. Check candidates with `exact=True`, then [edit the corpus](https://github.com/bojone/any-gram/blob/main/docs/guide_en.md#4-sequence-replacement-and-corpus-editing) with `replace()`. |
+| How do I reuse a model? | `save(path)` writes the training corpus, index and all gates to one `.agm` file. `AnyGram.load()` opens a read-only memory map. You can switch the cache on or off at query time. |
 
 ## Algorithm
 
-The **hierarchical gated model** uses interpolated Modified Kneser–Ney counts. It first computes the base distribution. When the cache is enabled, it then adjusts this distribution using statistics from the current document.
+**Hierarchical gated model.** Longer contexts are more specific, while shorter contexts generally have more observations. The base model uses interpolated Modified Kneser–Ney counts. Each layer allocates part of the probability mass to observed successors and leaves the rest to the next shorter context. When enabled, the cache then adjusts the base prediction using the current document prefix.
 
-- **Base discounts (84).** The top layer at a finite order uses raw counts. Backoff layers count distinct predecessors. The `7 × 4 × 3` bins group discounts by order, row total and successor count. Orders eight and above share discounts but retain their own counts.
-- **Document-prefix cache (324).** Higher-order queries use 313 gates to combine within-document token frequencies and suffix matches. Another 11 gates adjust unigram predictions using within-document frequencies.
+| Gates | Count | Role |
+| :--- | ---: | :--- |
+| Base discounts | 84 | The `7 × 4 × 3` bins index order, row total and successor count. Orders eight and above share discounts but keep separate counts. |
+| Higher-order cache | 313 | At orders two and above, adjust predictions using frequencies and suffix matches within the document. |
+| Unigram cache | 11 | At order one, adjust the global frequency distribution using frequencies within the document. |
 
-**One-pass stationary calibration** uses document-level leave-one-out log likelihood with centered Beta priors ($`\kappa=2`$). After building the index, `fit()` collects statistics for two objectives in a single corpus pass. Both objectives use the prefix cache. The unbounded-order objective jointly calibrates the 397 base and higher-order cache gates. The unigram objective calibrates the other 11 gates independently. Both groups take one projected fixed-point step from their prior modes, generally leaving a nonzero stationarity residual.
+**One-pass stationary calibration.** After building the index, `fit()` predicts each document with its own counts removed from the global statistics. One pass collects statistics for two objectives, both with the cache enabled. The unbounded-order objective jointly calibrates the first two groups (84 + 313), while the unigram objective calibrates the third group (11) independently. Both combine leave-one-document-out log likelihood with centered Beta priors (κ = 2). Starting at the prior modes, one projected fixed-point update gives an approximate solution to the stationarity equations.
 
-**Initial gates** are meta-learned across corpora to minimize held-out cost after one calibration step. The source stores 408 unsigned 16-bit values. See [Reproducing the built-in table](tools/README_en.md#reproducing-the-built-in-table) for the public dataset shards, recipe and verification, and [Learning a new table](tools/README_en.md#learning-a-new-table) for model extensions.
+**Where do the initial values come from?** An offline meta-learning procedure searches across corpora for a shared starting point that minimizes held-out prediction cost after one calibration step. Each initial value also serves as the mode of its prior. The source stores these values as 16-bit integers for reuse on new corpora.
 
-The suffix index groups substrings with the same set of end positions into a single state. Apart from the root, a state is represented by one or two positions, or by an explicit node for three or more occurrences. Scoring can combine consecutive backoff layers into a single affine map. See [Algorithm](docs/algorithm_en.md) and [Implementation](docs/implementation_en.md).
+**How can one fit support every order?** The suffix index groups substrings that share the same set of end positions into a single state. The query order determines which counts to use along the suffix chain. At orders two and above, only a layer that reaches the requested finite order uses raw counts. All other context layers count distinct predecessors. Once the top layer lies beyond the longest useful match, increasing the order has no further effect. This is the [unbounded-order limit](https://github.com/bojone/any-gram/blob/main/docs/algorithm_en.md#13-the-unbounded-order-limit).
+
+[Derivation](https://github.com/bojone/any-gram/blob/main/docs/algorithm_en.md) · [Index implementation](https://github.com/bojone/any-gram/blob/main/docs/implementation_en.md) · [Replacement perturbations](https://github.com/bojone/any-gram/blob/main/docs/perturbation_en.md) · [Reproducing all 408 initial gate values](https://github.com/bojone/any-gram/blob/main/tools/README_en.md#reproducing-the-built-in-table)
 
 ## Performance
 
-All three runs use the same BytePiece vocabulary (29,814 IDs) and 24 MB held-out set. Fitting uses 16 threads. Both BPB columns use the same fitted model at `order='inf', loo=-1`. Model sizes are measured `.agm` file lengths in decimal MB.
+**Vary the training size and keep the tokenizer fixed.** All three runs use the same BytePiece vocabulary (29,814 IDs) and 24 MB held-out set. `fit()` builds the index and calibrates the gates on 16 threads. File sizes are the measured lengths of the `.agm` files in decimal MB. The two BPB columns in each row use the same fitted model at `order='inf', loo=-1`, varying only `cache`.
 
-| Training size | Training tokens | `fit()` | Model file | Base BPB | BPB with prefix cache |
+| Training size | Training tokens | `fit()` | Model file | Base BPB ↓ | + Cache BPB ↓ |
 | :--- | ---: | ---: | ---: | ---: | ---: |
 | 96 MB | 31,118,957 | 1.732 s | 312.92 MB | 1.848738 | 1.378904 |
 | 300 MB | 95,054,347 | 5.513 s | 940.49 MB | 1.664553 | 1.276641 |
 | 900 MB | 289,712,857 | 18.505 s | 2,892.13 MB | 1.473325 | 1.165945 |
 
-[Benchmarks and methodology](docs/benchmarks_en.md) · [10 GB and 30 GB stress tests](docs/benchmarks_en.md#22-large-corpora-and-index-widths) · [Engine comparison](docs/distinction_en.md)
+In the 900 MB row, enabling the cache reduces BPB from 1.473325 to 1.165945. To compare **different vocabularies**, see the [BytePiece pruning experiment](https://github.com/bojone/bytepiece/blob/main/docs/benchmarks_en.md#21-higher-order-pruning). Each tokenizer encodes the training and held-out sets separately, with the source text and evaluation settings held fixed.
+
+[Benchmarks and methodology](https://github.com/bojone/any-gram/blob/main/docs/benchmarks_en.md) · [10 GB and 30 GB stress tests](https://github.com/bojone/any-gram/blob/main/docs/benchmarks_en.md#22-large-corpora-and-index-widths) · [Engine comparison](https://github.com/bojone/any-gram/blob/main/docs/distinction_en.md)
 
 ## Citation
 
@@ -114,4 +126,4 @@ All three runs use the same BytePiece vocabulary (29,814 IDs) and 24 MB held-out
 
 ## License
 
-[Apache License 2.0](LICENSE)
+[Apache License 2.0](https://github.com/bojone/any-gram/blob/main/LICENSE)
