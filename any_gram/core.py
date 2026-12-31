@@ -35,7 +35,7 @@ def _verified_library():
 
 
 def _encode_path(path):
-    encoded = os.fsencode(path)
+    encoded = str(path).encode('utf-8') if os.name == 'nt' else os.fsencode(path)
     if b'\0' in encoded:
         raise ValueError('embedded null byte')
     return encoded
@@ -271,13 +271,27 @@ class AnyGram:
     """
 
     def __init__(self, n_threads=1):
-        self.n_threads = _int_arg(n_threads, 'n_threads', 1, _UINT32_MAX)
         self._lock = threading.RLock()
-        self._lib = _verified_library()
         self._handle = None
+        self.n_threads = n_threads
+        self._lib = _verified_library()
         self._release = None
         self._tokens = 0
         self._vocab_size = None
+
+    @property
+    def n_threads(self):
+        """Worker limit for subsequent operations, capped at 256."""
+        with self._lock:
+            return self._n_threads
+
+    @n_threads.setter
+    def n_threads(self, value):
+        value = min(_int_arg(value, 'n_threads', 1, _UINT32_MAX), 256)
+        with self._lock:
+            if self._handle:
+                self._lib.ag_set_threads(self._handle, value)
+            self._n_threads = value
 
     @property
     def vocab_size(self):
@@ -505,50 +519,47 @@ class AnyGram:
         b = self._eval_bits((x, lens), *args)
         return float(2.0 ** (b / max(len(x), 1)))
 
-    def delta_bits(self, rules, order='inf', loo=1, cache=False, exact=False):
-        """Independent bit delta (``after - before``) per rule; negative means fewer bits.
+    def delta_bits(self, rules, order='inf', cache=False, exact=False):
+        """Leave-one-document-out bit delta (``after - before``) per independent rule.
 
-        At every finite order, ``exact=False`` keeps the original gates even
-        when a rule adds new IDs. Order one gives the full delta for each rule,
-        with or without caching. From order two on, eligible rules can share
-        scans in blocks and yield estimates even beyond the longest document.
-        Single rules, small batches and ineligible or flagged rules receive
-        a full recount at the original gates.
+        Each side excludes the document being scored from its own training counts.
+        Negative values mean fewer bits.
 
-        At unbounded order, ``exact=False`` estimates deltas for eligible batches
-        and refits otherwise. Flagged splits receive a fixed-gate recount.
-        ``exact=True`` gives the delta for a refit from the built-in prior modes
-        on each edited corpus. At order one without caching, both modes give the exact delta
-        under the smoothed empirical distribution.
+        ``exact=False`` keeps the original gates at every order, even when a
+        rule adds new IDs. Eligible rules share a scan to estimate their deltas;
+        ineligible or flagged rules get a full recount. At finite orders a single
+        rule or a small batch also gets a full recount. At unbounded order even
+        a single rule can yield an estimate.
 
-        Each side scores its own training corpus, so every ``loo`` in [0, 1]
-        excludes one copy of each document. Negative values disable exclusion.
+        ``exact=True`` refits from the built-in prior modes on each edited corpus.
+        Order one always uses a full count. Without caching, its smoothed empirical
+        distribution gives the same delta in both modes.
+
         Parallel reductions can introduce small floating-point differences.
         """
-        ex_flag = _bool_flag(exact, 'exact')
-        args = _score_args(order, loo, cache, 'delta_bits')
         with self._lock:
             self._require_model()
-            return self._delta_bits(rules, *args, ex_flag)
+            return self._delta_bits(rules, order, cache, exact, 'delta_bits')
 
-    def _delta_bits(self, rules, order, threshold, use_cache, exact):
+    def _delta_bits(self, rules, order, cache, exact, caller):
+        order = _single_order(order, caller)
+        use_cache = _bool_flag(cache, 'cache')
+        exact = _bool_flag(exact, 'exact')
         ids, offsets = _pack_rules(rules, self._vocab_size)
         deltas = np.empty(len(offsets) // 2, dtype=np.float64)
         if len(deltas):
             self._lib.ag_delta_bits(
                 self._handle, ids.ctypes.data, offsets.ctypes.data,
-                len(deltas), order, threshold, use_cache, exact, deltas.ctypes.data,
+                len(deltas), order, use_cache, exact, deltas.ctypes.data,
             )
         return deltas
 
-    def delta_bpb(self, rules, byte_lens, order='inf', loo=1, cache=False, exact=False):
-        """Independent bits-per-byte delta (``after - before``) per rule; negative is better."""
-        ex_flag = _bool_flag(exact, 'exact')
-        args = _score_args(order, loo, cache, 'delta_bpb')
+    def delta_bpb(self, rules, byte_lens, order='inf', cache=False, exact=False):
+        """Leave-one-document-out bit delta per rule divided by the original byte count."""
         with self._lock:
             self._require_model()
             size = _total_bytes(byte_lens, self._tokens)
-            db = self._delta_bits(rules, *args, ex_flag)
+            db = self._delta_bits(rules, order, cache, exact, 'delta_bpb')
         return self._scale_bpb(db, size)
 
     def ntp(self, prefix=(), order='inf', cache=False):

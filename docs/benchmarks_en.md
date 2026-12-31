@@ -8,7 +8,7 @@ With the tokenizer and the 24 MB held-out set fixed, increasing the training cor
 | :--- | :--- | :--- |
 | Training size, query order or cache | Vocabulary, document boundaries and held-out set | The 96M, 300M and 900M rows in [Fitting and storage](#21-fixed-tokenizer-and-byte-level-control) and [Held-out scoring](#3-held-out-scoring) |
 | Byte-level or word-level input | Original training and held-out text | [96M and byte96M](#33-byte-level-comparison-and-timing-by-order) |
-| Error in the estimated cost of a split | Original model, replacement rule and exclusion setting | [48 rules](#42-checking-48-individual-rules) with two references: fixed gates and per-rule refits |
+| Error in the estimated cost of a split | Original model, replacement rule and cache setting | [48 rules](#42-checking-48-individual-rules) with two references: fixed gates and per-rule refits |
 | Pruning method | Text, training budget and evaluation settings | [BytePiece pruning](#5-bytepiece-vocabulary-pruning), comparing vocabularies down a column |
 | Next-token prediction latency | The same observed prefix | The cross-timings in [Single-thread prediction and generation](#6-single-thread-prediction-and-generation) |
 
@@ -102,7 +102,7 @@ The first held-out set uses the reserved documents from the three domains. The s
 
 Both files passed `load(verify=True)`. After reloading we checked all gate values and every BPB in the table, verified that `ntp()` probabilities summed to one and checked the output length of `gen()`.
 
-**Large-scale batched splits.** Following Section 4.1, we sorted the 49,636 and 19,741 candidates by source ID and drew 60 rules without replacement from each pool, initializing `np.random.default_rng(42)` separately for each draw. Both settings used the same rules for a given corpus. Each run loaded the model in a fresh process and called `delta_bits(rules, order='inf', loo=1, cache=...)` on 64 threads. Timing covers only that call. Peak memory is the process `VmHWM` when it returned.
+**Large-scale batched splits.** Following Section 4.1, we sorted the 49,636 and 19,741 candidates by source ID and drew 60 rules without replacement from each pool, initializing `np.random.default_rng(42)` separately for each draw. Both settings used the same rules for a given corpus. Each run loaded the model in a fresh process and called `delta_bits(rules, order='inf', cache=...)` on 64 threads. Timing covers only that call. Peak memory is the process `VmHWM` when it returned.
 
 | Training set | Index | Base (s) | + Cache (s) | Base (GiB) | + Cache (GiB) |
 | :--- | ---: | ---: | ---: | ---: | ---: |
@@ -188,7 +188,7 @@ The next table gives scoring time for the full set in milliseconds, with **Base 
 
 For each multi-byte token observed in training, we excluded the token itself and used dynamic programming to find the decomposition with the highest sum of BytePiece scores over the remaining vocabulary. Each source token has one rule that preserves its original bytes. `K` counts rules. For 300M we also drew 60 rules without replacement from the full list sorted by source ID, using `np.random.default_rng(42)`.
 
-All rows use the same fixed vocabulary. Each order and cache setting starts in a fresh process that loads the corresponding model. We time one call to `delta_bits(rules, order=n, loo=1, exact=False, cache=...)`. Memory columns report the process high-water mark `VmHWM` through the end of the call. Each rule applies independently to the original corpus.
+All rows use the same fixed vocabulary. Each order and cache setting starts in a fresh process that loads the corresponding model. We time one call to `delta_bits(rules, order=n, exact=False, cache=...)`. Memory columns report the process high-water mark `VmHWM` through the end of the call. Each rule applies independently to the original corpus.
 
 | Training set | K | Order | Base (s) | + Cache (s) | Base (MiB) | + Cache (MiB) |
 | :--- | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -201,7 +201,7 @@ All rows use the same fixed vocabulary. Each order and cache setting starts in a
 | 900M | 29,551 | 6 | 104.69 | 149.88 | 6,607 | 6,590 |
 | 900M | 29,551 | ∞ | 71.89 | 97.99 | 6,777 | 6,762 |
 
-On 300M, increasing the batch from 60 to 28,977 rules (about 483×) increased unbounded-order scoring time by 4.78× for Base and 5.23× for Base + Cache. Each batch shares one corpus scan across rules, but the two batches use different [accumulator layouts](implementation_en.md#44-accumulator-addressing-and-precision): sparse for 60 rules ($`24K \lt V`$) and dense for the full batch ($`24K \ge V`$). Mixing in other rule types can also change the [evaluation path for the whole batch](perturbation_en.md#14-evaluation-paths-for-rule-batches).
+On 300M, increasing the batch from 60 to 28,977 rules (about 483×) increased unbounded-order scoring time by 4.78× for Base and 5.23× for Base + Cache. Each batch shares one corpus scan across rules, but the two batches use different [accumulator layouts](implementation_en.md#44-accumulator-addressing-and-precision): sparse for 60 rules ($`24K \lt V`$) and dense for the full batch ($`24K \ge V`$). In a mixed batch, oversized rules receive separate recounts. The [eligible candidate set](perturbation_en.md#14-evaluation-paths-for-rule-batches) determines whether the remaining rules can share a scan.
 
 **Why can order six take longer?** For the same 29,551 rules on 900M, order six took 1.46× the unbounded time for Base and 1.53× with caching. Unbounded scoring can propagate probabilities along the continuation chain. Order six also reconstructs raw successor frequencies for edited five-token contexts. Several original contexts can map to one row, requiring their counts to be merged before choosing discount bins. See [Replacement perturbation §4.2](perturbation_en.md#42-left-side-local-replay-of-a-matched-block).
 
@@ -275,6 +275,8 @@ All three models were slowest on the prefix from 300M. For the 300M model alone,
 
 ## 7. Measurement code
 
+To benchmark your own corpus, pass the tokenized training and held-out splits and optional replacement rules to the [benchmark script](../benchmarks/README_en.md). It reports fitting, storage, scoring, perturbations and single-threaded inference in JSON. The calls below show how to measure each operation.
+
 ### 7.1 Core calls
 
 This example uses NumPy and any-gram. IDs 0, 1, 2 and 3 represent `a`, `b`, `c` and `ab`. The test document `[3, 2, 3, 0]` represents `abcaba`, six bytes. Splitting `[3] → [0, 1]` preserves the original bytes.
@@ -338,7 +340,7 @@ def bench(train, test, n_bytes, vocab, rules, prefix, threads=2):
             for order in (6, 'inf'):
                 with AnyGram.load(path, n_threads=threads) as lm:
                     t = perf_counter()
-                    deltas = lm.delta_bits(rules, order=order, loo=1, cache=cache)
+                    deltas = lm.delta_bits(rules, order=order, cache=cache)
                     print(order, cache, 'delta_bits (s), rules:', perf_counter() - t, len(deltas))
 
         with AnyGram.load(path, n_threads=1) as lm:

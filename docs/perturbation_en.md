@@ -22,15 +22,15 @@ An edit changes the tokens to predict at a match. It can also change the history
 A rule $`r:u\to v`$ maps a nonempty source sequence $`u`$ to a nonempty destination sequence $`v`$. Their lengths in tokens are $`p=|u|`$ and $`q=|v|`$. In each document of the training corpus $`D`$, select non-overlapping matches from left to right. Replace each matched $`u`$ with $`v`$ to obtain $`D_r`$. Inserted tokens are ineligible for matching during this pass. With $`m_r`$ matches, the token count changes by $`m_r s`$, where $`s=q-p`$.
 
 ```text
-delta_bits(rules, order='inf', loo=1, cache=False, exact=False)
-delta_bpb(rules, byte_lens, order='inf', loo=1, cache=False, exact=False)
+delta_bits(rules, order='inf', cache=False, exact=False)
+delta_bpb(rules, byte_lens, order='inf', cache=False, exact=False)
 ```
 
 Both methods evaluate each rule independently against the same corpus and return the results in input order. To edit the model's corpus, call `replace(u, v)`, which returns the match count. Source IDs must be in the original vocabulary. Destination IDs may be new, in which case a match grows the vocabulary as needed.
 
 **What removal means.** For pruning, replace a token with a nonempty sequence that decodes to the same bytes. The caller checks byte equivalence because the API works with IDs. Even if the token disappears from the corpus, its ID still occupies a vocabulary slot. [Section 7](#7-interactions-between-replacement-rules-and-pruning-error) separates the effects of retokenization and vocabulary compaction.
 
-Hold `order`, `loo`, and `cache` fixed. Write $`L(D)`$ for the prediction cost reported by `train_bits()` after fitting on $`D`$ and $`B`$ for the original byte count summed over `byte_lens`. For $`B\gt0`$, the exact quantities of interest are
+Hold `order` and `cache` fixed. Write $`L(D)`$ for the leave-one-document-out prediction cost reported by `train_bits()` after fitting on $`D`$ and $`B`$ for the original byte count summed over `byte_lens`. For $`B\gt0`$, the exact quantities of interest are
 
 $$
 \Delta\mathrm{bits}_r=L(D_r)-L(D),\qquad
@@ -43,12 +43,12 @@ A nonempty corpus requires $`B\gt0`$. An empty corpus permits $`B=0`$ and gives 
 
 In the hierarchical gated model, an edit can change counts and within-document histories. A fresh `fit()` can also change the gate parameters. The evaluation modes serve two purposes:
 
-- **Screening (`exact=False`, default).** At every finite order, compute or estimate the bit delta $`\widehat\Delta`$ with the original gate table, even if the edit grows the vocabulary. At unbounded order, use the original gates to estimate deltas for eligible batches and refit each rule otherwise (§1.4).
+- **Screening (`exact=False`, default).** Keep the original gate table at every order, even if an edit grows the vocabulary. Estimate the bit deltas $`\widehat\Delta`$ in a shared scan for eligible rules and recount the others individually (§1.4).
 - **Verification (`exact=True`).** Use the per-rule refit delta $`\Delta_{\mathrm{refit}}`$ as the reference. It is defined by applying each edit independently and recalibrating the gates (`fit_joint`) with the same one-pass stationary calibration as `fit()`. Check it by rescoring an independent copy after `replace()`.
 
 **Why do the two modes agree at order one without caching?** Every position uses the smoothed empirical distribution of its training fold. Only counts, lengths, and vocabulary size enter this distribution, so recalibration leaves it unchanged. Both deltas equal the count formula in §4.1. With caching enabled, a full recount at the original gates and a refit can give different results.
 
-`train_bits()` and both perturbation methods default to `loo=1`; `bits(docs)` defaults to `loo=-1`. Each model scores its own training corpus, so any threshold in `[0, 1]` gives **leave-one-document-out (LOO)** scoring. Exclude one copy of the current document from global counts while keeping its observed prefix available. Negative values use full training counts. For comparisons, match the scoring options and explicitly set each vocabulary size, including vacated IDs.
+**Why leave one document out?** Excluding one copy of the current document from global counts prevents the model from recovering the answer from that document’s own long contexts. The cache can still use its observed prefix. Exclude the original document before the edit and its rewritten version afterward. To verify a rule, use `train_bits(loo=1)` with matching `order` and `cache`, retaining vacated IDs in the vocabulary.
 
 ### 1.3 Example of count changes across documents
 
@@ -85,17 +85,17 @@ Together the documents save about 25.405788 bits. The unedited second document a
 - **Ordinary split:** $`p=1, q\ge 2`$, all destination IDs are in the original vocabulary, and the destination excludes the source token.
 - **General replacement:** all other rules, including merges, equal-length edits, many-to-many replacements, splits introducing new IDs, and self-containing expansions of one token (the destination includes the source).
 
-Both branches can run in one batch. All finite orders support both `loo < 0` and `loo >= 0`. Let $`M`$ denote the stream length including separators and $`K_f`$ the number of effective rules that pass the length, count, and edit budget checks.
+Both branches can run in one batch. Every order supports both cache settings. Let $`M`$ denote the stream length including separators and $`K_f`$ the number of effective rules that pass the length, count, and edit budget checks.
 
 | Query | Path for `exact=False` |
 | :--- | :--- |
 | `order=1` | Score each rule in full. The base uses the smoothed empirical distribution (§4.1). With caching enabled, recount each edited corpus in full using the original 11 unigram cache gates (§5.4). |
 | Finite `order >= 2` | If $`K_f\lt2`$ or $`K_f M\le 2^{14}`$, recount each rule in full. Otherwise eligible rules can share a scan to estimate deltas and the others receive individual recounts. |
-| `order='inf'` | If `loo >= 0` or `cache=True` and the entire batch meets the length and capacity limits, share the original scoring pass, replay local edits and estimate global effects. Otherwise rewrite and recalibrate separately for each rule (`fit_joint`). |
+| `order='inf'` | Eligible rules share the original scoring pass, replay local edits and estimate global effects. Even one rule can take this path. Recount the other rules individually. |
 
-**Full recount and recalibration.** For a full recount, `build_index` builds a lightweight index for each edited corpus and `em_tree_train_bits` scores it in full at the original gates. Rules flagged during estimation also receive this check (§4.4). For `exact=True`, a per-rule refit defines the reference. At order one without caching, only the smoothed empirical distribution affects the result. If leave-one-out is off or only one document is nonempty, the count formula in §4.1 gives the delta directly.
+**Full recount and recalibration.** For a full recount, `build_index` builds a lightweight index for each edited corpus and `em_tree_train_bits` scores it in full at the original gates. Rules flagged during estimation also receive this check (§4.4). For `exact=True`, a per-rule refit defines the reference. At order one without caching, only the smoothed empirical distribution affects the result. If only one document is nonempty, the count formula in §4.1 gives the delta directly.
 
-**Limits of the shared scan.** The corpus must contain at least one token, and the stream including separators must contain at least four symbols. `can_run_turbo` checks the document count, maximum document length, index ranges, batch dimensions, and local count limits. Each token frequency must be below $`2^{30}`$ for a 32-bit index or $`2^{31}`$ for a 64-bit index. If the corpus or batch exceeds these limits, recount at fixed gates for finite orders and refit for unbounded order.
+**Limits of the shared scan.** The corpus must contain at least one token, and the stream including separators must contain at least four symbols. `can_run_turbo` checks the document count, maximum document length, index ranges, batch dimensions, and local count limits. Each token frequency must be below $`2^{30}`$ for a 32-bit index or $`2^{31}`$ for a 64-bit index. If the corpus or the entire candidate set exceeds these limits, recount each rule in full. A rule that exceeds the length limit or whose added counts may overflow a signed 32-bit integer leaves the shared scan individually.
 
 **Which rules share a scan?** General replacements at finite order require collecting count changes near matches (§4.2). To bound temporary storage, the engine can divide candidates into blocks based on the estimated cost of these records. Rules in each block share one scoring pass over the original corpus. The table uses the eligible count $`K_f`$ before blocking. For a source that can overlap itself and occurs more than once, preparation also counts non-overlapping matches by document. Cache replay accounts for the edited prefix: even a one-token document has a history once the first piece of a split has been read.
 
@@ -141,7 +141,7 @@ First hold the vocabulary fixed. Switch one column at a time in the table to sep
 | $`C_i`$ | Edited | Edited | Edited | Original |
 | $`F_i`$ | Edited | Edited | Edited | Recalibrated |
 
-Each letter denotes a sum of token costs within a block. Under LOO, exclude the same document index from the corpus version used for each column. Start the cache empty in each document and update it with the sequence being scored. The intermediate quantities $`H,I`$ isolate individual effects. Compare $`A\to C\to F`$ for matched blocks. Elsewhere, the target token stays the same, so change the history first, then counts, then gates: $`A\to H\to C\to F`$.
+Each letter denotes a sum of token costs within a block. Exclude the same document index from the corpus version used for each column. Start the cache empty in each document and update it with the sequence being scored. The intermediate quantities $`H,I`$ isolate individual effects. Compare $`A\to C\to F`$ for matched blocks. Elsewhere, the target token stays the same, so change the history first, then counts, then gates: $`A\to H\to C\to F`$.
 
 $$
 \begin{aligned}
@@ -175,7 +175,7 @@ The first term measures the effect of recalibration; the second measures estimat
 
 **When does the first-order gate effect vanish?** [Algorithm §2.4](algorithm_en.md#24-the-envelope-theorem-and-conditions-for-freezing-parameters) gives sufficient conditions: calibration and evaluation use the same objective, the perturbation is smooth, and the gates follow a differentiable path of stationary points with a fixed set of active bounds. Under these conditions, freezing and reoptimizing agree to first order.
 
-Actual edits are discrete. One-pass stationary calibration can leave a gradient residual. The calibration objective includes a Beta prior, whereas `train_bits()` measures prediction cost alone. Order, LOO, and cache settings can also differ. Even along a smooth path, $`\Delta_{\mathrm{param}}`$ can therefore contain a first-order term. [Section 8](#8-fast-estimates-versus-per-rule-refits) shows how to measure the gap.
+Actual edits are discrete. One-pass stationary calibration can leave a gradient residual. The calibration objective includes a Beta prior, whereas `train_bits()` measures prediction cost alone. Order and cache settings can also differ. Even along a smooth path, $`\Delta_{\mathrm{param}}`$ can therefore contain a first-order term. [Section 8](#8-fast-estimates-versus-per-rule-refits) shows how to measure the gap.
 
 ## 3. From probabilities to bits
 
@@ -267,7 +267,7 @@ Propagating back to the unigram input adds a factor of $`b`$. With caching off o
 
 Start with the case that counts solve completely. At `order=1, cache=False`, a token has the same probability everywhere in a document for a given training fold and vocabulary. Let $`\nu_x`$ be the multiplicity of token $`x`$ in the destination minus its multiplicity in the source. Then $`\sum_x\nu_x=s=q-p`$. A document of length $`n`$ with counts $`q_x`$ and $`m`$ non-overlapping matches now has length $`n+sm`$ and counts $`q'_x=q_x+m\nu_x`$.
 
-Now consider the training fold used to predict that document. Its original counts are $`n_x`$ and its token count is $`N`$. Its match count $`f`$ is $`m_r-m`$ with LOO and $`m_r`$ otherwise. Let $`V,V'`$ be the vocabulary sizes before and after editing and set $`\varepsilon=10^{-4}`$. The smoothed numerators and denominators are
+Now consider the training fold used to predict that document. Its original counts are $`n_x`$ and its token count is $`N`$. Excluding the current document’s $`m`$ matches leaves $`f=m_r-m`$ matches in the fold. Let $`V,V'`$ be the vocabulary sizes before and after editing and set $`\varepsilon=10^{-4}`$. The smoothed numerators and denominators are
 
 $$
 \begin{aligned}
@@ -285,7 +285,7 @@ $$
 
 The denominator term depends on lengths and vocabulary sizes. Only tokens with $`\nu_x\ne0`$ contribute to the numerator term. Moving a boundary can therefore change unigram cost even at fixed length. Permuting the same tokens leaves all $`\nu_x`$ equal to zero, so uncached unigram cost stays the same.
 
-With `loo < 0`, all documents use the empirical distribution of the full corpus. With `loo >= 0`, each document is excluded from its own training fold. If the current document contains all the matches, for instance, its fold has none. Both settings count only non-overlapping matches. For example, `[0, 0]` occurs twice in `[0, 0, 0]`, but only one replacement fits.
+If the current document contains all matches, its training fold has none. Count only the non-overlapping matches selected from left to right. For example, `[0, 0]` occurs twice in `[0, 0, 0]`, but only one replacement fits.
 
 **Empty folds and the probability floor.** With an empty training fold, the base distribution is uniform at every order. With caching off, the document delta is $`(n+sm)\log_2 V'-n\log_2 V`$, or $`sm\log_2 V`$ at fixed vocabulary size. With caching on, the observed document prefix can still affect predictions. In general, the uncached unigram probability is at least $`\varepsilon/(N+\varepsilon V)`$, well above $`10^{-300}`$ for supported corpus and vocabulary sizes. Per-token clipping thus leaves the count formula valid for both `exact` settings.
 
@@ -301,7 +301,7 @@ $$
 
 For example, consider `w → a b` with a one-token top context. A `b` can come from an original `b` or the end of an expanded `w`. In either case an original successor `w` becomes `a`. Each expansion also gives context `a` one more successor `b`.
 
-**General replacements.** A contraction may expose earlier history. At finite order `GenEdits` collects disappearing and newly formed fragments near matches as negative and positive events. `gen_local_score` looks them up by the edited suffix, excluding the current document under LOO. The top layer uses frequency changes. For a small edit footprint, lower layers can also check support predecessor by predecessor. In one training fold let $`c_x=c(xhy)`$ be the original count and $`\delta_x`$ its net change. The two changes are
+**General replacements.** A contraction may expose earlier history. At finite order `GenEdits` collects disappearing and newly formed fragments near matches as negative and positive events. `gen_local_score` looks them up by the edited suffix, excluding events from the current document. The top layer uses frequency changes. For a small edit footprint, lower layers can also check support predecessor by predecessor. In one training fold let $`c_x=c(xhy)`$ be the original count and $`\delta_x`$ its net change. The two changes are
 
 $$
 \Delta c(hy)=\sum_x\delta_x,\qquad
@@ -473,7 +473,7 @@ $$
 -\log_2\frac{c+\nu_x f+\varepsilon}{c+\varepsilon}.
 $$
 
-`FirstWords` aggregates the first term over the lengths of nonempty documents and the second over groups of $`(x,c)`$. Both sums initially use the corpus-wide match count $`m_r`$. The first sum then depends only on the total length change $`s m_r`$ and the edited vocabulary size $`V'`$. Rules with the same two values share the sum. For each rule and matching document the algorithm removes a replayed term or substitutes the fold-specific value. With LOO, $`f`$ excludes the document's own matches. Otherwise all documents share the full corpus statistics.
+`FirstWords` aggregates the first term over the lengths of nonempty documents and the second over groups of $`(x,c)`$. Both sums initially use the corpus-wide match count $`m_r`$. The first sum then depends only on the total length change $`s m_r`$ and the edited vocabulary size $`V'`$. Rules with the same two values share the sum. For each rule and matching document the algorithm removes a replayed term or substitutes the fold-specific value.
 
 ![In-vocabulary splits: pool sensitivities on the original sequence, then use four kinds of count changes to estimate the loss outside local replay.](assets/perturbation_emit_settle_en.svg)
 
@@ -731,7 +731,7 @@ The pseudocode follows the shared scan at orders two and above. When candidates 
 Prepare the matching index, group general rules by source and allocate sensitivity buffers
 For finite-order general rules, collect matches and index changes by original and edited suffix
 For each document:
-    Build ExclTable if needed; for general rules with LOO, count positions retaining all predecessors
+    Build ExclTable; for general rules, count positions retaining all predecessors
     Reset the prefix cache, match histories and candidate windows
     For each original position i:
         Compute the global probability and backoff mass; record b_ref and the suffix chain as needed
@@ -789,7 +789,7 @@ The following cases isolate individual calculations on small corpora. The [test 
 | Adjacent sources | The first window stops before the next source. The second split now follows the last piece of the first. |
 | First original occurrence of a piece | At positions 3 and 5 of §5.4 the type change updates after scoring the position. |
 | Several rules share one piece | Compute $`\Delta c`$ using each rule's multiplicity and source count separately. |
-| Fixed-gate reference at finite orders | Apply a rule introducing a new ID independently, fit the edited corpus with the new vocabulary size and copy all 408 gates from the original model. Vary `cache` and `loo` at orders one, two and higher finite orders. Compare the change in training totals with the single-rule `exact=False` result. |
+| Fixed-gate reference at finite orders | Apply a rule introducing a new ID independently, fit the edited corpus with the new vocabulary size and copy all 408 gates from the original model. Vary `cache` at orders one, two and higher finite orders. Compare the change in training totals with the single-rule `exact=False` result. |
 | Proper-prefix contraction | Use `a a b → a a` to check `a a` inside the block and across its boundary. Check predecessor votes separately from prefix occurrence counts. |
 | Several destinations for one source | Keep the last token in one edit and change it in another. Compare individual and batched runs, checking numerator, denominator and zero-count coverage for each edit. |
 | An edge survives removals from one document | Count predecessors after each exclusion. If all survive, add the edge frequency in the excluded document to $`N_{\mathrm{full}}`$. Compare effective counts across thread counts. |
@@ -825,7 +825,7 @@ These quantities all use the training corpus. To compare performance on new text
 
 ## 8. Fast estimates versus per-rule refits
 
-**Separate two errors with three sets of scores.** Hold the LOO and cache settings fixed for the same candidates. Consider an unbounded-order batch meeting the fast-path conditions in §1.4:
+**Separate two errors with three sets of scores.** Hold the cache setting fixed for the same candidates. Consider an unbounded-order batch meeting the fast-path conditions in §1.4:
 
 1. `fast`: use the default mode at unbounded order for the screening value $`\widehat\Delta`$. For an ordinary split flagged for full scoring in §4.4, this is already the fixed-gate reference.
 2. `fixed`: **pass one rule per call** at finite order $`n\ge2`$ with `exact=False`, choosing $`n`$ **strictly greater than** the maximum document length in the original corpus and every edited corpus. Since the API requires $`n\le 2^{31}-1`$, this check applies when the longest document is shorter than that limit. At every prediction, the raw-count top layer at depth $`n-1`$ lies beyond the available prefix. All active nonempty context rows use continuation counts, and the cache reaches the same depths as at unbounded order ([Algorithm §1.3](algorithm_en.md#13-the-unbounded-order-limit)). This gives $`\Delta_{\mathrm{fix}}`$.
@@ -841,7 +841,7 @@ docs = [[2, 1], [2, 3], [0, 1, 3], [0, 1, 0, 1]]
 rules = [([2], [0, 1]), ([3], [1, 0]), ([0, 1], [2])]
 with AnyGram().fit(docs) as lm:
     for cache in (False, True):
-        opts = dict(loo=1, cache=cache)
+        opts = dict(cache=cache)
         fast = lm.delta_bits(rules, order='inf', **opts)
         fixed = np.array([lm.delta_bits([r], order=2**31-1, **opts)[0] for r in rules])
         refit = lm.delta_bits(rules, order='inf', exact=True, **opts)

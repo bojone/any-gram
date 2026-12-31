@@ -4,6 +4,7 @@ from concurrent.futures import ThreadPoolExecutor
 import ctypes as c
 from functools import lru_cache
 import hashlib
+from importlib.machinery import EXTENSION_SUFFIXES
 import os
 from pathlib import Path
 import platform
@@ -36,10 +37,21 @@ def _source_info(source):
     return _source_meta(str(source), st.st_mtime_ns, st.st_size)
 
 
+def _prebuilt_path(source):
+    for suffix in EXTENSION_SUFFIXES:
+        path = source.with_name('_core' + suffix)
+        if path.is_file():
+            if (source.parent.parent / '.git').exists() and source.stat().st_mtime_ns > path.stat().st_mtime_ns:
+                continue
+            return path
+    return None
+
+
 def _so_name(source):
     h12, _ = _source_info(source)
     plat = re.sub(r'[^A-Za-z0-9_.-]+', '_', f'{sys.platform}-{platform.machine()}')
-    return f'_core.{plat}.{h12}.so'
+    ext = 'dll' if os.name == 'nt' else 'so'
+    return f'_core.{plat}.{h12}.{ext}'
 
 
 def _cache_dirs(source_dir):
@@ -51,8 +63,10 @@ def _cache_dirs(source_dir):
         dirs.append(Path.home() / '.cache' / 'any-gram')
     except RuntimeError:
         pass
-    uid = os.getuid() if hasattr(os, 'getuid') else 'cache'
-    dirs.append(Path(tempfile.gettempdir()) / f'any-gram-{uid}')
+    if hasattr(os, 'getuid'):
+        dirs.append(Path(tempfile.gettempdir()) / f'any-gram-{os.getuid()}')
+    else:
+        dirs.append(Path(tempfile.gettempdir()) / 'any-gram')
     return dirs
 
 
@@ -68,6 +82,9 @@ def _is_writable_dir(path):
 
 
 def _resolve_target(source):
+    prebuilt = _prebuilt_path(source)
+    if prebuilt is not None:
+        return prebuilt, False
     so_name = _so_name(source)
     candidates = _cache_dirs(source.parent)
     for directory in candidates:
@@ -80,8 +97,24 @@ def _resolve_target(source):
     raise PermissionError(f'no writable directory available to compile {so_name}')
 
 
-def _compile_core(source, target):
+def _compile_core(source, target, include=None):
+    source, target = source.resolve(), target.absolute()
     cxx = os.environ.get('CXX', '').strip()
+    if os.name == 'nt':
+        cmd = shlex.split(cxx or 'cl', posix=False)
+        cmd = [arg.strip('"') for arg in cmd]
+        flags = ['/nologo', '/std:c++17', '/permissive-', '/Zc:lambda', '/O2', '/EHsc', '/MD', '/bigobj', '/utf-8', '/LD']
+        if include is not None:
+            flags += ['/I', str(include)]
+        with tempfile.TemporaryDirectory(dir=str(target.parent)) as folder:
+            build = Path(folder) / target.name
+            subprocess.run(cmd + flags + [str(source), '/Fe:' + str(build)], cwd=folder, check=True)
+            try:
+                build.replace(target)
+            except PermissionError:
+                if not target.is_file():
+                    raise
+        return
     if cxx:
         cxx_cmd = shlex.split(cxx)
     else:
@@ -106,6 +139,8 @@ def _compile_core(source, target):
         '-fvisibility=hidden',
         '-fvisibility-inlines-hidden',
     ]
+    if include is not None:
+        compile_flags += ['-I', str(include)]
     link_flags = ['-shared', '-pthread', '-fvisibility=hidden']
     if any(tok.startswith('-flto') for tok in cxx_cmd):
         link_flags.append('-O3')
@@ -159,26 +194,19 @@ _CHECKED_SIGS = {
     'ag_base_params': [Handle, Handle],
     'ag_cache_params': [Handle, Handle],
     'ag_replace': [Handle, Handle, Size, Handle, Size, c.POINTER(Size)],
-    'ag_delta_bits': [Handle, Handle, Handle, Size, Index, Real, c.c_bool, c.c_bool, Handle],
+    'ag_delta_bits': [Handle, Handle, Handle, Size, Index, c.c_bool, c.c_bool, Handle],
+    'ag_set_threads': [Handle, Index],
     'ag_save': [Handle, c.c_char_p],
     'ag_load': [c.c_char_p, Index, c.c_bool, c.POINTER(Handle), c.POINTER(Index), c.POINTER(Size)],
 }
 
-_SCORE_ARGS = [Handle, Handle, Handle, Size, c.c_int32, Real, c.c_int, Handle]
-_DELETE_ARGS = [
-    Handle, Handle, Handle, Size, Handle, Handle, Handle, Size, c.c_int32, Real,
-    c.c_int, Handle, Handle, Handle,
-]
+_BP_ARGS = [Handle, Handle, Size, Index, c.c_int, Index]
 _RAW_SIGS = {
     'ag_num_base_params': ([], Size),
     'ag_num_cache_params': ([], Size),
     'ag_free': ([Handle], None),
-    # BytePiece obtains these function pointers directly from get_lib().
-    'ag_fit_trainer': ([Handle, Handle, Size, Index, c.c_int32, Real, Real, c.c_int, c.c_int], Handle),
-    'ag_score_loo': (_SCORE_ARGS, Real),
-    'ag_score_delete_words': (_DELETE_ARGS, c.c_int),
-    'ag_score_ex': (_SCORE_ARGS + [c.c_int], Real),
-    'ag_score_delete_words_ex': (_DELETE_ARGS + [c.c_int], c.c_int),
+    'ag_bp_probe_v1': (_BP_ARGS + [Handle], c.c_char_p),
+    'ag_bp_splits_v1': (_BP_ARGS + [c.c_int, Handle, Handle, Handle, Size, Handle], c.c_char_p),
 }
 
 

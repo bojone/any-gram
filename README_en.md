@@ -31,7 +31,7 @@ After reading `abcab`, for example, is the next byte more likely to be `c` or `d
 
 ## Quickstart
 
-Requirements: Linux or macOS, Python 3.8+, NumPy 1.20+, and a C++17 compiler (`g++` or `clang++`). The first model construction or load compiles the native code. Later calls reuse the shared library for the same platform and source fingerprint.
+Requires Python 3.8+ and NumPy 1.20+. Prebuilt CPython wheels are available for Linux (x86-64 and ARM64), Windows (x64) and macOS (Intel and Apple Silicon). A matching wheel is ready to use after installation. Building from source requires a C++17 compiler.
 
 Install or upgrade from PyPI:
 
@@ -77,10 +77,10 @@ order    base  +cache
 | Question | Interface and conventions |
 | :--- | :--- |
 | How far back does the model look? | With `order=n`, the base model uses at most the last `n-1` tokens. The default, `order='inf'`, uses all matching suffixes. `bits()` and `bpb()` accept multiple orders in one call. |
-| Which training documents count? | `bits()` uses all training documents by default (`loo=-1`). `train_bits()` and `delta_bits()` exclude one copy of the current document by default (`loo=1`). External queries can exclude at most one document by [exact match or unique-span coverage](https://github.com/bojone/any-gram/blob/main/docs/guide_en.md#22-document-level-leave-one-out-scoring). |
+| Which training documents count? | `bits()` uses all training documents by default (`loo=-1`). `train_bits()` uses leave-one-document-out scoring by default (`loo=1`). `delta_bits()` always uses it. External queries can exclude at most one document by [exact match or unique-span coverage](https://github.com/bojone/any-gram/blob/main/docs/guide_en.md#22-document-level-leave-one-out-scoring). |
 | What can the current document tell us? | `cache=True` uses frequencies in the observed prefix. At orders two and above, it also uses the tokens that followed earlier matches of the current suffixes. The cache updates after each prediction and starts empty in each document. |
 | How likely is the next token? | `ntp()` returns the full vocabulary distribution. `gen()` uses it for greedy decoding or temperature sampling. `bits(..., token_wise=True)` returns the cost of each observed token. |
-| Would a different segmentation save bits? | `delta_bits()` scores splits, merges and boundary shifts independently. It returns the cost after each edit minus the cost before it. Negative values indicate savings. `delta_bpb()` divides by the original byte count. At every finite order, `exact=False` keeps the original gates. From order two on, batch results may be estimates. Use `exact=True` to recalibrate and check candidates, then [edit the corpus](https://github.com/bojone/any-gram/blob/main/docs/guide_en.md#4-sequence-replacement-and-corpus-editing) with `replace()`. |
+| Would a different segmentation save bits? | `delta_bits()` scores splits, merges and boundary shifts independently. It returns the cost after each edit minus the cost before it. Negative values indicate savings. `delta_bpb()` divides by the original byte count. `exact=False` keeps the original gates at every order. From order two on, batch results may be estimates. Use `exact=True` to recalibrate and check candidates, then [edit the corpus](https://github.com/bojone/any-gram/blob/main/docs/guide_en.md#4-sequence-replacement-and-corpus-editing) with `replace()`. |
 | How do I reuse a model? | `save(path)` writes the training corpus, index and all gates to one `.agm` file. `AnyGram.load()` opens a read-only memory map. You can switch the cache on or off at query time. |
 
 ## Algorithm
@@ -113,7 +113,7 @@ order    base  +cache
 
 In the 900 MB row, enabling the cache reduces BPB from 1.473325 to 1.165945. To compare **different vocabularies**, see the [BytePiece pruning experiment](https://github.com/bojone/bytepiece/blob/main/docs/benchmarks_en.md#21-higher-order-pruning). Each tokenizer encodes the training and held-out sets separately, with the source text and evaluation settings held fixed.
 
-[Benchmarks and methodology](https://github.com/bojone/any-gram/blob/main/docs/benchmarks_en.md) · [10 GB and 30 GB stress tests](https://github.com/bojone/any-gram/blob/main/docs/benchmarks_en.md#22-large-corpora-and-index-widths) · [Engine comparison](https://github.com/bojone/any-gram/blob/main/docs/distinction_en.md)
+[Benchmarks and methodology](https://github.com/bojone/any-gram/blob/main/docs/benchmarks_en.md) · [Benchmark your corpus](https://github.com/bojone/any-gram/blob/main/benchmarks/README_en.md) · [10 GB and 30 GB stress tests](https://github.com/bojone/any-gram/blob/main/docs/benchmarks_en.md#22-large-corpora-and-index-widths) · [Engine comparison](https://github.com/bojone/any-gram/blob/main/docs/distinction_en.md)
 
 ## Citation
 

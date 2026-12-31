@@ -2,9 +2,9 @@
 
 import argparse
 import ctypes as ct
+import hashlib
 import os
-import shlex
-import subprocess
+import sys
 import tempfile
 from contextlib import ExitStack
 from pathlib import Path
@@ -39,17 +39,24 @@ class Engine:
 
     @classmethod
     def build(cls):
-        compiler = shlex.split(os.environ.get('CXX') or 'c++')
         source = Path(__file__).resolve().with_suffix('.cpp')
-        include = source.parents[1] / 'any_gram'
-        if not (include / '_core.cpp').is_file():
-            import any_gram
-            include = Path(any_gram.__file__).parent
+        root = source.parents[1]
+        if (root / 'any_gram' / '_core.cpp').is_file() and str(root) not in sys.path:
+            sys.path.insert(0, str(root))
+        from any_gram import _binding
+        include = Path(_binding.__file__).parent
+        if os.name == 'nt':
+            digest = hashlib.sha256(source.read_bytes() + (include / '_core.cpp').read_bytes()).hexdigest()[:12]
+            cache = Path(tempfile.gettempdir()) / 'any-gram'
+            cache.mkdir(exist_ok=True)
+            library = cache / f'meta_init.{digest}.dll'
+            if not library.exists():
+                _binding._compile_core(source, library, include)
+            return cls(library)
         with tempfile.NamedTemporaryFile(suffix='.so', delete=False) as tmp:
             library = Path(tmp.name)
         try:
-            subprocess.run(compiler + ['-std=c++17', '-O3', '-pthread', '-shared', '-fPIC',
-                                       '-fvisibility=hidden', '-I', str(include), str(source), '-o', str(library)], check=True)
+            _binding._compile_core(source, library, include)
             return cls(library)
         finally:
             library.unlink(missing_ok=True)

@@ -8,6 +8,8 @@ One model supports unigram, higher finite orders and unbounded order. `fit()` ca
 
 ### Upgrading from 0.1.3
 
+**Installation.** Requires Python 3.8+ and NumPy 1.20+. Prebuilt wheels for Linux, Windows and macOS use the CPython stable ABI. Standard CPython versions share a `cp38-abi3` wheel for each platform and architecture. Running directly from a source checkout supports on-demand compilation. See [Installation and setup](guide_en.md#1-installation-and-setup).
+
 **API changes.** In the table, `lm` is a fitted model, `docs` contains the documents to score and `n` is the desired order. If you previously set a default order in the constructor, pass it explicitly to the relevant queries.
 
 | Task | 0.1.3 | 0.2.0 |
@@ -23,7 +25,7 @@ One model supports unigram, higher finite orders and unbounded order. `fit()` ca
 
 The old `score()` returned both total bits and the token count. `bits()` returns only the cost. Read `lm.total_tokens` for the training corpus or sum document lengths for external input. `bits()`, `bpb()`, `train_bits()` and `train_bpb()` accept multiple orders and return results in the requested order. The default is `order='inf'`. Passing `order=None` also selects unbounded order. See the [API reference](guide_en.md#7-api-reference).
 
-**Leave-one-out settings.** `loo` accepts finite numbers up to 1 and rejects booleans. External scoring defaults to `loo=-1`, using all training counts. Values in `[0, 1]` exclude at most one training document by [exact match or unique-span coverage](guide_en.md#22-document-level-leave-one-out-scoring). Training scores and replacement deltas default to `loo=1`, excluding one copy of each document in turn.
+**Leave-one-out settings.** `loo` accepts finite numbers up to 1 and rejects booleans. External scoring defaults to `loo=-1`, using all training counts. Values in `[0, 1]` exclude at most one training document by [exact match or unique-span coverage](guide_en.md#22-document-level-leave-one-out-scoring). Training scores default to `loo=1`. Replacement deltas always exclude one copy of each document in turn, both before and after the edit.
 
 **Corpus input.** Each row of a 2D integer `ndarray` represents a document. A tuple of two 1D NumPy arrays denotes `(flat, lengths)`. The engine can reuse aligned, C-contiguous `uint32` or nonnegative `int32` input buffers. See [Corpus input](guide_en.md#3-corpus-input).
 
@@ -32,7 +34,7 @@ The old `score()` returned both total bits and the token count. `bits()` returns
 ### Sequence replacement and corpus editing
 
 - **Evaluate.** The old return values were `left_gain, right_gain, counts`, giving a deletion cost of `-(left_gain + right_gain)`. The new `delta_bits()` returns the cost after each edit minus the cost before it. Negative values indicate savings. `delta_bpb()` divides by the original byte count. Each rule acts independently on the same training corpus.
-- **Screen and verify.** A batch can mix splits, merges, boundary shifts and rules introducing new IDs. At every finite order, `exact=False` keeps the original gates. Order one gives the full delta for each rule. From order two to unbounded order, rules can share a scan to estimate deltas. Use `exact=True` to recalibrate and check each rule individually. See the [mixed batch example](guide_en.md#4-sequence-replacement-and-corpus-editing) and [error decomposition](perturbation_en.md#22-fixed-parameter-and-refitted-references).
+- **Screen and verify.** A batch can mix splits, merges, boundary shifts and rules introducing new IDs. `exact=False` keeps the original gates at every order. Order one gives the full delta for each rule. From order two to unbounded order, rules can share a scan to estimate deltas. Use `exact=True` to recalibrate and check each rule individually. See the [mixed batch example](guide_en.md#4-sequence-replacement-and-corpus-editing) and [error decomposition](perturbation_en.md#22-fixed-parameter-and-refitted-references).
 - **Apply.** `replace()` edits non-overlapping matches from left to right within each document. Successive edits take effect in order. The next operation requiring the index triggers one rebuild and calibration. BytePiece 1.0.2 scores splits through native callbacks with the document-prefix cache enabled by default for higher-order pruning.
 
 ### Calibration and storage

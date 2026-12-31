@@ -582,6 +582,8 @@ Each of these layers therefore distributes its direct mass uniformly over the sa
 
 **Backoff from rare matches.** The cursor tracks three lengths: the longest matching suffix $`l`$, the longest occurring at least twice $`l_2`$, and the longest occurring at least three times $`l_3`$. From long to short, the suffix chain passes through a unique span $`(l_2,l]`$, a two-occurrence span $`(l_3,l_2]`$, and the explicit nodes. The shorter matches advance with the cursor as shadow states. After `Wang sits down and reads`, for example, $`(l,l_2,l_3)=(5,5,4)`$. The two-occurrence span contains only length 5. The next step goes straight to the explicit state at length 4.
 
+**Span boundaries in LOO calibration.** The geometric tails in §2.5 use end-position classes from the full corpus and counts from the held-out fold’s remaining documents. For three or more occurrences, group only the non-longest layers of each state and process its longest layer separately. In a two-occurrence span, at least one occurrence belongs to the held-out document. At most one survives, so any remaining successor is shared by the entire span, including its longest layer. Overlapping occurrences count separately; if both belong to the held-out document, the span is empty after exclusion. Within each span, only orders eight and above form the geometric tail.
+
 ### 3.5 Affine composition and telescoping interval jumps
 
 For a fixed candidate, write a backoff layer as an affine pair $`(R,\gamma)`$ acting by $`p\mapsto R+\gamma p`$. Applying the shorter layer $`(R_2,\gamma_2)`$ first and then the longer layer $`(R_1,\gamma_1)`$ gives
@@ -757,7 +759,7 @@ with AnyGram().fit(docs) as lm:
 
 ### 5.4 Overlap thresholds for external documents
 
-`loo` accepts finite real values up to 1. Negative values use full training counts. For $`0\le\tau=\mathrm{loo}\le1`$, an exact whole-document match takes priority and excludes one copy. `train_bits()` and `delta_bits()` score each model’s own training corpus, so all nonnegative thresholds are equivalent there. For external queries, the coverage rule below applies only when there is no whole-document match.
+`loo` accepts finite real values up to 1. Negative values use full training counts. For $`0\le\tau=\mathrm{loo}\le1`$, an exact whole-document match takes priority and excludes one copy. `train_bits()` knows the document index, so all nonnegative thresholds are equivalent. `delta_bits()` always uses leave-one-document-out scoring. For external queries, the coverage rule below applies only when there is no whole-document match.
 
 Let the external query $`q`$ have length $`L\gt0`$. In this subsection number positions $`i`$ as $`1,\dots,L`$. At each position, find the longest nonempty suffix of the query prefix that occurs in training. If it occurs exactly once in the entire corpus, record its length $`\ell_i`$ and source document $`e_i`$. Skip all other positions. Shorter unique matches ending here lie inside this span and have the same source. If the longest match occurs more than once, every shorter suffix does too. Define the coverage of the query by document $`e`$ as
 
@@ -977,6 +979,7 @@ Sections 2.5, 5.3, and 6.2 reconstruct predictions from public parameters for th
 | Token scores and next-token probabilities | `test_ntp_exactness` enumerates candidate final tokens using full training counts and compares their costs with those computed from `ntp()` for both `cache=False` and `cache=True`. The maximum discrepancy must be at most $`10^{-12}`$ bits and the error in the probability sum at most $`10^{-13}`$. |
 | Invariance to document order | `test_document_order_invariance` compares three permutations with the original order. The maximum absolute errors for the 84 base discounts, 324 cache gates, and held-out total bits must be less than $`10^{-13}`$, $`10^{-12}`$, and $`10^{-10}`$, respectively. |
 | Tiny LOO probabilities | `test_tiny_loo_miss_keeps_base_and_cache_credit` uses the fitted parameters after a long run of misses to check for positive attributions to both base and cache backoff gates. |
+| Independent mathematical check | `test_random_folds` uses a [pure Python reference](../tests/reference.py) to rebuild counts per fold and enumerate prefix match endpoints and octave bands. It checks token costs across orders using public parameters and independently recalibrates all 408 gates from the built-in initial values. Both maximum absolute errors must be below $`10^{-11}`$. |
 | Full implicit span | `test_implicit_tail_full_length_and_geometric_credit` checks geometric-tail attributions, the `ntp()` probability ratio, and the token cost difference for a 128-token context. |
 | One-pass calibration and persistence | `test_joint_training_and_save_after_replace` checks `train_bits()` against leave-one-out scoring after loading and compares a model saved immediately after `replace()` with a fresh fit on the edited corpus. |
 | Unigram cache and fixed-gate perturbation | `test_order1_independent_cache_and_fixed_perturb` checks the 11 unigram cache gates and token probabilities, and compares a fixed-gate delta with a hand calculation. |

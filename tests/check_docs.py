@@ -3,6 +3,7 @@
 Zero third-party dependencies; compatible with Python 3.8+.
 Run directly from the repository root:
     python3 tests/check_docs.py
+    python3 tests/check_docs.py --sync-links  # refresh implementation source links first
 
 Enforced checks:
   1. Balanced ``$$ ... $$`` display math fences on dedicated start/end lines.
@@ -300,7 +301,7 @@ def check_core_navigation() -> list[str]:
 
     sections = []
     toc = []
-    valid_labels = set()
+    valid_labels = {}
     for idx, line in enumerate(lines, 1):
         entry = re.match(r'^//\s+\[(\d+[a-z]?)\]\s+L(\d+)-(\d+)\s+(.+)$', line)
         if entry:
@@ -312,18 +313,24 @@ def check_core_navigation() -> list[str]:
         label, title = banner.groups()
         if label in valid_labels:
             errs.append(f'{rel}:{idx}: duplicate section [{label}]')
-        valid_labels.add(label)
+        valid_labels[label] = idx
         if '.' not in label:
             start = idx - 1 if idx >= 2 and lines[idx - 2].startswith('// ===') else idx
             sections.append((label, start, title))
 
     if not toc or len(toc) != len(sections):
         errs.append(f'{rel}:1: expected {len(sections)} entries in the Section Map, got {len(toc)}')
+    sync = sys.argv[1:] == ['--sync-links']
     for i, (entry, section) in enumerate(zip(toc, sections)):
         label, start, title = section
         end = sections[i + 1][1] - 1 if i + 1 < len(sections) else len(lines)
-        if entry[1:] != (label, start, end, title):
+        if sync and not errs and entry[1] == label:
+            heading, span = f'[{label}]', f'L{start}-{end}'
+            lines[entry[0] - 1] = f'//   {heading:<6}{span:<13}{title}'
+        elif entry[1:] != (label, start, end, title):
             errs.append(f'{rel}:{entry[0]}: expected Section Map entry [{label}] L{start}-{end} {title}')
+    if sync and not errs and lines != src.splitlines():
+        core_path.write_text('\n'.join(lines) + '\n', encoding='utf-8')
 
     for topic in ('implementation', 'perturbation'):
         for suffix in ('', '_en'):
@@ -331,7 +338,24 @@ def check_core_navigation() -> list[str]:
             if not doc.exists():
                 continue
             doc_rel = doc.relative_to(ROOT)
-            doc_txt = _strip_fenced_code(doc.read_text(encoding='utf-8'))
+            text = doc.read_text(encoding='utf-8')
+            if topic == 'implementation':
+                link = re.compile(r'(\[`\[([\da-z.]+)\]`\]\(\.\./any_gram/_core\.cpp#L)(\d+)\)')
+                if sync:
+                    updated = link.sub(lambda m: f'{m[1]}{valid_labels.get(m[2], m[3])})', text)
+                    if updated != text:
+                        doc.write_text(updated, encoding='utf-8')
+                        text = updated
+                linked = []
+                for m in link.finditer(text):
+                    linked.append(m[2])
+                    expected = valid_labels.get(m[2])
+                    if expected != int(m[3]):
+                        ln = text.count('\n', 0, m.start()) + 1
+                        errs.append(f'{doc_rel}:{ln}: [{m[2]}] expected #L{expected}, got #L{m[3]}')
+                if linked != list(valid_labels):
+                    errs.append(f'{doc_rel}: expected one link per source heading in source order')
+            doc_txt = _strip_fenced_code(text)
             for m in re.finditer(r'`(?:// )?\[(\d+[a-z]?(?:\.\d+)?)\]`', doc_txt):
                 sec = m.group(1)
                 if sec not in valid_labels:
@@ -432,7 +456,7 @@ def check_test_and_param_sync(md_files: list[Path]) -> list[str]:
 
 def main() -> int:
     md_files = sorted(ROOT.glob('*.md'))
-    for folder in ('docs', 'tests', 'tools'):
+    for folder in ('docs', 'tests', 'tools', 'benchmarks'):
         md_files.extend(sorted((ROOT / folder).rglob('*.md')))
     anchor_cache: dict[Path, set[str]] = {}
     errs: list[str] = []

@@ -20,7 +20,7 @@ Start by fitting a model with `fit()`, then choose a method for your task. Each 
 
 ## 1. Installation and setup
 
-System requirements: Linux or macOS, Python 3.8+, NumPy 1.20+, and a C++17 compiler (`g++` or `clang++`).
+Requires Python 3.8+ and NumPy 1.20+. Prebuilt wheels cover Linux (x86-64 and ARM64), Windows (x64) and macOS (Intel and Apple Silicon). Standard CPython builds from 3.8 onward share a `cp38-abi3` wheel for each platform and architecture.
 
 Install or upgrade from PyPI:
 
@@ -28,9 +28,9 @@ Install or upgrade from PyPI:
 pip install -U any-gram
 ```
 
-To install from source, run `pip install .` in the project root containing `pyproject.toml`.
+`pip` prefers a compatible wheel, which includes the native engine. To install from source, run `pip install .` in the project root containing `pyproject.toml`. Compilation requires a C++17 toolchain: GCC or Clang on Linux or macOS, or the Desktop development with C++ workload and Windows SDK from Visual Studio Build Tools on Windows.
 
-The distribution name is `any-gram` and the import name is `any_gram`. Run the following command outside the source tree to check the installed version and native build environment:
+The distribution name is `any-gram` and the import name is `any_gram`. Run the following command outside the source tree to check the installed version and fit a model:
 
 ```bash
 python -c "import any_gram as ag; print(ag.__version__); print(ag.AnyGram().fit([[0], [1]]).total_tokens)"
@@ -38,7 +38,7 @@ python -c "import any_gram as ag; print(ag.__version__); print(ag.AnyGram().fit(
 
 The command should print the version, `0.2.0`, followed by `2`, the total number of tokens in the two training documents.
 
-The first time you create or load a model, any-gram looks for a shared library matching the platform and source fingerprint. If it finds none, it invokes a C++17 compiler (set `CXX` to choose one). It writes the library to the first writable location it finds, checking the package directory, the user cache, and a temporary directory in that order. When timing model fitting or loading, measure the initial build separately.
+When running directly from a source checkout without a matching extension, the first model construction or load compiles the library and caches it by platform and source fingerprint. Set `CXX` to select a compiler. On Windows, run from an MSVC x64 Developer Command Prompt. When timing model fitting or loading, measure local compilation separately.
 
 ## 2. Training and evaluation
 
@@ -105,7 +105,8 @@ Which training documents should contribute to the counts? For an independent hel
 `loo` is a numeric threshold. A negative value uses all training counts. A value in `[0, 1]` excludes at most one training document per query document.
 
 - `bits()`, `bpb()`, and `ppl()` take external documents and default to `loo=-1`. With LOO enabled, the scorer first identifies the source of each query document.
-- `train_bits()`, `train_bpb()`, `delta_bits()`, and `delta_bpb()` score the corresponding training corpora directly and default to `loo=1`. The source is known, so every threshold in `[0, 1]` excludes the current document.
+- `train_bits()` and `train_bpb()` default to `loo=1`. The source is known, so every threshold in `[0, 1]` excludes the current document.
+- `delta_bits()` and `delta_bpb()` always compare leave-one-document-out losses before and after each edit.
 
 ```python
 import numpy as np
@@ -249,7 +250,7 @@ A `p → q` rule, written `(old, new)`, replaces `p` consecutive tokens with `q`
 
 ### 4.1 Mixed batch: estimate, verify, and apply
 
-The training texts `baaba`, `baaabab`, `ba`, and `babaa` total 19 bytes. The initial vocabulary uses IDs 0–3. The decoding table also lists the candidate token `aba` (ID 4). This example compares a split, a merge, a boundary shift, and a vocabulary expansion at unbounded order with `loo=1`. It computes a fast estimate (`fast`) and an exact check (`refit`) for each cache setting, then selects a rule using the refitted scores with caching enabled.
+The training texts `baaba`, `baaabab`, `ba`, and `babaa` total 19 bytes. The initial vocabulary uses IDs 0–3. The decoding table also lists the candidate token `aba` (ID 4). This example compares a split, a merge, a boundary shift, and a vocabulary expansion using unbounded-order leave-one-document-out loss. It computes a fast estimate (`fast`) and an exact check (`refit`) for each cache setting, then selects a rule using the refitted scores with caching enabled.
 
 ```python
 import numpy as np
@@ -274,8 +275,8 @@ with AnyGram().fit(train, vocab_size=4) as lm:
     refit = {}
     print('cache  rule      fast    refit')
     for cache in (False, True):
-        fast = lm.delta_bpb(rules, B, loo=1, cache=cache)
-        refit[cache] = lm.delta_bpb(rules, B, loo=1, cache=cache, exact=True)
+        fast = lm.delta_bpb(rules, B, cache=cache)
+        refit[cache] = lm.delta_bpb(rules, B, cache=cache, exact=True)
         for name, a, b in zip(names, fast, refit[cache]):
             print(f'{cache!s:5}  {name:5}  {a:+.4f}  {b:+.4f}')
 
@@ -307,13 +308,13 @@ grow 2 5 12 1.3613 -> 1.1497
 
 ### 4.2 Candidate screening and verification
 
-Keep `order`, `loo`, `cache`, and the original byte count fixed when comparing candidates. Score each version of the corpus against its own training statistics. For example, with `loo=1`, exclude the original document before the edit and the rewritten document afterward. Rules with no matches or identical sides have a delta of 0. To count effective rules, exclude these two cases and count duplicates only once.
+Keep `order`, `cache`, and the original byte count fixed when comparing candidates. For each document, exclude the original version before the edit and the rewritten version afterward. Rules with no matches or identical sides have a delta of 0. To count effective rules, exclude these two cases and count duplicates only once.
 
-1. **Screen candidates (`exact=False`, the default).** At every finite order, the engine keeps the original gates even when a rule introduces new IDs. From order two on, rules can share a scan of the corpus to estimate their deltas. At unbounded order, the engine checks eligibility for the whole batch and refits each edited corpus if the batch is ineligible. See [Replacement perturbation §1.4](perturbation_en.md#14-evaluation-paths-for-rule-batches) for the conditions.
+1. **Screen candidates (`exact=False`, the default).** The engine keeps the original gates at every order, even when a rule introduces new IDs. From order two to unbounded order, eligible rules can share a scan of the corpus to estimate their deltas. Oversized rules receive individual recounts. See [Replacement perturbation §1.4](perturbation_en.md#14-evaluation-paths-for-rule-batches) for the conditions.
 2. **Verify candidates (`exact=True`).** Recheck the leading candidates and those with deltas near zero. For each rule independently, the reference delta is the change in score after editing the corpus and refitting from the built-in initial values, up to floating-point rounding. At order one without caching, counts alone give the same result.
 3. **Apply and reassess.** Apply the chosen rule with `replace()`, then reassess the remaining candidates on the edited corpus. Rules can interact, so measure the overall change by scoring before and after a sequence of edits. To assess generalization, retokenize an independent held-out set with the new scheme and measure BPB on it.
 
-**How do I check a batch estimate?** At any finite order `n`, call `lm.delta_bits([rule], order=n, loo=loo, cache=cache, exact=False)[0]` for each rule to get a fixed-gate reference. From order two on, the engine computes full deltas for small batches and for ineligible or flagged rules. For larger batches, the engine may group rules into blocks that each share a scan. Results may be estimates even when `n` exceeds the longest document length.
+**How do I check a batch estimate?** At any finite order `n`, call `lm.delta_bits([rule], order=n, cache=cache, exact=False)[0]` for each rule to get a fixed-gate reference. At unbounded order even a single result can be an estimate. If every document before and after the edit is shorter than `2**31 - 1` tokens, check each rule at a finite order strictly greater than all those lengths. Neither side then reaches the raw-count layer, and both predict as at unbounded order.
 
 **How does order one work?** The base model uses the smoothed empirical distribution, which is uniform for an empty training fold. With caching off, both `exact` settings give the same exact delta. With caching on, the engine fully rescores each edited corpus, updating within-document counts after each prediction. `exact=False` keeps the original 11 unigram cache gates, while `exact=True` recalibrates them.
 
@@ -438,8 +439,8 @@ bpb(docs, byte_lens, order='inf', loo=-1, cache=False)
 train_bpb(byte_lens, order='inf', loo=1, cache=False)
 ppl(docs, order='inf', loo=-1, cache=False) -> float
 
-delta_bits(rules, order='inf', loo=1, cache=False, exact=False)
-delta_bpb(rules, byte_lens, order='inf', loo=1, cache=False, exact=False)
+delta_bits(rules, order='inf', cache=False, exact=False)
+delta_bpb(rules, byte_lens, order='inf', cache=False, exact=False)
 
 ntp(prefix=(), order='inf', cache=False)
 gen(prefix=(), max_tokens=64, order='inf', temperature=1.0,
@@ -454,7 +455,7 @@ free() -> None
 
 | Argument | Values and conventions |
 | :--- | :--- |
-| `n_threads` | Integer from `1` through `2**32 - 1`. The native engine uses at most 256 worker threads. |
+| `n_threads` | Accepts integers from `1` through `2**32 - 1`. Reading it returns the effective thread limit, capped at 256. After fitting or loading, use `lm.n_threads = 8` to set the limit for subsequent calls. |
 | `vocab_size` | Positive integer up to `any_gram.MAX_VOCAB = 2**23 - 1`. Defaults to one plus the largest training ID. Supply it explicitly if the corpus has no tokens. Training and query token IDs must lie in `[0, vocab_size)`. |
 | `docs` | Each [input document](#3-corpus-input) can have at most `2**32 - 1` tokens. This limit also applies to rewritten documents during replacement or delta evaluation. |
 | `rules` | A [batch of rules](#4-sequence-replacement-and-corpus-editing) given as `(old, new)` pairs. Both sides of all rules in a batch can contain at most `2**32 - 1` IDs in total. |

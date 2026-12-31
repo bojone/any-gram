@@ -276,7 +276,7 @@ void evaluate(Model& m, const Documents& docs, const Params& center, double* sco
   for (size_t j = 0; j < kTotalNP; ++j) gradient[j] += vjp[j];
 }
 
-#define META_API extern "C" __attribute__((visibility("default")))
+#define META_API extern "C" AG_EXPORT
 META_API size_t meta_size() { return kTotalNP; }
 
 META_API void meta_defaults(uint16_t* table, double* eps) {

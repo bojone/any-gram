@@ -10,7 +10,7 @@ To fit any-gram 0.2.0 to your own corpus, call `AnyGram.fit()`. It reads the ini
 | [Reproduce the built-in table](#reproducing-the-built-in-table) | [`reproduce_init.py`](reproduce_init.py) | Reconstruct the tasks from public corpora, run the fixed recipe, and compare all 408 integers with the source. |
 | [Learn a new table](#learning-a-new-table) | [`meta_init.py`](meta_init.py) | Learn shared initial values on your own tasks and select a `uint16` table by development loss. |
 
-Run the commands below from the root of the repository or an unpacked source distribution. All three scripts require NumPy. During migration, any-gram compiles its native library on the first fit if a matching build is unavailable. A search for initial values compiles a separate [native helper](meta_init.cpp). Both builds require a C++17 compiler. Set `CXX` to choose one.
+Run the commands below from the root of the repository or an unpacked source distribution. All three scripts require NumPy. The converter looks for the native library in the source tree and builds it on demand. Learning initial values compiles a separate [native helper](meta_init.cpp). Local builds require a C++17 toolchain: GCC or Clang on Linux or macOS, or an x64 Developer Command Prompt for MSVC on Windows. Set `CXX` to select the compiler.
 
 ## `convert_v1.py`
 

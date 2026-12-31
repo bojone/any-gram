@@ -31,7 +31,7 @@
 
 ## 快速上手
 
-系统要求：Linux 或 macOS、Python 3.8+、NumPy 1.20+，以及支持 C++17 的 `g++` 或 `clang++`。首次创建或加载模型时编译原生内核。后续调用按平台和源码指纹复用动态库。
+系统要求：Python 3.8+、NumPy 1.20+。Linux（x86-64、ARM64）、Windows（x64）和 macOS（Intel、Apple Silicon）提供 CPython 预编译包。安装匹配的 wheel 后可直接使用；从源码构建需要 C++17 编译器。
 
 从 PyPI 安装或升级：
 
@@ -77,10 +77,10 @@ order    base  +cache
 | 要回答的问题 | 接口与约定 |
 | :--- | :--- |
 | 上文要看多长？ | `order=n` 让基座最多使用最近的 `n-1` 个 token；默认 `order='inf'` 使用全部匹配后缀。`bits()` 和 `bpb()` 可一次查询多个阶数。 |
-| 哪些训练文档参与计数？ | `bits()` 默认使用全部训练文档（`loo=-1`）。`train_bits()` 和 `delta_bits()` 默认逐篇扣除当前文档的一份副本（`loo=1`）。外部查询可按[整篇匹配或唯一片段覆盖率](https://github.com/bojone/any-gram/blob/main/docs/guide.md#22-文档级留一评测)扣除至多一篇。 |
+| 哪些训练文档参与计数？ | `bits()` 默认使用全部训练文档（`loo=-1`）。`train_bits()` 默认按篇留一（`loo=1`），`delta_bits()` 始终按篇留一。外部查询可按[整篇匹配或唯一片段覆盖率](https://github.com/bojone/any-gram/blob/main/docs/guide.md#22-文档级留一评测)扣除至多一篇。 |
 | 本篇能提供什么信息？ | `cache=True` 使用已读前缀的词频，二阶及以上还参考匹配后缀的历史后继。缓存先预测、后更新，每篇从空缓存开始。 |
 | 下一个词有多大概率？ | `ntp()` 给出全词表分布，`gen()` 据此贪心解码或按温度采样。`bits(..., token_wise=True)` 给出实际序列的逐词代价。 |
-| 换一种切分能节省多少比特？ | `delta_bits()` 独立评估每条拆分、合并或词界调整规则。增量为改写后减去改写前的代价，负值表示节省。`delta_bpb()` 再除以原文字节数。所有有限阶查询在 `exact=False` 时都沿用原门控，从二阶起可批量估计增量。可用 `exact=True` 重新校准并复核，再用 `replace()` [改写语料](https://github.com/bojone/any-gram/blob/main/docs/guide.md#4-序列替换与语料编辑)。 |
+| 换一种切分能节省多少比特？ | `delta_bits()` 独立评估每条拆分、合并或词界调整规则。增量为改写后减去改写前的代价，负值表示节省。`delta_bpb()` 再除以原文字节数。`exact=False` 在各阶都沿用原门控，从二阶起可批量估计增量。可用 `exact=True` 重新校准并复核，再用 `replace()` [改写语料](https://github.com/bojone/any-gram/blob/main/docs/guide.md#4-序列替换与语料编辑)。 |
 | 怎样复用模型？ | `save(path)` 把训练语料、索引和全部门控写入一个 `.agm` 文件。`AnyGram.load()` 以只读内存映射加载，查询时可自由开关缓存。 |
 
 ## 算法原理
@@ -113,7 +113,7 @@ order    base  +cache
 
 以 900 MB 这一行为例，开启缓存后，BPB 从 1.473325 降至 1.165945。若要比较**不同词表**，可看 [BytePiece 的剪枝实验](https://github.com/bojone/bytepiece/blob/main/docs/benchmarks.md#21-高阶语言模型剪枝)：固定原文和评测设置，让每种分词器分别编码训练集与留出集。
 
-[基准与测量方法](https://github.com/bojone/any-gram/blob/main/docs/benchmarks.md) · [10 GB 与 30 GB 压力测试](https://github.com/bojone/any-gram/blob/main/docs/benchmarks.md#22-大规模语料与索引位宽) · [引擎对比](https://github.com/bojone/any-gram/blob/main/docs/distinction.md)
+[基准与测量方法](https://github.com/bojone/any-gram/blob/main/docs/benchmarks.md) · [在自己的语料上测量](https://github.com/bojone/any-gram/blob/main/benchmarks/README.md) · [10 GB 与 30 GB 压力测试](https://github.com/bojone/any-gram/blob/main/docs/benchmarks.md#22-大规模语料与索引位宽) · [引擎对比](https://github.com/bojone/any-gram/blob/main/docs/distinction.md)
 
 ## 引用
 

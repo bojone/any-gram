@@ -1,12 +1,12 @@
 [build-system]
-requires = ["setuptools>=61.0"]
+requires = ["setuptools>=61.0", "wheel"]
 build-backend = "setuptools.build_meta"
 
 [project]
 name = "any-gram"
 version = "0.2.0"
 description = "Any-Order LOO-MLE Language Models up to Infinity"
-readme = "README.md"
+readme = "README_en.md"
 license = { text = "Apache-2.0" }
 authors = [
     { name = "Jianlin Su" },
@@ -24,6 +24,7 @@ classifiers = [
     "Intended Audience :: Developers",
     "License :: OSI Approved :: Apache Software License",
     "Operating System :: POSIX :: Linux",
+    "Operating System :: Microsoft :: Windows",
     "Operating System :: MacOS",
     "Programming Language :: C++",
     "Programming Language :: Python :: 3",
@@ -32,6 +33,8 @@ classifiers = [
     "Programming Language :: Python :: 3.10",
     "Programming Language :: Python :: 3.11",
     "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
     "Topic :: Scientific/Engineering :: Artificial Intelligence",
     "Topic :: Text Processing :: Linguistic",
 ]
@@ -40,6 +43,7 @@ dependencies = ["numpy>=1.20"]
 
 [project.urls]
 Homepage = "https://github.com/bojone/any-gram"
+Documentation = "https://github.com/bojone/any-gram/blob/main/docs/guide_en.md"
 Repository = "https://github.com/bojone/any-gram"
 Issues = "https://github.com/bojone/any-gram/issues"
 
@@ -50,4 +54,4 @@ include = ["any_gram*"]
 any_gram = ["_core.cpp"]
 
 [tool.setuptools.exclude-package-data]
-"*" = ["*.so", "*.so.lock", "*.pyd"]
+"*" = ["*.so", "*.so.lock", "*.pyd", "*.dll"]

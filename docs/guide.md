@@ -20,7 +20,7 @@ any-gram 读入一篇文档时，根据已读的前文预测下一个词。本�
 
 ## 1. 安装与环境检查
 
-系统要求：Linux 或 macOS，Python 3.8+，NumPy 1.20+，支持 C++17 的 `g++` 或 `clang++`。
+系统要求：Python 3.8+、NumPy 1.20+。预编译包覆盖 Linux（x86-64、ARM64）、Windows（x64）和 macOS（Intel、Apple Silicon）。同一平台和架构的常规 CPython 3.8 及以上版本可共用 `cp38-abi3` wheel。
 
 从 PyPI 安装或升级：
 
@@ -28,9 +28,9 @@ any-gram 读入一篇文档时，根据已读的前文预测下一个词。本�
 pip install -U any-gram
 ```
 
-从源码安装时，在含 `pyproject.toml` 的项目根目录执行 `pip install .`。
+`pip` 优先选择匹配的 wheel，安装后可直接加载原生内核。从源码安装时，在含 `pyproject.toml` 的项目根目录执行 `pip install .`。编译需要 C++17 工具链：Linux 或 macOS 用 GCC 或 Clang，Windows 用 Visual Studio Build Tools 的「使用 C++ 的桌面开发」组件和 Windows SDK。
 
-安装包名为 `any-gram`，Python 模块名为 `any_gram`。在源码目录外运行以下命令，检查已安装的版本及本地编译环境：
+安装包名为 `any-gram`，Python 模块名为 `any_gram`。在源码目录外运行以下命令，检查已安装的版本并实际拟合一个模型：
 
 ```bash
 python -c "import any_gram as ag; print(ag.__version__); print(ag.AnyGram().fit([[0], [1]]).total_tokens)"
@@ -38,7 +38,7 @@ python -c "import any_gram as ag; print(ag.__version__); print(ag.AnyGram().fit(
 
 标准输出应依次为版本号 `0.2.0` 和两篇训练文档的总词数 `2`。
 
-首次创建或加载模型时，程序会查找与平台和源码指纹匹配的动态库。若未找到，就调用 C++17 编译器（可用 `CXX` 指定）。程序依次尝试包目录、用户缓存目录和临时目录，将编译结果写入首个可写目录。测量拟合或加载耗时时，请将首次编译单独计时。
+直接在源码目录运行时，若没有匹配的扩展，程序会在首次创建或加载模型时按需编译，并按平台和源码指纹缓存动态库。可用 `CXX` 指定编译器。Windows 用户请在 MSVC x64 开发者命令提示符中执行。测量拟合或加载耗时时，请将本机编译单独计时。
 
 ## 2. 训练与评测
 
@@ -105,7 +105,8 @@ $$
 `loo` 是数值阈值。负数使用完整训练统计；取 `[0, 1]` 内的值时，每篇查询至多扣除一篇训练文档。
 
 - `bits()`、`bpb()`、`ppl()` 接受外部文档，默认 `loo=-1`。启用留一时，需要先确定查询文档的来源。
-- `train_bits()`、`train_bpb()`、`delta_bits()`、`delta_bpb()` 直接评测各自的训练语料，默认 `loo=1`。来源已知，`[0, 1]` 内的阈值都扣除当前篇。
+- `train_bits()` 和 `train_bpb()` 默认 `loo=1`。来源已知，`[0, 1]` 内的阈值都扣除当前篇。
+- `delta_bits()` 和 `delta_bpb()` 固定按篇留一。每条规则比较改写前后的留一损失。
 
 ```python
 import numpy as np
@@ -249,7 +250,7 @@ with TemporaryDirectory() as folder:
 
 ### 4.1 混合批次：估计、复核与执行
 
-训练原文 `baaba`、`baaabab`、`ba`、`babaa` 共 19 字节。初始词表使用 ID 0～3，解码表还列出候选新词 `aba`（ID 4）。下面在无穷阶、`loo=1` 下比较拆分、合并、移动词界和扩词。对每种缓存设置，分别计算快速估计值（`fast`）和精确复核值（`refit`），最后按启用缓存时的复核结果选择规则。
+训练原文 `baaba`、`baaabab`、`ba`、`babaa` 共 19 字节。初始词表使用 ID 0～3，解码表还列出候选新词 `aba`（ID 4）。下面以无穷阶留一损失比较拆分、合并、移动词界和扩词。对每种缓存设置，分别计算快速估计值（`fast`）和精确复核值（`refit`），最后按启用缓存时的复核结果选择规则。
 
 ```python
 import numpy as np
@@ -274,8 +275,8 @@ with AnyGram().fit(train, vocab_size=4) as lm:
     refit = {}
     print('cache  rule      fast    refit')
     for cache in (False, True):
-        fast = lm.delta_bpb(rules, B, loo=1, cache=cache)
-        refit[cache] = lm.delta_bpb(rules, B, loo=1, cache=cache, exact=True)
+        fast = lm.delta_bpb(rules, B, cache=cache)
+        refit[cache] = lm.delta_bpb(rules, B, cache=cache, exact=True)
         for name, a, b in zip(names, fast, refit[cache]):
             print(f'{cache!s:5}  {name:5}  {a:+.4f}  {b:+.4f}')
 
@@ -307,13 +308,13 @@ grow 2 5 12 1.3613 -> 1.1497
 
 ### 4.2 候选规则的筛选与复核
 
-比较候选时，固定 `order`、`loo`、`cache` 和原文字节总数。改写前后分别对各自的训练语料打分。例如，`loo=1` 时，改写前扣除原文档，改写后扣除改写过的文档。未命中或两侧相同的规则，增量均为 0。计算有效规则数时，排除这两类规则，重复项只计一次。
+比较候选时，固定 `order`、`cache` 和原文字节总数。按篇留一时，改写前扣除原文档，改写后扣除改写过的文档。未命中或两侧相同的规则，增量均为 0。计算有效规则数时，排除这两类规则，重复项只计一次。
 
-1. **初筛（`exact=False`，默认）。** 所有有限阶都沿用原门控，即使规则引入新 ID。从二阶起，多条规则可共享语料扫描来估计增量。无穷阶按整批判断能否快速估计，不适用时逐条重新拟合。适用条件见[替换微扰 §1.4](perturbation.md#14-批量规则的计算路径)。
+1. **初筛（`exact=False`，默认）。** 各阶都沿用原门控，即使规则引入新 ID。从二阶到无穷阶，符合条件的规则可共享一次语料扫描，估计各自的增量。超长规则单独完整重计。适用条件见[替换微扰 §1.4](perturbation.md#14-批量规则的计算路径)。
 2. **精确复核（`exact=True`）。** 复核排名靠前或增量接近零的候选。每条规则独立计算，参照值是改写语料后从内置初值重新拟合、打分所得的增量，允许浮点舍入误差。一阶关闭缓存时，可直接由词频求得同一结果。
 3. **执行与重评。** 用 `replace()` 执行选中的规则，再在新语料上重评其余候选。多条规则可能相互影响，应直接测量整组编辑前后的总增量。要检验新分词方案的泛化性能，请用它对独立留出集重新分词并评测 BPB。
 
-**怎样核对批量估计？** 对任意有限阶 `n`，逐条调用 `lm.delta_bits([rule], order=n, loo=loo, cache=cache, exact=False)[0]`，即可得到固定门控参照。从二阶起，小批量以及不适用快速估计或被标记的规则逐条完整重计。较大批次可分块处理，每块内的规则共享扫描。即使 `n` 超过最长篇长，结果也可能是估计值。
+**怎样核对批量估计？** 对任意有限阶 `n`，逐条调用 `lm.delta_bits([rule], order=n, cache=cache, exact=False)[0]`，即可得到固定门控参照。无穷阶的单条结果仍可能是估计值。若改写前后各篇长度都小于 `2**31 - 1`，可取严格大于所有篇长的有限阶逐条核对。此时两侧都用不到原始频次顶层，预测与无穷阶一致。
 
 **一阶如何打分？** 基座使用平滑后的经验分布，训练折为空时取均匀分布。关闭缓存时，两种 `exact` 设置给出相同的精确增量。开启缓存时，每条规则都要在改写后的语料上完整打分，逐词更新篇内词频。`exact=False` 沿用原来的 11 个一阶缓存门控，`exact=True` 重新校准。
 
@@ -438,8 +439,8 @@ bpb(docs, byte_lens, order='inf', loo=-1, cache=False)
 train_bpb(byte_lens, order='inf', loo=1, cache=False)
 ppl(docs, order='inf', loo=-1, cache=False) -> float
 
-delta_bits(rules, order='inf', loo=1, cache=False, exact=False)
-delta_bpb(rules, byte_lens, order='inf', loo=1, cache=False, exact=False)
+delta_bits(rules, order='inf', cache=False, exact=False)
+delta_bpb(rules, byte_lens, order='inf', cache=False, exact=False)
 
 ntp(prefix=(), order='inf', cache=False)
 gen(prefix=(), max_tokens=64, order='inf', temperature=1.0,
@@ -454,7 +455,7 @@ free() -> None
 
 | 参数 | 取值与约定 |
 | :--- | :--- |
-| `n_threads` | `1` 至 `2**32 - 1` 的整数。原生引擎最多使用 256 个工作线程。 |
+| `n_threads` | 接受 `1` 至 `2**32 - 1` 的整数，读取时返回实际线程上限（最多 256）。可在拟合或加载后用 `lm.n_threads = 8` 调整后续调用的上限。 |
 | `vocab_size` | 正整数，上限为 `any_gram.MAX_VOCAB = 2**23 - 1`。默认为训练集最大 ID 加一。语料中没有词时须显式指定。训练和查询使用的 token ID 须在 `[0, vocab_size)` 内。 |
 | `docs` | [输入文档](#3-语料输入)每篇至多 `2**32 - 1` 个词。此限制也适用于执行替换或评估增量时改写后的文档。 |
 | `rules` | 由 `(old, new)` 组成的[规则批次](#4-序列替换与语料编辑)。整批规则两侧的 ID 总数至多为 `2**32 - 1`。 |

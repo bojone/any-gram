@@ -53,7 +53,7 @@ Python 通过 C ABI 调用 C++17 内核。每个已拟合或加载的模型句�
 
 **哪些训练查询共用一个结果？** 表键为 `4 * key_order + 2 * use_cache + (loo >= 0)`。设最长训练篇长为 $`L_{\max}`$。有限阶大于 $`L_{\max}`$ 时，预测前最多读过 $`L_{\max}-1`$ 个词，达不到原始频次顶层，故这些阶共享 `key_order = max_doc_len + 1`。无穷阶留一遍历的浮点归约顺序可能不同，单列 `key_order = 0`。若 $`L_{\max}\le 1`$，所有待预测位置都在篇首，`use_cache` 统一取 0。重复计时相同的 `train_bits()` 时，首次调用后的耗时主要来自查表和接口开销。
 
-**外部文档要扣除哪一篇？** `ag_bits` 和 `ag_delta_bits` 接受有限的 `double` 阈值 `loo <= 1`。负数使用完整训练统计。训练打分与微扰已知当前篇号，所有非负阈值等价。对外部文档，`find_exact_doc_t` 先核对文首、文末边界，整篇匹配就扣一个副本。否则按[算法原理 §5.4](algorithm.md#54-外部文档的重叠率阈值)选择来源：
+**外部文档要扣除哪一篇？** `ag_bits` 接受有限的 `double` 阈值 `loo <= 1`。负数使用完整训练统计。训练打分已知当前篇号，所有非负阈值等价。`ag_delta_bits` 始终扣除当前篇。对外部文档，`find_exact_doc_t` 先核对文首、文末边界，整篇匹配就扣一个副本。否则按[算法原理 §5.4](algorithm.md#54-外部文档的重叠率阈值)选择来源：
 
 1. `Overlap` 用无穷阶游标收集只在训练集中出现一次的匹配区间。所有区间在查询中覆盖的比例，是任一来源覆盖率的上界。
 2. 若上界为正且达到阈值，按 `doc_starts` 找出每个区间的来源文档，按篇求并集。取覆盖率最高的篇，并列时取训练顺序最早的篇；覆盖率须为正且达到阈值。
@@ -67,20 +67,20 @@ Python 通过 C ABI 调用 C++17 内核。每个已拟合或加载的模型句�
 
 | 区段 | 读者要找的操作 | 主要符号 |
 | :--- | :--- | :--- |
-| [`[1]`](../any_gram/_core.cpp#L78) | 比特换算、线程池、锁与内存分配 | `token_bits`、`BigAlloc`、`ZeroBuf`、`ag_trim_heap()`；段前有 `AgMallocTuner` |
-| [`[1b]`](../any_gram/_core.cpp#L400) | 文件布局、校验、映射与容器 | `kEdgeLayout`、`select_edge_mode`、`ModelHeader`、`XXH64`、`MMapFile`、`CompactArr`、`RankBits`、`Documents` |
-| [`[2]`](../any_gram/_core.cpp#L1375) | 编码状态，构建后缀索引 | `EdgeStore`、`FlatNode`、`ColdNode12`、`ColdNode16W`、`Pair2Store`、`PackedRep`、`PackedPos<5>`、`PackedPos<6>`；构建函数见 §3.1 |
-| [`[3]`](../any_gram/_core.cpp#L3060) | 查基座折扣 | `Discounts` |
-| [`[4]`](../any_gram/_core.cpp#L3130) | 在线更新文档前缀缓存，支持拆分与桥接 | `PatriciaTrie`、`TrieCursor` |
-| [`[4b]`](../any_gram/_core.cpp#L3429) | 计算门控、归因和投影更新 | `gated` 中的 `kSchemaTag`、`kInitU16`、`eval_token`、`eval_ord1_cache`、`update` |
-| [`[5]`](../any_gram/_core.cpp#L4405) | 组织模型与访问索引 | `ModelBase`、`CompactModel<IdxT>`；[`[5.1]`](../any_gram/_core.cpp#L4463) 布局、[`[5.2]`](../any_gram/_core.cpp#L4526) 单词上文的边区间、分位桶与反向位图、[`[5.3]`](../any_gram/_core.cpp#L4754) 节点和边访问器 |
-| [`[5.4]`](../any_gram/_core.cpp#L5005) | 扣除文档、推进游标 | `ExclTable`、`Cursor`；[`[5.5]`](../any_gram/_core.cpp#L5869) 留一遍历与 `raw_buckets` |
-| [`[5.6]`](../any_gram/_core.cpp#L6084) | 打分与生成 | 打分辅助函数；[`[5.7]`](../any_gram/_core.cpp#L6107) 采样与前缀游标、[`[5.8]`](../any_gram/_core.cpp#L6187) 校准与打分、[`[5.9]`](../any_gram/_core.cpp#L6725) 预测与生成 |
-| [`[5.10]`](../any_gram/_core.cpp#L7147) | 改写、存取、重排与构建 | `rewrite_flat`、`save_model`、`load_from_mmap`、`repack_hot_nodes`；[`[5.11]`](../any_gram/_core.cpp#L7896) `build_model` |
-| [`[6]`](../any_gram/_core.cpp#L8213) | 准备批量微扰 | [`[6.1]`](../any_gram/_core.cpp#L8216) `Empirical`、行与边累加槽、`FastWriteCache`；[`[6.2]`](../any_gram/_core.cpp#L8694) `PerturbTurboBase<IdxT>` |
-| [`[6.3]`](../any_gram/_core.cpp#L8776) | 访问状态，组织候选，合并贡献 | `StateRef`；[`[6.4]`](../any_gram/_core.cpp#L9238) `CandidateIndex` 与 `GenIndex`、[`[6.5]`](../any_gram/_core.cpp#L10171) 回退桥、[`[6.6]`](../any_gram/_core.cpp#L10409) 线程汇总、[`[6.7]`](../any_gram/_core.cpp#L11611) 全局结算 |
-| [`[6.8]`](../any_gram/_core.cpp#L13104) | 逐词记录与共享扫描 | `PerturbTurboEngine<IdxT>`；[`[6.9]`](../any_gram/_core.cpp#L15378) `scan_corpus_impl`、`AG_PART` 实例化分组 |
-| [`[7]`](../any_gram/_core.cpp#L16000) | 从 C ABI 进入会话 | `build_index`、`load_model_dispatch`、`fit_joint`、`Session`、`extern "C"` |
+| [`[1]`](../any_gram/_core.cpp#L119) | 比特换算、线程池、锁与内存分配 | `token_bits`、`BigAlloc`、`ZeroBuf`、`ag_trim_heap()`；段前有 `AgMallocTuner` |
+| [`[1b]`](../any_gram/_core.cpp#L486) | 文件布局、校验、映射与容器 | `kEdgeLayout`、`select_edge_mode`、`ModelHeader`、`XXH64`、`MMapFile`、`CompactArr`、`RankBits`、`Documents` |
+| [`[2]`](../any_gram/_core.cpp#L1548) | 编码状态，构建后缀索引 | `EdgeStore`、`FlatNode`、`ColdNode12`、`ColdNode16W`、`Pair2Store`、`PackedRep`、`PackedPos<5>`、`PackedPos<6>`；构建函数见 §3.1 |
+| [`[3]`](../any_gram/_core.cpp#L3233) | 查基座折扣 | `Discounts` |
+| [`[4]`](../any_gram/_core.cpp#L3303) | 在线更新文档前缀缓存，支持拆分与桥接 | `PatriciaTrie`、`TrieCursor` |
+| [`[4b]`](../any_gram/_core.cpp#L3602) | 计算门控、归因和投影更新 | `gated` 中的 `kSchemaTag`、`kInitU16`、`eval_token`、`eval_ord1_cache`、`update` |
+| [`[5]`](../any_gram/_core.cpp#L4575) | 组织模型与访问索引 | `ModelBase`、`CompactModel<IdxT>`；[`[5.1]`](../any_gram/_core.cpp#L4630) 布局、[`[5.2]`](../any_gram/_core.cpp#L4693) 单词上文的边区间、分位桶与反向位图、[`[5.3]`](../any_gram/_core.cpp#L4918) 节点和边访问器 |
+| [`[5.4]`](../any_gram/_core.cpp#L5169) | 扣除文档、推进游标 | `ExclTable`、`Cursor`；[`[5.5]`](../any_gram/_core.cpp#L6033) 留一遍历与 `raw_buckets` |
+| [`[5.6]`](../any_gram/_core.cpp#L6248) | 打分与生成 | 打分辅助函数；[`[5.7]`](../any_gram/_core.cpp#L6271) 采样与前缀游标、[`[5.8]`](../any_gram/_core.cpp#L6351) 校准与打分、[`[5.9]`](../any_gram/_core.cpp#L6889) 预测与生成 |
+| [`[5.10]`](../any_gram/_core.cpp#L7311) | 改写、存取、重排与构建 | `rewrite_flat`、`save_model`、`load_from_mmap`、`repack_hot_nodes`；[`[5.11]`](../any_gram/_core.cpp#L8060) `build_model` |
+| [`[6]`](../any_gram/_core.cpp#L8377) | 准备批量微扰 | [`[6.1]`](../any_gram/_core.cpp#L8380) `Empirical`、行与边累加槽、`FastWriteCache`；[`[6.2]`](../any_gram/_core.cpp#L8846) `PerturbTurboBase<IdxT>` |
+| [`[6.3]`](../any_gram/_core.cpp#L8928) | 访问状态，组织候选，合并贡献 | `StateRef`；[`[6.4]`](../any_gram/_core.cpp#L9389) `CandidateIndex` 与 `GenIndex`、[`[6.5]`](../any_gram/_core.cpp#L10322) 回退桥、[`[6.6]`](../any_gram/_core.cpp#L10560) 线程汇总、[`[6.7]`](../any_gram/_core.cpp#L11761) 全局结算 |
+| [`[6.8]`](../any_gram/_core.cpp#L13248) | 逐词记录与共享扫描 | `PerturbTurboEngine<IdxT>`；[`[6.9]`](../any_gram/_core.cpp#L15323) `scan_corpus_impl`、`AG_PART` 实例化分组 |
+| [`[7]`](../any_gram/_core.cpp#L15903) | 从 C ABI 进入会话 | `build_index`、`load_model_dispatch`、`fit_joint`、`Session`、`extern "C"` |
 
 ## 2. 索引结构与内存布局
 
@@ -230,7 +230,7 @@ $`D`$ 篇训练文档共有 $`N`$ 个词，词表大小为 $`V`$。只要 $`N\gt
 
 **位置表保留多久？** 完整构建还要求 `M <= UINT32_MAX`。满足此条件时，按两表合计预算决定：
 
-| 预算 | `fit()` | BytePiece 原生入口 `ag_fit_trainer` |
+| 预算 | `fit()` | BytePiece 的 `ag_bp_probe_v1` 与 `ag_bp_splits_v1` |
 | :--- | :--- | :--- |
 | 至多 256 MiB | 建表，校准后保留 | 同左 |
 | 超过 256 MiB，至多 2,048 MiB | 建表，`fit_joint` 在校准后释放 `transient_rep` | 保留暂态表供剪枝使用 |
@@ -330,18 +330,18 @@ $$
 
 | 查询 | 适用范围 | 计算路径 |
 | :--- | :--- | :--- |
-| `order=1` | 任意规则 | 上文深度为零，按平滑经验分布逐条完整打分。启用缓存时，逐词更新已读前缀的词频。关闭缓存和留一时，直接计算词频变化。 |
+| `order=1` | 任意规则 | 上文深度为零，按平滑经验分布逐条完整打分。启用缓存时，逐词更新已读前缀的词频。 |
 | 有限阶 $`n\ge2`$ | 通过长度、计数和工作量检查的规则有 $`K_f\ge2`$ 条，且 $`K_f M\gt 2^{14}`$ | `PerturbTurboEngine<IdxT>` 共享原语料打分，按改写后的深度选择续接行与原始频次行。其余候选单独重计。 |
-| 其余有限阶批次 | 单条规则、工作量较小或超出引擎容量 | 逐条改写语料，`build_index` 重建轻量索引，使用原门控完整打分。 |
-| `order='inf'` | `loo >= 0` 或 `cache=True`，且整批满足下述条件 | `PerturbTurboEngine<IdxT>` 共享一次原语料打分，局部重放并估计窗口外的影响（§4.3）。 |
+| `order='inf'` | 通过长度与计数检查的规则，含单条规则 | `PerturbTurboEngine<IdxT>` 共享一次原语料打分，局部重放并估计窗口外的影响（§4.3）。 |
+| 各阶完整重计 | 未进入共享扫描或需复核的规则 | 逐条改写语料，`build_index` 重建轻量索引，使用原门控完整打分。 |
 
-**为什么重计要遍历所有篇？** 一条规则只改写命中篇，却可能改变其他篇的后继统计。留一时，每次预测还要扣除当前篇在改写后的计数。逐条调用 `delta_bits([rule], ...)` 即可得到有限阶的固定门控参照。若语料只有一篇非空文档，留一后训练折为空。此时关闭缓存，任意有限阶都按均匀分布预测，直接比较改写前后的 $`N\log_2 V`$ 即可。
+**为什么重计要遍历所有篇？** 一条规则只改写命中篇，却可能改变其他篇的后继统计。每次预测还要扣除当前篇在改写后的计数。逐条调用 `delta_bits([rule], ...)` 即可得到有限阶的固定门控参照。若语料只有一篇非空文档，留一后训练折为空。此时关闭缓存，任意有限阶都按均匀分布预测，直接比较改写前后的 $`N\log_2 V`$ 即可。
 
 **怎样控制临时空间？** `EditBudget` 估计通用替换在命中附近要记录的词和事件，计入折内投票的额外空间。分块目标为 $`2^{25}`$ 个单元。若加入下一条规则会使已有开销的块超过目标，就另起一块。单条获准进入扫描的规则不再拆分，其估算量可以超过目标。各块沿用整个活跃批次的稀疏或稠密布局。普通拆分直接查询原索引，不占用这项预算。
 
-**共享扫描的容量限制。** 需 $`N\gt0`$、$`M\ge4`$、进入扫描的每条规则满足 $`1\le p,q\le256`$。`can_run_turbo` 还检查篇数、最长篇长、索引范围、候选数、目标总长和局部计数。窄、宽索引分别要求各词频次小于 $`2^{30}`$、$`2^{31}`$。有限阶还要求每条规则可能新增的目标词数不超过 $`2^{31}-1`$，以便用有符号的 32 位整数记录计数差。以进入扫描的规则数代入 $`K`$，`n_states >= 4096` 且 $`24K\lt V`$ 的批次使用[稀疏累加槽](#44-累加槽的地址与精度)，其余用稠密槽。
+**共享扫描的容量限制。** 需 $`N\gt0`$、$`M\ge4`$、进入扫描的每条规则满足 $`1\le p,q\le256`$。`can_run_turbo` 还检查篇数、最长篇长、索引范围、候选数、目标总长和局部计数。窄、宽索引分别要求各词频次小于 $`2^{30}`$、$`2^{31}`$。每条规则可能写出的目标词数也须不超过 $`2^{31}-1`$，以便用有符号的 32 位整数记录计数差。以进入扫描的规则数代入 $`K`$，`n_states >= 4096` 且 $`24K\lt V`$ 的批次使用[稀疏累加槽](#44-累加槽的地址与精度)，其余用稠密槽。
 
-**何时重新校准？** `exact=True` 以逐条重新拟合为参照。一阶关闭缓存时，概率只取决于折内词频和词表大小。此时若关闭留一或只有一篇非空文档，程序直接用计数公式计算精确增量。`exact=False` 下，不满足快速路径条件的无穷阶批次逐条重拟合；有限阶使用原门控，扩表时按新词表大小计算平滑项。重建只在一层并行：可并行的规则少且语料大时，让一次重建独占线程池；否则将不同规则分给不同线程。
+**何时重新校准？** `exact=True` 以逐条重新拟合为参照。一阶关闭缓存时，概率只取决于折内词频和词表大小。此时若只有一篇非空文档，程序直接用计数公式计算精确增量。`exact=False` 在各阶都使用原门控，扩表时按新词表大小计算平滑项。重建只在一层并行：可并行的规则少且语料大时，让一次重建独占线程池；否则将不同规则分给不同线程。
 
 ### 4.3 高阶微扰：共享原语料打分
 
@@ -352,14 +352,14 @@ $$
 
 **有限阶的读出。** `top` 表示最大上文深度 $`n-1`$，无穷阶用 `UINT32_MAX`。`StepTraceT` 记录较短的续接层。拆分把一个深度 $`j`$ 的上文拉长 $`s`$ 个词时，只有 $`j+s\lt n-1`$ 的层才能继续作为续接层。若改写后的前缀足够长，`raw_after` 恢复深度 $`n-1`$ 的原始频次行。二阶的最大深度为 1，续接基底直接接上原始频次行。若多个原上文展开后得到同一个上文，要先合并后继频次，再选折扣档。例如同一后继在两行各出现一次，合并后应从单次档扣两项，向双次档加一项。宽行之间的这类修正复用下文的后继交集表。
 
-通用替换还需按篇收集非重叠命中。`GenEdits` 按后缀整理命中附近的频次增减；留一时扣除本篇的变化。若相邻命中的影响范围重合，前一个块只处理到下一个块开头。各规则的临时表在扫描结束后释放。原理见[替换微扰 §4.2](perturbation.md#42-左端命中块的局部重算)。
+通用替换还需按篇收集非重叠命中。`GenEdits` 按后缀整理命中附近的频次增减，并扣除本篇的变化。若相邻命中的影响范围重合，前一个块只处理到下一个块开头。各规则的临时表在扫描结束后释放。原理见[替换微扰 §4.2](perturbation.md#42-左端命中块的局部重算)。
 
 **每个计算块共享一次原语料打分。** 源串可自重叠且出现多次时，准备阶段还要按篇统计非重叠命中数。`scan_corpus_impl` 在每篇内按原文顺序推进，各候选读取同一份原文历史，局部重放只影响自己的分数。伪码省略了调度和空行检查：
 
 ```text
 准备候选索引、桥接统计和累加槽；有限阶通用替换收集局部计数变化
 对每个非空文档并行执行：
-    留一时先扣除本篇；清空篇内前缀缓存
+    先扣除本篇；清空篇内前缀缓存
     对每个原文位置 i：
         计算原词概率，记录回退链；若启用缓存，读取更新前的路径
         反向累加原分数对基底、行和边的敏感度
@@ -476,7 +476,10 @@ $$
 
 ### 5.4 模型写入与加载校验
 
-**写入。** Python 的 `save()` 和 `load()` 用 `os.fsencode` 编码路径，含空字节时抛出 `ValueError`。`save()` 创建缺失的父目录，将目标路径交给 `ag_save`。`write_sections_parallel` 在目标目录内以独立短名和 `O_CREAT | O_EXCL` 创建临时文件，重名则重试。创建模式为 `0644`，受 `umask` 限制。`ftruncate` 设置长度后，至多 16 个线程按 32 MiB 分块 `pwrite`，Linux 上按 128 MiB 窗口安排回写。写入并关闭成功后，以一次 `rename` 原子替换目标；失败或异常时清理临时文件。
+**写入。** `save()` 创建缺失的父目录。`save()` 和 `load()` 都拒绝含空字节的路径。`write_sections_parallel` 在目标目录内用独立短名排他创建临时文件，重名则重试。各段以至多 32 MiB 为一块，写完后再替换目标。失败或异常时清理临时文件。
+
+- Linux 和 macOS 用 `os.fsencode` 编码路径，以 `O_CREAT | O_EXCL` 和模式 `0644` 创建文件，受 `umask` 限制。`ftruncate` 设置长度后，至多 16 个线程分块 `pwrite`，Linux 上按 128 MiB 窗口安排回写。成功关闭后用 `rename` 替换目标。
+- Windows 将 UTF-8 路径转为宽字符绝对路径，用 `CreateFileW` 和 `WriteFile` 顺序写入。优先通过 `FileRenameInfoEx` 替换目标，兼容路径使用 `MoveFileExW` 或 `ReplaceFileW`。加载时以 `FILE_SHARE_DELETE` 共享文件，`MapViewOfFile` 保留原文件的只读视图。
 
 **读取。** `load_model_dispatch` 核对固定头、维度和模式容量，按索引宽度分派给 `load_from_mmap`。两种加载方式的读取范围如下：
 
@@ -541,13 +544,13 @@ with TemporaryDirectory() as folder:
 
 ### 6.1 发布包、本机编译与动态库加载
 
-**安装了 wheel，为什么首次调用还可能编译？** any-gram 将 C++17 源码 `any_gram/_core.cpp` 随 `py3-none-any` wheel 和源码包（sdist）一起分发。Linux 或 macOS 上首次构造 `AnyGram()` 或调用 `AnyGram.load()` 时，Python 绑定按以下顺序准备本机共享库：
+**何时需要编译？** 每个 `cp38-abi3` wheel 同时包含 `any_gram/_core.cpp` 和相应平台的预编译扩展。扩展初始化使用 CPython 3.8 的受限 API，模型调用通过 `ctypes` 直接访问 C ABI。首次构造 `AnyGram()` 或调用 `AnyGram.load()` 时：
 
-1. **查找。** `_resolve_target` 按平台和 `_core.cpp` 的 SHA-256 前 12 位十六进制数生成文件名 `_core.<plat>.<h12>.so`。依次查包目录、`$XDG_CACHE_HOME/any-gram`（若设置）、`~/.cache/any-gram`、系统临时目录下的 `any-gram-<uid>`。
-2. **编译。** 全部未命中才选第一个可写目录。优先用 `CXX`，否则依次查找 `g++`、`clang++`。可用时以 `flock` 协调并发编译。在临时目录完成构建后，原子替换目标库。
+1. **查找。** `_prebuilt_path()` 按当前解释器支持的扩展后缀查找 `_core`。从 Git 工作树运行时，若源码较新则跳过旧扩展。缺少预编译扩展时，按平台和源码 SHA-256 的前 12 位十六进制数查找缓存库（Windows 为 `.dll`，其他平台为 `.so`）。依次查包目录、`$XDG_CACHE_HOME/any-gram`（若设置）、`~/.cache/any-gram` 和系统临时目录下的专用子目录。
+2. **编译。** 全部未命中才选第一个可写目录。可用 `CXX` 指定编译器；默认在 Windows 上用 `cl`，在 Linux 和 macOS 上依次查找 `g++`、`clang++`。可用时以 `flock` 协调并发编译。在临时目录完成构建后替换目标库。
 3. **加载。** `library()` 加载共享库并绑定 C 函数，`_verified_library()` 检查 `ag_num_base_params()`、`ag_num_cache_params()` 分别返回 84、324。
 
-**并行编译。** `_binding.py` 的 `_compile_core()` 用 `AG_PART` 将显式模板实例化分成四组。`ThreadPoolExecutor` 并行编译至多四个目标文件，再将其链接为一个共享库：
+**并行编译。** 从源码目录按需编译时，Windows 用 MSVC 编译单个翻译单元。在 Linux 和 macOS 上，`_binding.py` 的 `_compile_core()` 用 `AG_PART` 将显式模板实例化分成四组。`ThreadPoolExecutor` 并行编译至多四个目标文件，再将其链接为一个共享库：
 
 | 编译单元 | 显式实例化与导出的主要代码 |
 | :--- | :--- |
@@ -558,26 +561,28 @@ with TemporaryDirectory() as folder:
 
 `os.cpu_count()` 返回 1 或无法确定核数、设置 `ANY_GRAM_SINGLE_TU=1` 或 `CXX` 含 `-c`、`-S`、`-E`、`-shared` 之一时，改用单个翻译单元编译。
 
-**发布流程。** 推送 `v*` 标签、发布 GitHub Release 或手动触发时，GitHub Actions 运行 `python -m build`。Linux 和 macOS 任务安装同一份 wheel，在源码树外测试。测试通过且当前引用为 `v*` 标签时，工作流将 wheel 和源码包发布到 PyPI。
+**发布流程。** 推送 `v*` 标签、发布 GitHub Release 或手动触发时，GitHub Actions 从同一份源码包构建 Linux、Windows 和 macOS 的平台 wheel。每个 wheel 都须通过原生调用和稳定 ABI 检查。各测试环境在源码树外运行[安装包测试](../tests/README.md#发布前验证)。全部通过且当前引用为 `v*` 标签时，工作流将 wheel 和源码包发布到 PyPI。
 
-**两种调用方式共用 C ABI。** `_core.cpp` 用 `AG_API` 导出 `extern "C"` 函数，其他符号按 `-fvisibility=hidden` 编译。两类调用方都通过 `ag_free` 释放句柄。
+**两种调用方式共用 C ABI。** `_core.cpp` 用 `AG_API` 导出 `extern "C"` 函数。Python 通过 `ag_free` 释放句柄。BytePiece 1.0.2 通过 `get_lib()` 取得两个回调，每次调用都在内部创建并释放一个 `Session`。
 
 | 调用方 | 句柄和操作 | 文档前缀缓存 |
 | :--- | :--- | :--- |
 | Python | `ag_new` 拟合，`ag_load` 加载。`ag_bits` 打分，`ag_next_probs` 预测，`ag_generate` 生成，`ag_delta_bits` 评估规则。`ag_save` 接受句柄和路径。 | 打分、预测、生成与微扰接口接收布尔值 `use_cache`。 |
-| BytePiece 原生训练器 | 通过 `get_lib()` 取得共享库。`ag_fit_trainer` 拟合并保留已建位置表。`ag_score_ex` 给传入文档打分，`ag_score_delete_words_ex` 在会话语料上评估拆分并返回源词频次。 | `options=0` 用基座，`options=1` 加入缓存。`ag_score_loo`、`ag_score_delete_words` 等价于相应接口的 `options=0`。 |
+| BytePiece 高阶训练 | 两个回调都按篇留一。`ag_bp_probe_v1`（7 个参数）写出生长探测的总比特数。`ag_bp_splits_v1`（12 个参数）按候选顺序写出拆分后减拆分前的比特数，与 `delta_bits()` 同号。BytePiece 复用本轮分词统计的源词频。 | 探测只用基座。剪枝时 `cache=1` 启用缓存，`0` 只用基座。 |
 
-Python 绑定中，`checked()` 捕获 `std::exception` 并返回线程局部错误串，`errcheck` 将其转为 `ValueError`。BytePiece 的[剪枝收益](benchmarks.md#5-bytepiece-词表剪枝)按改写前减改写后计算，故 `left + right = -delta_bits`；接口将收益写入 `left`，`right` 置零。
+`checked()` 成功时返回空指针，捕获 `std::exception` 时返回线程局部错误串。Python 绑定用 `errcheck` 将错误转为 `ValueError`。BytePiece 在同一线程恢复 GIL 后，抛出带阶段名和原始错误信息的 `RuntimeError`。
 
 ### 6.2 内存共享与并发控制
 
 **数据由谁持有？** 对齐且连续的 `uint32` 和非负 `int32` 数组可复用输入缓冲区；列表、非连续数组或类型转换可能需要复制。训练时 `MappedVec` 拥有模型数组，加载时可直接引用只读文件映射。退出 `with` 或调用 `free()` 释放句柄及其映射，对象回收时另有 `weakref.finalize` 兜底。
 
-**何时归还内存？** `BigAlloc` 对至少 1 MiB 的分配使用匿名 `mmap`，建树与重排可逐批归还已读完的页。Linux glibc 下，`AgMallocTuner` 调整进程的 arena 数量上限和 mmap、trim 阈值。释放 `transient_rep` 或完成固定门控下的批量重建后，`ag_trim_heap()` 调用 `malloc_trim(0)` 尝试回收空闲堆页。
+**何时归还内存？** 对至少 1 MiB 的分配，`BigAlloc` 在 Linux 和 macOS 上使用匿名 `mmap`，在 Windows 上使用 `VirtualAlloc`。释放时分别调用 `munmap` 和 `VirtualFree`。Linux 在建树与重排过程中还可逐批归还已读完的页。Linux glibc 下，`AgMallocTuner` 调整进程的 arena 数量上限和 mmap、trim 阈值。释放 `transient_rep` 或完成固定门控下的批量重建后，`ag_trim_heap()` 调用 `malloc_trim(0)` 尝试回收空闲堆页。
 
-**哪些操作能并发？** `RLock` 串行化同一 Python 实例上的原生调用。直接调用 C ABI 时，编辑、重建和释放句柄须与其他访问互斥。会话内的 `scores_mu` 保护训练总分表，`gains_mu` 串行化高阶微扰的共享扫描，`rep_mu` 允许多个读者借用位置表，移交所有权时需独占。
+**哪些操作能并发？** `RLock` 串行化同一 Python 实例上的原生调用。直接调用 C ABI 时，调整线程数、编辑、重建和释放句柄须与其他访问互斥。会话内的 `scores_mu` 保护训练总分表，`gains_mu` 串行化高阶微扰的共享扫描，`rep_mu` 允许多个读者借用位置表，移交所有权时需独占。
 
-原生线程数限制在 1 至 256。进程内线程池一次执行一组并行任务，嵌套调用在当前线程顺序执行。分块时末尾可能有空分片；`parallel_bucket_sort_desc` 在分发前为每个分片准备零直方图，使前缀和阶段可统一读取所有分片。
+**怎样调整线程数？** 给 `n_threads` 赋值时，Python 校验整数范围（1 至 `2**32-1`），将上限截到 256。若已有句柄，`ag_set_threads` 在实例锁内更新会话和已有模型的线程上限。待重建的会话在下次拟合时使用新值。
+
+原生线程数限制在 1 至 256。Linux 和 macOS 复用进程内工作线程，Windows 将任务提交给系统线程池。引擎一次执行一组并行任务，嵌套调用在当前线程顺序执行。分块时末尾可能有空分片；`parallel_bucket_sort_desc` 在分发前为每个分片准备零直方图，使前缀和阶段可统一读取所有分片。
 
 **多个进程如何共享模型？** 各工作进程自行 `load()` 同一文件，由操作系统共享只读文件页，派生数组和查询工作区按进程分配。使用 `fork` 时应先等正在执行的模型调用结束。`PoolHolder` 注册的 `pthread_atfork` 回调在子进程清空线程池指针和 `in_pool` 标记，之后按需新建线程池。
 

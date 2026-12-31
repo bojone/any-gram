@@ -53,7 +53,7 @@ Python calls the C++17 core through a C ABI. Each fitted or loaded model has a h
 
 **Which training queries share a result?** The key is `4 * key_order + 2 * use_cache + (loo >= 0)`. Let $`L_{\max}`$ be the longest training document length. For finite orders above $`L_{\max}`$, a prefix of at most $`L_{\max}-1`$ tokens cannot reach the raw-count layer. These orders share `key_order = max_doc_len + 1`. The unbounded-order leave-one-document-out traversal can sum floating-point values in a different order and gets its own `key_order = 0`. If $`L_{\max}\le 1`$, every prediction is at a document start and `use_cache` reduces to 0. After the first call, timing the same `train_bits()` query mostly measures lookup and interface overhead.
 
-**Which document does an external query exclude?** `ag_bits` and `ag_delta_bits` accept a finite `double` threshold `loo <= 1`. Negative values use all training counts. Training scores and perturbations already have the document ID, so all nonnegative thresholds are equivalent. For an external query, `find_exact_doc_t` checks both document boundaries first. An exact match excludes one copy. Otherwise the engine selects a source as in [Algorithm §5.4](algorithm_en.md#54-overlap-thresholds-for-external-documents):
+**Which document does an external query exclude?** `ag_bits` accepts a finite `double` threshold `loo <= 1`. Negative values use all training counts. Training scores use known document IDs, so all nonnegative thresholds are equivalent. `ag_delta_bits` always excludes the current document. For an external query, `find_exact_doc_t` checks both document boundaries first. An exact match excludes one copy. Otherwise the engine selects a source as in [Algorithm §5.4](algorithm_en.md#54-overlap-thresholds-for-external-documents):
 
 1. `Overlap` uses an unbounded-order cursor to collect spans that occur just once in the training corpus. The fraction of the query covered by their union bounds the coverage of any one source from above.
 2. If this bound is positive and meets the threshold, use `doc_starts` to group spans by source and compute each union separately. Pick the source with the greatest coverage, breaking ties by training order. Coverage must be positive and meet the threshold.
@@ -67,20 +67,20 @@ The Section Map at the top of [`_core.cpp`](../any_gram/_core.cpp) gives line ra
 
 | Section | Operation | Main symbols |
 | :--- | :--- | :--- |
-| [`[1]`](../any_gram/_core.cpp#L78) | Convert probabilities to bits, schedule work, lock, and allocate memory | `token_bits`, `BigAlloc`, `ZeroBuf`, `ag_trim_heap()`; `AgMallocTuner` immediately precedes this section |
-| [`[1b]`](../any_gram/_core.cpp#L400) | Lay out, check, and map files; manage containers | `kEdgeLayout`, `select_edge_mode`, `ModelHeader`, `XXH64`, `MMapFile`, `CompactArr`, `RankBits`, `Documents` |
-| [`[2]`](../any_gram/_core.cpp#L1375) | Encode states and build the suffix index | `EdgeStore`, `FlatNode`, `ColdNode12`, `ColdNode16W`, `Pair2Store`, `PackedRep`, `PackedPos<5>`, `PackedPos<6>`; see §3.1 for build functions |
-| [`[3]`](../any_gram/_core.cpp#L3060) | Look up base model discounts | `Discounts` |
-| [`[4]`](../any_gram/_core.cpp#L3130) | Update the document-prefix cache online and support split and bridge operations | `PatriciaTrie`, `TrieCursor` |
-| [`[4b]`](../any_gram/_core.cpp#L3429) | Evaluate gates, attribute contributions, and project updates | `kSchemaTag`, `kInitU16`, `eval_token`, `eval_ord1_cache`, `update` in `gated` |
-| [`[5]`](../any_gram/_core.cpp#L4405) | Organize the model and access the index | `ModelBase`, `CompactModel<IdxT>`; [`[5.1]`](../any_gram/_core.cpp#L4463) layout, [`[5.2]`](../any_gram/_core.cpp#L4526) edge ranges, quantile buckets, and reverse bitmap for one-token contexts, [`[5.3]`](../any_gram/_core.cpp#L4754) node and edge accessors |
-| [`[5.4]`](../any_gram/_core.cpp#L5005) | Exclude a document and advance the cursor | `ExclTable`, `Cursor`; [`[5.5]`](../any_gram/_core.cpp#L5869) leave-one-document-out traversal and `raw_buckets` |
-| [`[5.6]`](../any_gram/_core.cpp#L6084) | Score and generate | Scoring helpers; [`[5.7]`](../any_gram/_core.cpp#L6107) sampling and prefix cursors, [`[5.8]`](../any_gram/_core.cpp#L6187) calibration and scoring, [`[5.9]`](../any_gram/_core.cpp#L6725) prediction and generation |
-| [`[5.10]`](../any_gram/_core.cpp#L7147) | Edit, save, load, repack, and build | `rewrite_flat`, `save_model`, `load_from_mmap`, `repack_hot_nodes`; [`[5.11]`](../any_gram/_core.cpp#L7896) `build_model` |
-| [`[6]`](../any_gram/_core.cpp#L8213) | Prepare batched perturbations | [`[6.1]`](../any_gram/_core.cpp#L8216) `Empirical`, row and edge accumulators, `FastWriteCache`; [`[6.2]`](../any_gram/_core.cpp#L8694) `PerturbTurboBase<IdxT>` |
-| [`[6.3]`](../any_gram/_core.cpp#L8776) | Access states, organize candidates, and combine contributions | `StateRef`; [`[6.4]`](../any_gram/_core.cpp#L9238) `CandidateIndex` and `GenIndex`, [`[6.5]`](../any_gram/_core.cpp#L10171) backoff bridges, [`[6.6]`](../any_gram/_core.cpp#L10409) worker reduction, [`[6.7]`](../any_gram/_core.cpp#L11611) global settlement |
-| [`[6.8]`](../any_gram/_core.cpp#L13104) | Record per-token contributions and share a scan | `PerturbTurboEngine<IdxT>`; [`[6.9]`](../any_gram/_core.cpp#L15378) `scan_corpus_impl`, `AG_PART` instantiation groups |
-| [`[7]`](../any_gram/_core.cpp#L16000) | Enter a session through the C ABI | `build_index`, `load_model_dispatch`, `fit_joint`, `Session`, `extern "C"` |
+| [`[1]`](../any_gram/_core.cpp#L119) | Convert probabilities to bits, schedule work, lock, and allocate memory | `token_bits`, `BigAlloc`, `ZeroBuf`, `ag_trim_heap()`; `AgMallocTuner` immediately precedes this section |
+| [`[1b]`](../any_gram/_core.cpp#L486) | Lay out, check, and map files; manage containers | `kEdgeLayout`, `select_edge_mode`, `ModelHeader`, `XXH64`, `MMapFile`, `CompactArr`, `RankBits`, `Documents` |
+| [`[2]`](../any_gram/_core.cpp#L1548) | Encode states and build the suffix index | `EdgeStore`, `FlatNode`, `ColdNode12`, `ColdNode16W`, `Pair2Store`, `PackedRep`, `PackedPos<5>`, `PackedPos<6>`; see §3.1 for build functions |
+| [`[3]`](../any_gram/_core.cpp#L3233) | Look up base model discounts | `Discounts` |
+| [`[4]`](../any_gram/_core.cpp#L3303) | Update the document-prefix cache online and support split and bridge operations | `PatriciaTrie`, `TrieCursor` |
+| [`[4b]`](../any_gram/_core.cpp#L3602) | Evaluate gates, attribute contributions, and project updates | `kSchemaTag`, `kInitU16`, `eval_token`, `eval_ord1_cache`, `update` in `gated` |
+| [`[5]`](../any_gram/_core.cpp#L4575) | Organize the model and access the index | `ModelBase`, `CompactModel<IdxT>`; [`[5.1]`](../any_gram/_core.cpp#L4630) layout, [`[5.2]`](../any_gram/_core.cpp#L4693) edge ranges, quantile buckets, and reverse bitmap for one-token contexts, [`[5.3]`](../any_gram/_core.cpp#L4918) node and edge accessors |
+| [`[5.4]`](../any_gram/_core.cpp#L5169) | Exclude a document and advance the cursor | `ExclTable`, `Cursor`; [`[5.5]`](../any_gram/_core.cpp#L6033) leave-one-document-out traversal and `raw_buckets` |
+| [`[5.6]`](../any_gram/_core.cpp#L6248) | Score and generate | Scoring helpers; [`[5.7]`](../any_gram/_core.cpp#L6271) sampling and prefix cursors, [`[5.8]`](../any_gram/_core.cpp#L6351) calibration and scoring, [`[5.9]`](../any_gram/_core.cpp#L6889) prediction and generation |
+| [`[5.10]`](../any_gram/_core.cpp#L7311) | Edit, save, load, repack, and build | `rewrite_flat`, `save_model`, `load_from_mmap`, `repack_hot_nodes`; [`[5.11]`](../any_gram/_core.cpp#L8060) `build_model` |
+| [`[6]`](../any_gram/_core.cpp#L8377) | Prepare batched perturbations | [`[6.1]`](../any_gram/_core.cpp#L8380) `Empirical`, row and edge accumulators, `FastWriteCache`; [`[6.2]`](../any_gram/_core.cpp#L8846) `PerturbTurboBase<IdxT>` |
+| [`[6.3]`](../any_gram/_core.cpp#L8928) | Access states, organize candidates, and combine contributions | `StateRef`; [`[6.4]`](../any_gram/_core.cpp#L9389) `CandidateIndex` and `GenIndex`, [`[6.5]`](../any_gram/_core.cpp#L10322) backoff bridges, [`[6.6]`](../any_gram/_core.cpp#L10560) worker reduction, [`[6.7]`](../any_gram/_core.cpp#L11761) global settlement |
+| [`[6.8]`](../any_gram/_core.cpp#L13248) | Record per-token contributions and share a scan | `PerturbTurboEngine<IdxT>`; [`[6.9]`](../any_gram/_core.cpp#L15323) `scan_corpus_impl`, `AG_PART` instantiation groups |
+| [`[7]`](../any_gram/_core.cpp#L15903) | Enter a session through the C ABI | `build_index`, `load_model_dispatch`, `fit_joint`, `Session`, `extern "C"` |
 
 ## 2. Index structures and memory layout
 
@@ -230,7 +230,7 @@ Once `count_suffix_states` gives $`S`$, `PackedRep::est_bytes(M, S)` estimates t
 
 **How long do these tables live?** A full build requires `M <= UINT32_MAX` to create them. Subject to that condition, the combined estimate determines their lifetime:
 
-| Budget | `fit()` | Native BytePiece entry point `ag_fit_trainer` |
+| Budget | `fit()` | BytePiece callbacks `ag_bp_probe_v1` and `ag_bp_splits_v1` |
 | :--- | :--- | :--- |
 | Up to 256 MiB | Build and retain after calibration | Same |
 | Above 256 MiB, up to 2,048 MiB | Build; `fit_joint` releases `transient_rep` after calibration | Keep the transient tables for pruning |
@@ -330,18 +330,18 @@ Each rule starts from the same original corpus. Within each document it selects 
 
 | Query | Scope | Evaluation |
 | :--- | :--- | :--- |
-| `order=1` | Any rule | At depth zero, score each edit in full using the smoothed empirical distribution. With caching, update prefix counts token by token. With both caching and LOO disabled, compute the delta from frequency changes. |
+| `order=1` | Any rule | At depth zero, score each edit in full using the smoothed empirical distribution. With caching, update prefix counts token by token. |
 | Finite $`n\ge2`$ | $`K_f\ge2`$ rules pass the length, count and work limits, and $`K_f M\gt2^{14}`$ | `PerturbTurboEngine<IdxT>` shares the original scoring pass, selecting continuation and raw rows by edited depth. Recount other candidates separately. |
-| Remaining finite-order batches | A single rule, a small workload or a batch outside engine capacity | Apply each rule separately, rebuild a lightweight index with `build_index` and score in full with the original gates. |
-| `order='inf'` | `loo >= 0` or `cache=True`, and the whole batch meets the conditions below | `PerturbTurboEngine<IdxT>` shares one scoring pass over the original corpus, replays local windows, and estimates effects outside them (§4.3). |
+| `order='inf'` | Rules passing the length and count checks, including a single rule | `PerturbTurboEngine<IdxT>` shares one scoring pass over the original corpus, replays local windows, and estimates effects outside them (§4.3). |
+| Full recount at any order | Rules excluded from the shared scan or flagged for review | Apply each rule separately, rebuild a lightweight index with `build_index` and score in full with the original gates. |
 
-**Why does a recount visit every document?** A rule edits only matching documents but may change successor counts used elsewhere. With LOO, each prediction also excludes the current document’s edited counts. Call `delta_bits([rule], ...)` separately for each rule to obtain a fixed-gate reference at finite order. If the corpus contains only one nonempty document, its training fold is empty under LOO. With caching off, every finite order then predicts uniformly, so it suffices to compare $`N\log_2 V`$ before and after each edit.
+**Why does a recount visit every document?** A rule edits only matching documents but may change successor counts used elsewhere. Each prediction also excludes the current document’s edited counts. Call `delta_bits([rule], ...)` separately for each rule to obtain a fixed-gate reference at finite order. If the corpus contains only one nonempty document, its training fold is empty under LOO. With caching off, every finite order then predicts uniformly, so it suffices to compare $`N\log_2 V`$ before and after each edit.
 
 **How is scratch space bounded?** `EditBudget` estimates how many tokens and events each general replacement must retain around matches, including extra space for fold-specific votes. The target per block is $`2^{25}`$ units. If a block already has a positive cost and adding the next rule would exceed the target, that rule starts a new block. A single eligible rule stays intact even if its estimate exceeds the target. All blocks use the sparse or dense layout chosen for the full active batch. Ordinary splits query the original index directly and use none of this budget.
 
-**Shared-scan limits.** The fast path requires $`N\gt0`$, $`M\ge4`$, and $`1\le p,q\le256`$ for every active rule. `can_run_turbo` also checks the number of documents, maximum document length, index ranges, candidate count, total target length, and local count capacity. Each token frequency must be below $`2^{30}`$ for a narrow index or $`2^{31}`$ for a wide one. At finite order the bound on emitted destination tokens per rule must also fit in a signed 32-bit count delta. Using the number of rules entering the scan for $`K`$, batches with `n_states >= 4096` and $`24K\lt V`$ use [sparse accumulators](#44-accumulator-addressing-and-precision); the rest use dense accumulators.
+**Shared-scan limits.** The fast path requires $`N\gt0`$, $`M\ge4`$, and $`1\le p,q\le256`$ for every active rule. `can_run_turbo` also checks the number of documents, maximum document length, index ranges, candidate count, total target length, and local count capacity. Each token frequency must be below $`2^{30}`$ for a narrow index or $`2^{31}`$ for a wide one. The upper bound on destination tokens emitted by a rule must also fit in a signed 32-bit count delta. Using the number of rules entering the scan for $`K`$, batches with `n_states >= 4096` and $`24K\lt V`$ use [sparse accumulators](#44-accumulator-addressing-and-precision); the rest use dense accumulators.
 
-**When are gates recalibrated?** With `exact=True`, a per-rule refit defines the reference. Uncached unigram probabilities depend only on within-fold counts and vocabulary size. In this case, when leave-one-out is off or only one document is nonempty, the engine computes the exact delta directly from counts. With `exact=False`, ineligible unbounded-order batches trigger per-rule refits. Finite orders keep the original gates, using the new vocabulary size for smoothing when a rule adds IDs. Rebuilds use one level of parallelism. When few rules can run concurrently and the corpus is large, the pool works on one rebuild at a time. Otherwise workers take different rules.
+**When are gates recalibrated?** With `exact=True`, a per-rule refit defines the reference. Uncached unigram probabilities depend only on within-fold counts and vocabulary size. In this case, when only one document is nonempty, the engine computes the exact delta directly from counts. With `exact=False`, all orders keep the original gates and use the new vocabulary size for smoothing when a rule adds IDs. Rebuilds use one level of parallelism. When few rules can run concurrently and the corpus is large, the pool works on one rebuild at a time. Otherwise workers take different rules.
 
 ### 4.3 Higher-order perturbations: sharing the original scoring pass
 
@@ -352,14 +352,14 @@ Each rule starts from the same original corpus. Within each document it selects 
 
 **Finite-order readout.** `top` is the maximum context depth $`n-1`$; unbounded order uses `UINT32_MAX`. `StepTraceT` records shorter continuation layers. When a split adds $`s`$ tokens to a depth-$`j`$ context, only layers with $`j+s\lt n-1`$ remain continuation layers. Once the edited prefix is long enough, `raw_after` recovers the raw frequency row at depth $`n-1`$. At order two the maximum depth is one, so the raw frequency row takes the continuation unigram as its input. If several original contexts expand to the same context, combine their successor counts before selecting discount bins. For example, a successor seen once in each of two rows removes two entries from the singleton bin and adds one to the doubleton bin. For wide rows, these corrections reuse the successor intersections described below.
 
-General replacements also require collecting non-overlapping matches by document. `GenEdits` indexes frequency changes near matches by suffix; LOO subtracts the current document's changes. Where two affected regions overlap, the first block stops at the start of the next. Temporary tables are released after the scan. See [Perturbation §4.2](perturbation_en.md#42-left-side-local-replay-of-a-matched-block).
+General replacements also require collecting non-overlapping matches by document. `GenEdits` indexes frequency changes near matches by suffix and subtracts the current document's changes. Where two affected regions overlap, the first block stops at the start of the next. Temporary tables are released after the scan. See [Perturbation §4.2](perturbation_en.md#42-left-side-local-replay-of-a-matched-block).
 
 **Each block shares a single scoring pass over the original corpus.** If a source can overlap itself and occurs more than once, preparation also counts non-overlapping matches per document. `scan_corpus_impl` advances in the original order within each document. Candidates read the same original history; local replay affects only the current rule's score. The pseudocode omits scheduling and empty-row checks:
 
 ```text
 Prepare candidate indices, bridge statistics, and accumulators; collect local count changes for finite-order general rules
 For each nonempty document in parallel:
-    Exclude the document for LOO; reset its prefix cache
+    Exclude the current document; reset its prefix cache
     For each original position i:
         Score the token and record the backoff chain; read the cache path before updating
         Accumulate sensitivities to the base distribution, rows, and edges in reverse
@@ -476,7 +476,10 @@ The tag encoding is `tag = opt * 2**31 + grp * 256 + id`. The loader skips an un
 
 ### 5.4 Model serialization and validation on load
 
-**Writing.** Python's `save()` and `load()` encode paths with `os.fsencode` and raise `ValueError` on a null byte. `save()` creates missing parent directories and passes the destination to `ag_save`. In that directory `write_sections_parallel` creates a temporary file with a short independent name and `O_CREAT | O_EXCL`, retrying on name collisions. The creation mode is `0644`, subject to `umask`. After `ftruncate` sets the length, up to 16 workers call `pwrite` on 32 MiB chunks. Linux schedules writeback in 128 MiB windows. A single `rename` atomically replaces the destination after writing and closing succeed. The writer cleans up the temporary file on failure or exception.
+**Writing.** `save()` creates missing parent directories. Both `save()` and `load()` reject paths containing a null byte. `write_sections_parallel` creates a temporary file exclusively in the destination directory, retrying if its short, independent name already exists. It writes sections in chunks of up to 32 MiB before replacing the destination, and cleans up the temporary file on failure or exception.
+
+- Linux and macOS encode paths with `os.fsencode` and create the file with `O_CREAT | O_EXCL` and mode `0644`, subject to `umask`. After `ftruncate` sets the length, up to 16 workers write chunks with `pwrite`. Linux schedules writeback in 128 MiB windows. A successful close precedes `rename`.
+- Windows converts UTF-8 paths to absolute wide-character paths and writes sequentially with `CreateFileW` and `WriteFile`. It prefers `FileRenameInfoEx` for replacement, with `MoveFileExW` or `ReplaceFileW` as fallbacks. The loader opens the file with `FILE_SHARE_DELETE` and retains a read-only view of the original file via `MapViewOfFile`.
 
 **Reading.** `load_model_dispatch` checks the header, dimensions, and encoding capacities, then dispatches to `load_from_mmap` by index width. The two loading modes differ in how much data they inspect:
 
@@ -541,13 +544,13 @@ with TemporaryDirectory() as folder:
 
 ### 6.1 Distribution, local compilation, and shared library loading
 
-**Why can the first call compile code after wheel installation?** The `py3-none-any` wheel and source distribution (sdist) for any-gram both ship the C++17 source `any_gram/_core.cpp`. On Linux or macOS, the first call to `AnyGram()` or `AnyGram.load()` prepares the native shared library as follows:
+**When is a compiler needed?** Each `cp38-abi3` wheel contains `any_gram/_core.cpp` and a prebuilt extension for its platform. Module initialization uses CPython's 3.8 limited API. Model calls go directly through `ctypes` to the C ABI. The first call to `AnyGram()` or `AnyGram.load()` proceeds as follows:
 
-1. **Look up the library.** `_resolve_target` forms `_core.<plat>.<h12>.so` from the platform and the first 12 hexadecimal digits of the SHA-256 of `_core.cpp`. It checks the package directory, `$XDG_CACHE_HOME/any-gram` if set, `~/.cache/any-gram`, and `any-gram-<uid>` under the system temporary directory, in that order.
-2. **Compile on a miss.** Only after trying every location does the binding choose the first writable directory. It uses `CXX` if set, otherwise `g++` and then `clang++` in order of preference. Where available, `flock` coordinates concurrent builds. The build runs in a temporary directory and atomically replaces the target on success.
+1. **Look up the library.** `_prebuilt_path()` looks for `_core` using the extension suffixes supported by the interpreter. In a Git checkout it skips extensions older than the source. If none match, it searches for a cached library (`.dll` on Windows, `.so` elsewhere) by platform and the first 12 hexadecimal digits of the source SHA-256. It checks the package directory, `$XDG_CACHE_HOME/any-gram` if set, `~/.cache/any-gram`, and a dedicated subdirectory of the system temporary directory, in that order.
+2. **Compile on a miss.** Only after trying every location does the binding choose the first writable directory. Set `CXX` to select a compiler. The default is `cl` on Windows or the first available of `g++` and `clang++` on Linux and macOS. Where available, `flock` coordinates concurrent builds. The build runs in a temporary directory and replaces the target on success.
 3. **Load and bind.** `library()` loads the shared library and binds the C functions. `_verified_library()` checks that `ag_num_base_params()` and `ag_num_cache_params()` return 84 and 324, respectively.
 
-**Parallel compilation.** In `_binding.py`, `_compile_core()` uses `AG_PART` to split explicit template instantiations into four groups. `ThreadPoolExecutor` runs up to four compilation jobs concurrently. The linker combines the object files into one shared library:
+**Parallel compilation.** On-demand builds from a source checkout use a single MSVC translation unit on Windows. On Linux and macOS, `_compile_core()` in `_binding.py` uses `AG_PART` to split explicit template instantiations into four groups. `ThreadPoolExecutor` runs up to four compilation jobs concurrently. The linker combines the object files into one shared library:
 
 | Translation unit | Explicit instantiations and exported code |
 | :--- | :--- |
@@ -558,26 +561,28 @@ with TemporaryDirectory() as folder:
 
 The binding compiles a single translation unit if `os.cpu_count()` returns 1 or is unavailable, `ANY_GRAM_SINGLE_TU=1` is set, or `CXX` includes `-c`, `-S`, `-E`, or `-shared`.
 
-**Release workflow.** Pushing a `v*` tag, publishing a GitHub release, or starting the workflow manually triggers `python -m build` in GitHub Actions. Linux and macOS jobs install the same wheel and run tests outside the source tree. Once tests pass, the workflow publishes the wheel and source distribution to PyPI if the current ref is a `v*` tag.
+**Release workflow.** Pushing a `v*` tag, publishing a GitHub release, or starting the workflow manually triggers builds for Linux, Windows and macOS from one source distribution. Each wheel must pass native call and stable ABI checks. Test jobs run the [installed package tests](../tests/README_en.md#pre-release-checks) outside the source tree. Once all checks pass, the workflow publishes the wheels and source distribution to PyPI if the current ref is a `v*` tag.
 
-**Two callers share a C ABI.** `_core.cpp` exports `extern "C"` functions with `AG_API` and compiles other symbols with `-fvisibility=hidden`. Both callers release handles with `ag_free`.
+**Two callers share a C ABI.** `_core.cpp` exports `extern "C"` functions with `AG_API`. Python releases handles with `ag_free`. BytePiece 1.0.2 obtains two callbacks through `get_lib()`. Each call creates and releases its own `Session`.
 
 | Caller | Handles and operations | Document-prefix cache |
 | :--- | :--- | :--- |
 | Python | `ag_new` fits a model and `ag_load` loads one. `ag_bits` scores, `ag_next_probs` predicts, `ag_generate` generates, and `ag_delta_bits` evaluates rules. `ag_save` takes a handle and path. | Scoring, prediction, generation, and perturbation functions accept a Boolean `use_cache`. |
-| Native BytePiece trainer | `get_lib()` returns the library. `ag_fit_trainer` fits the model and keeps any position tables built. `ag_score_ex` scores supplied documents. `ag_score_delete_words_ex` evaluates splits on the session corpus and returns source token counts. | `options=0` uses the base model; `options=1` adds caching. `ag_score_loo` and `ag_score_delete_words` call their counterparts with `options=0`. |
+| Higher-order BytePiece training | Both callbacks leave out one document at a time. `ag_bp_probe_v1` (7 arguments) writes total bits for the growth probe. `ag_bp_splits_v1` (12 arguments) writes bits after each split minus bits before it, in candidate order, matching `delta_bits()`. BytePiece reuses source token counts from this round of encoding. | The probe uses only the base model. For pruning, `cache=1` enables the cache and `0` uses only the base model. |
 
-For Python calls, `checked()` catches `std::exception` and returns a thread-local error string that `errcheck` turns into `ValueError`. BytePiece defines [pruning gain](benchmarks_en.md#5-bytepiece-vocabulary-pruning) as original minus edited bits, so `left + right = -delta_bits`. The interface puts the gain in `left` and zeros `right`.
+`checked()` returns a null pointer on success and a thread-local error string when it catches `std::exception`. The Python binding converts errors to `ValueError` through `errcheck`. BytePiece reacquires the GIL on the calling thread and raises `RuntimeError` with the stage and original message.
 
 ### 6.2 Memory sharing and concurrency control
 
 **Who owns the data?** Aligned, contiguous `uint32` and nonnegative `int32` arrays can reuse their input buffers. Lists, strided arrays, and type conversions may require copies. `MappedVec` owns model arrays during training and can reference read-only file mappings directly on load. Leaving a `with` block or calling `free()` releases the handle and its mappings. `weakref.finalize` provides cleanup on garbage collection.
 
-**When can memory be returned?** `BigAlloc` uses anonymous `mmap` for allocations of at least 1 MiB. Tree construction and repacking can release consumed pages in batches. On Linux with glibc, `AgMallocTuner` adjusts the process-wide arena limit and mmap and trim thresholds. After releasing `transient_rep` or completing a batch of fixed-gate rebuilds, `ag_trim_heap()` calls `malloc_trim(0)` to try to reclaim free heap pages.
+**When can memory be returned?** For allocations of at least 1 MiB, `BigAlloc` uses anonymous `mmap` on Linux and macOS and `VirtualAlloc` on Windows. It releases the memory with `munmap` and `VirtualFree`, respectively. On Linux, tree construction and repacking can also release consumed pages in batches. On Linux with glibc, `AgMallocTuner` adjusts the process-wide arena limit and mmap and trim thresholds. After releasing `transient_rep` or completing a batch of fixed-gate rebuilds, `ag_trim_heap()` calls `malloc_trim(0)` to try to reclaim free heap pages.
 
-**What can run concurrently?** An `RLock` serializes native calls on the same Python instance. Direct C ABI callers must exclude other access while editing, rebuilding, or freeing a handle. Within a session, `scores_mu` protects training totals, `gains_mu` serializes shared scans for higher-order perturbations, and `rep_mu` permits concurrent readers of the position tables but requires exclusive access to transfer ownership.
+**What can run concurrently?** An `RLock` serializes native calls on the same Python instance. Direct C ABI callers must exclude other access while changing the thread limit, editing, rebuilding, or freeing a handle. Within a session, `scores_mu` protects training totals, `gains_mu` serializes shared scans for higher-order perturbations, and `rep_mu` permits concurrent readers of the position tables but requires exclusive access to transfer ownership.
 
-The native thread count is clamped to 1–256. The process-wide pool runs one parallel job at a time. Nested calls run sequentially on the calling worker. Block partitioning can leave empty trailing shards. `parallel_bucket_sort_desc` prepares a zeroed histogram for every shard before dispatch, so the prefix sum can read all shards uniformly.
+**How do I change the thread limit?** Assigning to `n_threads` validates an integer from 1 through `2**32-1` and caps it at 256. If a handle exists, `ag_set_threads` updates the session and any fitted model under the instance lock. A session awaiting a rebuild uses the new limit on its next fit.
+
+The native thread count is clamped to 1–256. Linux and macOS reuse worker threads within the process. Windows submits work to the system thread pool. The engine runs one parallel job at a time. Nested calls run sequentially on the calling worker. Block partitioning can leave empty trailing shards. `parallel_bucket_sort_desc` prepares a zeroed histogram for every shard before dispatch, so the prefix sum can read all shards uniformly.
 
 **How can processes share a model?** Have each worker `load()` the same file. The OS can share read-only file pages, while each process allocates its own derived arrays and query workspaces. Let active model calls finish before `fork`. The `pthread_atfork` callback registered by `PoolHolder` clears the pool pointer and `in_pool` flag in the child so it can build a fresh pool on demand.
 

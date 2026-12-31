@@ -3,6 +3,8 @@ __pycache__/
 *.so
 *.so.lock
 *.pyd
+*.dll
+*.dll.lock
 *.dylib
 .ag_probe_*
 .pytest_cache/
