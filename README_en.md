@@ -39,6 +39,8 @@ Install or upgrade from PyPI:
 pip install -U any-gram
 ```
 
+**Upgrading from 0.1.3.** See the [API migration table](https://github.com/bojone/any-gram/blob/main/docs/CHANGELOG_en.md#upgrading-from-013) for changes to existing code. For higher-order models, the [migration tool](https://github.com/bojone/any-gram/blob/main/tools/README_en.md#command-line-usage) recovers the corpus from an `ANYGRAM1` file, refits the model and saves it as `ANYGRAM2`. Unigram-only files store just the counts, so refitting requires the original token sequences.
+
 This example treats each byte as one token and compares orders on the same test set. Lower bits per byte (BPB) means a lower prediction cost.
 
 ```python

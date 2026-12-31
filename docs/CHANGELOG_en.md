@@ -2,7 +2,7 @@
 
 # Changelog
 
-## [0.2.0]
+## [0.2.0] - 2026-12-31
 
 One model supports unigram, higher finite orders and unbounded order. `fit()` calibrates the base model and the document-prefix cache together. Choose the order and whether to use the cache at query time. For tokenizer experiments, express splits, merges and boundary shifts as sequence replacements.
 

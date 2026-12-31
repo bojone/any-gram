@@ -39,6 +39,8 @@
 pip install -U any-gram
 ```
 
+**从 0.1.3 升级。** 旧代码请参照[接口迁移表](https://github.com/bojone/any-gram/blob/main/docs/CHANGELOG.md#从-013-升级)。旧版高阶模型可用[迁移工具](https://github.com/bojone/any-gram/blob/main/tools/README.md#命令行用法)从 `ANYGRAM1` 文件恢复语料，重新拟合并保存为 `ANYGRAM2`。旧版一阶专用文件只含词频，需用原始 token 序列重新拟合。
+
 下面以一个字节为一个 token，比较同一测试集上不同阶数的每字节比特数（BPB）。数值越低，预测代价越小。
 
 ```python
