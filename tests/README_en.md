@@ -250,7 +250,9 @@ The **three fast paths** below refer to the unbounded-order `(loo, cache)` combi
 
 **`test_perturb_single_batch_and_shuffle`**
 
-Take 8 rules, including 2 splits that keep the source on the right. At unigram and unbounded order, compare batch and individual calls on one thread under all three settings above. The maximum absolute difference must be 0. Refitting on 3 document permutations must change deltas by less than $`10^{-12}`$ bits.
+Take 8 rules, including 2 splits that keep the source on the right. At unigram and unbounded order, compare batch and individual calls on one thread under all three settings above. The maximum absolute difference must be 0.
+
+Refit on 3 document permutations. Each unigram delta is the difference between two corpus totals, so compare the original total and the total after each rewrite separately. Each total may change by at most 1 ULP (the spacing between adjacent `float64` values at that magnitude). At unbounded order, compare deltas directly: the maximum absolute difference must be less than $`10^{-12}`$ bits.
 
 A separate case uses two documents totaling 23 bytes to create a context with just two occurrences. After reversing the documents or inserting empty ones, the fast estimates in both modes must differ from the original by at most $`10^{-12}`$ bits.
 

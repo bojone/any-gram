@@ -1016,11 +1016,18 @@ class TestPerturbation(unittest.TestCase):
                         self.assertTrue(np.all(np.isfinite(batch)))
                         self.assertEqual(float(np.max(np.abs(batch - singles))), 0.0,
                                          msg=f'single vs batch {opts}')
+                        if order == 1:
+                            before = m.train_bits(order, loo, cache)
                     for seed in (101, 202, 303):
                         with AnyGram(1).fit(_shuffle_docs(docs, seed), V) as ms:
                             d_sh = ms.delta_bits(rset, **opts)
-                            self.assertLess(float(np.max(np.abs(d_sh - batch))), 1e-12,
-                                            msg=f'shuffle {opts} seed={seed}')
+                            if order == 1:
+                                sh_before = ms.train_bits(order, loo, cache)
+                                np.testing.assert_array_max_ulp(sh_before, before, maxulp=1)
+                                np.testing.assert_array_max_ulp(sh_before + d_sh, before + batch, maxulp=1)
+                            else:
+                                self.assertLess(float(np.max(np.abs(d_sh - batch))), 1e-12,
+                                                msg=f'shuffle {opts} seed={seed}')
 
         # A two-occurrence context with different followers competes for one cached hit.
         first, second = list(b'tnance| '), list(b't|e||et| anct||')
