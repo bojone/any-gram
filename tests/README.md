@@ -36,8 +36,8 @@ python3 -B tests/test_any_gram.py TestPerturbation.test_order1_closed_form_analy
 ### 发布前验证
 
 1. 在源码目录运行上述命令。另用 `ANY_GRAM_FORCE_64=1 python3 -B -m unittest discover -s tests -v` 检查宽索引路径。大规模语料上的位宽选择见[性能基准 §2.2](../docs/benchmarks.md#22-大规模语料与索引位宽)。
-2. 工作流先检查文档、编译运行原生测试，再生成源码包。`cibuildwheel` 从同一份源码包构建平台 wheel，逐包检查预编译内核和稳定 ABI。测试任务安装匹配的 wheel，从源码包提取 `tests/`、`tools/` 和 `benchmarks/`，在源码树外执行 `python -IB tests/check_wheel.py`，核对导入路径及实际加载的动态库，运行基准脚本和全部单元测试。
-3. 完整测试覆盖 Linux x86-64 的 Python 3.8–3.14，以及 Linux ARM64、Windows x64、macOS Intel 和 Apple Silicon 的 Python 3.12。Linux 同时构建 manylinux 和 musllinux 包。原生内存与线程检查见[第 6 节](#6-原生代码检查)。
+2. 工作流在 Linux、Windows 和 macOS 上按 CPython 3.9–3.14 逐版构建 `cp38-abi3` wheel，每次构建后现场核对预编译扩展与拟合、生成、拆分增量调用，并运行全部单元测试（Windows 下若未启用 MSVC 开发者环境，先由 `check_wheel.py` 自动初始化），最后执行稳定 ABI 审查；独立任务先检查文档，再构建源码包并用 `twine` 校验（标签推送时还核对标签与版本一致）。
+3. 安装包测试覆盖 Linux x86-64 的 Python 3.8–3.14，以及 Linux ARM64、Windows x64、macOS Intel 和 Apple Silicon 的 Python 3.12，另含 Linux ARM64 的 Python 3.8。测试任务安装匹配的 wheel，从源码包提取 `tests/`、`tools/` 和 `benchmarks/`，在源码树外执行 `python -IB tests/check_wheel.py`，核对导入路径及实际加载的动态库，运行基准脚本和全部单元测试。Linux 同时构建 manylinux 和 musllinux 包。原生内存与线程检查见[第 6 节](#6-原生代码检查)。
 
 ### 测试类与覆盖范围
 

@@ -561,7 +561,7 @@ with TemporaryDirectory() as folder:
 
 The binding compiles a single translation unit if `os.cpu_count()` returns 1 or is unavailable, `ANY_GRAM_SINGLE_TU=1` is set, or `CXX` includes `-c`, `-S`, `-E`, or `-shared`.
 
-**Release workflow.** Pushing a `v*` tag, publishing a GitHub release, or starting the workflow manually triggers builds for Linux, Windows and macOS from one source distribution. Each wheel must pass native call and stable ABI checks. Test jobs run the [installed package tests](../tests/README_en.md#pre-release-checks) outside the source tree. Once all checks pass, the workflow publishes the wheels and source distribution to PyPI if the current ref is a `v*` tag.
+**Release workflow.** Pushing a `v*` tag, publishing a GitHub release, or starting the workflow manually runs `cibuildwheel` builds from the source tree for CPython 3.9–3.14 on Linux (x86-64 and ARM64), Windows (x64) and macOS (Intel and Apple Silicon), testing each build in place and auditing the stable ABI to produce one `cp38-abi3` wheel per platform and architecture, including manylinux and musllinux. A separate job checks the documentation before building the source distribution. Test jobs then run the [installed package tests](../tests/README_en.md#pre-release-checks) outside the source tree. Once every check passes and the ref is a `v*` tag, the workflow publishes the wheels and source distribution to PyPI.
 
 **Two callers share a C ABI.** `_core.cpp` exports `extern "C"` functions with `AG_API`. Python releases handles with `ag_free`. BytePiece 1.0.2 obtains two callbacks through `get_lib()`. Each call creates and releases its own `Session`.
 

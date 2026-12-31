@@ -37,7 +37,8 @@ def _source_info(source):
     return _source_meta(str(source), st.st_mtime_ns, st.st_size)
 
 
-def _prebuilt_path(source):
+def _prebuilt_path(source=None):
+    source = source or Path(__file__).with_name('_core.cpp')
     for suffix in EXTENSION_SUFFIXES:
         path = source.with_name('_core' + suffix)
         if path.is_file():

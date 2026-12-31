@@ -561,7 +561,7 @@ with TemporaryDirectory() as folder:
 
 `os.cpu_count()` 返回 1 或无法确定核数、设置 `ANY_GRAM_SINGLE_TU=1` 或 `CXX` 含 `-c`、`-S`、`-E`、`-shared` 之一时，改用单个翻译单元编译。
 
-**发布流程。** 推送 `v*` 标签、发布 GitHub Release 或手动触发时，GitHub Actions 从同一份源码包构建 Linux、Windows 和 macOS 的平台 wheel。每个 wheel 都须通过原生调用和稳定 ABI 检查。各测试环境在源码树外运行[安装包测试](../tests/README.md#发布前验证)。全部通过且当前引用为 `v*` 标签时，工作流将 wheel 和源码包发布到 PyPI。
+**发布流程。** 推送 `v*` 标签、发布 GitHub Release 或手动触发时，GitHub Actions 在 Linux（x86-64、ARM64）、Windows（x64）与 macOS（Intel、Apple Silicon）上用 `cibuildwheel` 从源码树按 CPython 3.9–3.14 逐版构建并现场测试，经稳定 ABI 审查得到各平台与架构共用的 `cp38-abi3` wheel（含 manylinux 与 musllinux）；独立任务先运行文档检查，再构建源码包。另在各平台上于源码树外运行[安装包测试](../tests/README.md#发布前验证)。全部通过且当前引用为 `v*` 标签时，工作流将 wheel 和源码包发布到 PyPI。
 
 **两种调用方式共用 C ABI。** `_core.cpp` 用 `AG_API` 导出 `extern "C"` 函数。Python 通过 `ag_free` 释放句柄。BytePiece 1.0.2 通过 `get_lib()` 取得两个回调，每次调用都在内部创建并释放一个 `Session`。
 
