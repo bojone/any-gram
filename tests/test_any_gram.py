@@ -1883,6 +1883,9 @@ class TestNtpGen(unittest.TestCase):
             for bad_mt in (-1, True, 1.5, '5'):
                 with self.assertRaises(ValueError):
                     m.gen([], max_tokens=bad_mt)
+            with mock.patch('any_gram.core.np.empty', side_effect=AssertionError('allocated output')):
+                with self.assertRaisesRegex(ValueError, 'sequence length'):
+                    m.gen([0], max_tokens=2**32 - 2)
             for bad_t in (-0.1, float('nan'), float('inf'), True, '1.0'):
                 with self.assertRaises(ValueError):
                     m.gen([], max_tokens=2, temperature=bad_t)

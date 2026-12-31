@@ -605,6 +605,8 @@ class AnyGram:
             pref = _prefix(prefix, self._vocab_size)
             if max_tokens == 0:
                 return []
+            if len(pref) + max_tokens >= _UINT32_MAX:
+                raise ValueError('sequence length exceeds uint32_t limit')
             out = np.empty(max_tokens, dtype=np.uint32)
             out_len = Size()
             pref_ptr = pref.ctypes.data if pref.size else None
