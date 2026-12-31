@@ -487,7 +487,7 @@ $$
 
 **`test_binding_readonly_fallback_flock_and_shlex_cxx`**
 
-验证包目录不可写时，程序能在 `$XDG_CACHE_HOME/any-gram` 编译并复用动态库。Linux 和 macOS 通过目录权限构造只读条件，Windows 模拟目录写入探测失败。编译命令附带优化选项，在子进程中调用加法函数核对 `20 + 22 = 42`，子进程退出后再清理文件。在有 `fcntl` 的平台上，另模拟 `flock` 返回 `ENOLCK`，通过指向已有动态库的符号链接验证回退流程。
+验证包目录不可写时，程序能在 `$XDG_CACHE_HOME/any-gram` 编译并复用动态库。普通用户在 Linux 和 macOS 上通过目录权限构造只读条件；在 Windows 或以 root 运行（如构建容器）时，改为模拟写入探测被拒绝。编译命令附带优化选项，在子进程中调用加法函数核对 `20 + 22 = 42`，子进程退出后再清理文件。在有 `fcntl` 的平台上，另模拟 `flock` 返回 `ENOLCK`，通过指向已有动态库的符号链接验证回退流程。
 
 **`test_bytepiece_trainer_callbacks`**
 

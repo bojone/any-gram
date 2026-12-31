@@ -8,8 +8,8 @@
 //   [4]   L3302-3600   Online Document-Prefix Cache (PatriciaTrie, Split/Bridge for Turbo)
 //   [4b]  L3601-4573   408-Param Hierarchical Gated Model & One-Pass Stationary Calibration
 //   [5]   L4574-8375   ModelBase, CompactModel, Root-1 Buckets & Reverse Bitmap, Gated Scoring/ntp/gen & build_model
-//   [6]   L8376-15901  Perturbation Foundations & PerturbTurboEngine (Streaming, General p->q, 4 Emit -> 3 Settle)
-//   [7]   L15902-16377 Session (std::variant State Machine) & C ABI (extern "C" ag_*)
+//   [6]   L8376-15914  Perturbation Foundations & PerturbTurboEngine (Streaming, General p->q, 4 Emit -> 3 Settle)
+//   [7]   L15915-16390 Session (std::variant State Machine) & C ABI (extern "C" ag_*)
 //
 // Training uses the full leave-one-document-out objective. Floating-point reductions may vary.
 //
@@ -15321,10 +15321,11 @@ template <typename IdxT> struct PerturbTurboEngine : PerturbTurboBase<IdxT> {
   }
 
   // ---- [6.9] Unified Streaming Corpus Scan (Base & Cache), Engine Entrypoints ----
-  template <bool Cache, bool Sparse, bool Infinite = false>
+  // H is a template argument rather than a local constant so nested lambdas read a compile-time value.
+  template <bool Cache, bool Sparse, bool Infinite = false,
+            uint32_t H = Cache ? Base::kCacheHorizon : Base::kDeleteHorizon>
   void scan_corpus_impl(LooCtx& ctx, std::vector<WorkerOut>& workers, BridgeBank& bank, bool use_cached_rep) const {
     const uint32_t top = Infinite ? UINT32_MAX : this->top;
-    constexpr uint32_t kH = Cache ? kCacheHorizon : kDeleteHorizon;
     const bool sparse = Cache ? ctx.sparse_mode : Sparse;
     auto& splits = ctx.splits;
     const int nt = ctx.nt;
@@ -15359,7 +15360,7 @@ template <typename IdxT> struct PerturbTurboEngine : PerturbTurboBase<IdxT> {
       if constexpr (Cache) cache.init(m.V);
       CacheSplits split_doc(Cache ? m.V : 0u);
       RgWins rw;
-      StepOutT<kH> step_out;
+      StepOutT<H> step_out;
       struct Pending {
         uint32_t n = 0, idx[64];
         double gain[64];
@@ -15414,20 +15415,19 @@ template <typename IdxT> struct PerturbTurboEngine : PerturbTurboBase<IdxT> {
           ctx.base_lost[d] = uint32_t(ex.lost_c1);
         };
         if constexpr (!Cache && Sparse) if (!doc_has_cand) {
-          auto scan_nc = [&](auto em) {
-            for (uint32_t i = 0; i < L; ++i) {
-              const uint32_t w = doc[i];
-              double base_p = 0.0;
-              uint64_t base_count = 0;
-              const Prediction p = score_step_fast_loo<false, decltype(em)::value, kH>(
-                  stats, ex, ws, i, w, totals, nullptr, 0u, false, nullptr, cap, base_p, base_count, node_act.data());
-              writer.record(std::bool_constant<Sparse>{}, adj, i, w, prev_w, p, base_p, base_count,
-                            decltype(em)::value == 1 ? &cap : nullptr);
-              prev_w = w;
-            }
-          };
-          if (!any_act) scan_nc(std::integral_constant<int, 2>{});
-          else scan_nc(std::integral_constant<int, 1>{});
+          for (uint32_t i = 0; i < L; ++i) {
+            const uint32_t w = doc[i];
+            double base_p = 0.0;
+            uint64_t base_count = 0;
+            const Prediction p = any_act
+                ? score_step_fast_loo<false, 1, H>(
+                    stats, ex, ws, i, w, totals, nullptr, 0u, false, nullptr, cap, base_p, base_count, node_act.data())
+                : score_step_fast_loo<false, 2, H>(
+                    stats, ex, ws, i, w, totals, nullptr, 0u, false, nullptr, cap, base_p, base_count, node_act.data());
+            writer.record(std::bool_constant<Sparse>{}, adj, i, w, prev_w, p, base_p, base_count,
+                          any_act ? &cap : nullptr);
+            prev_w = w;
+          }
           save_doc_stats();
           return;
         }
@@ -15461,15 +15461,28 @@ template <typename IdxT> struct PerturbTurboEngine : PerturbTurboBase<IdxT> {
           double base_p = 0.0;
           uint64_t base_count = 0ULL;
           CurStepCache* ccp = head_w ? &cur_cache : nullptr;
-          auto run_score = [&](auto tr, auto sp) __attribute__((always_inline)) {
-            constexpr bool kTr = decltype(tr)::value, kSp = decltype(sp)::value;
-            return score_step_fast_loo<kTr, kSp ? 1 : 0, kH, Cache>(
-                stats, ex, ws, i, w, totals, kTr ? &step_out : nullptr, max_t, need_up2,
-                ccp, cap, base_p, base_count, kSp ? node_act.data() : nullptr);
-          };
-          const Prediction pred = sparse
-              ? (need_trace ? run_score(std::true_type{}, std::true_type{}) : run_score(std::false_type{}, std::true_type{}))
-              : (need_trace ? run_score(std::true_type{}, std::false_type{}) : run_score(std::false_type{}, std::false_type{}));
+          Prediction pred;
+          if (sparse) {
+            if (need_trace) {
+              pred = score_step_fast_loo<true, 1, H, Cache>(
+                  stats, ex, ws, i, w, totals, &step_out, max_t, need_up2,
+                  ccp, cap, base_p, base_count, node_act.data());
+            } else {
+              pred = score_step_fast_loo<false, 1, H, Cache>(
+                  stats, ex, ws, i, w, totals, nullptr, max_t, need_up2,
+                  ccp, cap, base_p, base_count, node_act.data());
+            }
+          } else {
+            if (need_trace) {
+              pred = score_step_fast_loo<true, 0, H, Cache>(
+                  stats, ex, ws, i, w, totals, &step_out, max_t, need_up2,
+                  ccp, cap, base_p, base_count, nullptr);
+            } else {
+              pred = score_step_fast_loo<false, 0, H, Cache>(
+                  stats, ex, ws, i, w, totals, nullptr, max_t, need_up2,
+                  ccp, cap, base_p, base_count, nullptr);
+            }
+          }
           const bool has_next = (i + 1u < L);
           const uint32_t l_after = std::max(ws.prev_l_leaf, ws.l_rep);
           [[maybe_unused]] doc_cache::QueryOut qout{};
@@ -15496,7 +15509,7 @@ template <typename IdxT> struct PerturbTurboEngine : PerturbTurboBase<IdxT> {
                                          Cache ? &qout : nullptr);
           const double pos_rho0 = pos.rho;
           if (need_trace) {
-            eval_right_wins<Cache, kH>(
+            eval_right_wins<Cache, H>(
                 splits, stats, memo, rw, step_out, ct_before, w, l_after, has_next,
                 [&](const CandHot& ch_ev, uint32_t t) __attribute__((always_inline)) {
                   if constexpr (!Cache) return false;
@@ -15752,10 +15765,10 @@ template <typename IdxT> struct PerturbTurboEngine : PerturbTurboBase<IdxT> {
               gen_doc.cover(gm, gs, w, pos, collect, gm.full_local || gm.expansion || gm.dT_est);
               if constexpr (!Cache) {
                 if (rp.p != pred.p) gs.gain += bits - fast_token_bits(rp.p);
-                return t + 1u < std::min(kH, top) && has_next && (top != UINT32_MAX || gm.q >= 2u || dst_survives || l_after > t + 1u);
+                return t + 1u < std::min(H, top) && has_next && (top != UINT32_MAX || gm.q >= 2u || dst_survives || l_after > t + 1u);
               } else {
                 score_cache_right(gm, gs, t, rp, dst_survives);
-                return t + 1u < kH && has_next && (top != UINT32_MAX || gm.q >= 2u || dst_survives || l_after > t + 1u || cache.longest > t + 1u);
+                return t + 1u < H && has_next && (top != UINT32_MAX || gm.q >= 2u || dst_survives || l_after > t + 1u || cache.longest > t + 1u);
               }
             });
             if constexpr (Cache) if (i >= 1u && w < m.V) {
@@ -15765,7 +15778,7 @@ template <typename IdxT> struct PerturbTurboEngine : PerturbTurboBase<IdxT> {
               if (gen.n_gen1 && prev_w < m.V) for (uint32_t e = gen_active.get(prev_w); e; e = gen_active.pool[e - 1u].next) {
                 auto& gs = gen_doc.cands[gen_active.pool[e - 1u].dci];
                 const auto& gm = gen.meta[gs.gid];
-                if (gm.expansion && i >= gs.last_end && i - gs.last_end >= kH && !gm.freq_of(w).net)
+                if (gm.expansion && i >= gs.last_end && i - gs.last_end >= H && !gm.freq_of(w).net)
                   score_cache_right(gm, gs, i - gs.last_end, pred, survives);
               }
               for (uint32_t e = gen_active.get(w); e; e = gen_active.pool[e - 1u].next) {
@@ -15776,7 +15789,7 @@ template <typename IdxT> struct PerturbTurboEngine : PerturbTurboBase<IdxT> {
                 const int64_t dc = int64_t(ent.delta) * int64_t(gs.hits_done);
                 const int64_t dZ = int64_t(int32_t(gm.q) - int32_t(gm.p)) * int64_t(gs.hits_done);
                 if (gm.expansion) {
-                  if (i - gs.last_end >= kH) score_cache_right(gm, gs, i - gs.last_end, pred, survives);
+                  if (i - gs.last_end >= H) score_cache_right(gm, gs, i - gs.last_end, pred, survives);
                 } else gs.gain += gated::cache_hit_gain_corr(qout, em_cfg_, bits, i, dc, dZ, gs.cut_delta);
                 if (ent.delta > 0 && qout.c0 == 0u) {
                   gs.gain += (through_u - gs.cut_u);

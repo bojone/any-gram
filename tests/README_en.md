@@ -487,7 +487,7 @@ The parent fits and scores with four threads before using `fork`. The child fits
 
 **`test_binding_readonly_fallback_flock_and_shlex_cxx`**
 
-Verify that a read-only package directory causes the binding to build and reuse a library in `$XDG_CACHE_HOME/any-gram`. Linux and macOS use directory permissions; Windows simulates a failed write probe. Append an optimization flag to the compiler command and check `20 + 22 = 42` in a subprocess so the shared library is released before cleanup. On platforms with `fcntl`, a separate test simulates `flock` returning `ENOLCK` and links the existing library to the new cache path.
+Verify that a read-only package directory causes the binding to build and reuse a library in `$XDG_CACHE_HOME/any-gram`. Non-root users on Linux and macOS get the read-only condition from directory permissions; on Windows or under root (as in build containers), the test simulates a denied write probe. Append an optimization flag to the compiler command and check `20 + 22 = 42` in a subprocess so the shared library is released before cleanup. On platforms with `fcntl`, a separate test simulates `flock` returning `ENOLCK` and links the existing library to the new cache path.
 
 **`test_bytepiece_trainer_callbacks`**
 

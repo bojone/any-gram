@@ -80,7 +80,7 @@ The Section Map at the top of [`_core.cpp`](../any_gram/_core.cpp) gives line ra
 | [`[6]`](../any_gram/_core.cpp#L8377) | Prepare batched perturbations | [`[6.1]`](../any_gram/_core.cpp#L8380) `Empirical`, row and edge accumulators, `FastWriteCache`; [`[6.2]`](../any_gram/_core.cpp#L8846) `PerturbTurboBase<IdxT>` |
 | [`[6.3]`](../any_gram/_core.cpp#L8928) | Access states, organize candidates, and combine contributions | `StateRef`; [`[6.4]`](../any_gram/_core.cpp#L9389) `CandidateIndex` and `GenIndex`, [`[6.5]`](../any_gram/_core.cpp#L10322) backoff bridges, [`[6.6]`](../any_gram/_core.cpp#L10560) worker reduction, [`[6.7]`](../any_gram/_core.cpp#L11761) global settlement |
 | [`[6.8]`](../any_gram/_core.cpp#L13248) | Record per-token contributions and share a scan | `PerturbTurboEngine<IdxT>`; [`[6.9]`](../any_gram/_core.cpp#L15323) `scan_corpus_impl`, `AG_PART` instantiation groups |
-| [`[7]`](../any_gram/_core.cpp#L15903) | Enter a session through the C ABI | `build_index`, `load_model_dispatch`, `fit_joint`, `Session`, `extern "C"` |
+| [`[7]`](../any_gram/_core.cpp#L15916) | Enter a session through the C ABI | `build_index`, `load_model_dispatch`, `fit_joint`, `Session`, `extern "C"` |
 
 ## 2. Index structures and memory layout
 

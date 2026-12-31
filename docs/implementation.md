@@ -80,7 +80,7 @@ Python 通过 C ABI 调用 C++17 内核。每个已拟合或加载的模型句�
 | [`[6]`](../any_gram/_core.cpp#L8377) | 准备批量微扰 | [`[6.1]`](../any_gram/_core.cpp#L8380) `Empirical`、行与边累加槽、`FastWriteCache`；[`[6.2]`](../any_gram/_core.cpp#L8846) `PerturbTurboBase<IdxT>` |
 | [`[6.3]`](../any_gram/_core.cpp#L8928) | 访问状态，组织候选，合并贡献 | `StateRef`；[`[6.4]`](../any_gram/_core.cpp#L9389) `CandidateIndex` 与 `GenIndex`、[`[6.5]`](../any_gram/_core.cpp#L10322) 回退桥、[`[6.6]`](../any_gram/_core.cpp#L10560) 线程汇总、[`[6.7]`](../any_gram/_core.cpp#L11761) 全局结算 |
 | [`[6.8]`](../any_gram/_core.cpp#L13248) | 逐词记录与共享扫描 | `PerturbTurboEngine<IdxT>`；[`[6.9]`](../any_gram/_core.cpp#L15323) `scan_corpus_impl`、`AG_PART` 实例化分组 |
-| [`[7]`](../any_gram/_core.cpp#L15903) | 从 C ABI 进入会话 | `build_index`、`load_model_dispatch`、`fit_joint`、`Session`、`extern "C"` |
+| [`[7]`](../any_gram/_core.cpp#L15916) | 从 C ABI 进入会话 | `build_index`、`load_model_dispatch`、`fit_joint`、`Session`、`extern "C"` |
 
 ## 2. 索引结构与内存布局
 

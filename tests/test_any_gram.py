@@ -2641,6 +2641,8 @@ class TestBindingAndCABI(unittest.TestCase):
             writable = _binding._is_writable_dir
             if not win:
                 os.chmod(ro_dir, stat.S_IRUSR | stat.S_IXUSR)
+            # Root and Windows can still pass write probes, so simulate the denied probe there.
+            denied = win or writable(ro_dir)
             try:
                 env_patch = {
                     'XDG_CACHE_HOME': str(cache_dir),
@@ -2648,7 +2650,7 @@ class TestBindingAndCABI(unittest.TestCase):
                     'ANY_GRAM_QUIET': '1',
                 }
                 def probe(path):
-                    return False if win and path == ro_dir else writable(path)
+                    return False if denied and path == ro_dir else writable(path)
 
                 with mock.patch.dict(os.environ, env_patch), mock.patch.object(_binding, '_is_writable_dir', probe):
                     target, need_build = _binding._resolve_target(src_cpp)
