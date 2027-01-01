@@ -2,6 +2,28 @@
 
 # Changelog
 
+## [0.2.1] - In Development
+
+The changes below are on `main` and have not been released yet. Published benchmark tables remain anchored to [0.2.0](https://github.com/bojone/any-gram/tree/v0.2.0).
+
+### Perturbation correctness and numerical stability
+
+- **Cache hit delta.** Rewrote `cache_hit_gain_corr` in an explicit nonnegative affine form to eliminate catastrophic cancellation on highly repetitive contexts.
+- **Cross-document edge ownership.** Fixed source attribution when right-extension shrinks a multi-document context to a single document, preventing spurious new edges in leave-one-out folds; this fix changes unbounded-order fast perturbation values.
+- **Adjoint accumulation and bounds.** Unified precision margins across sparse and dense accumulators with conservative recounts near Cauchy equality, removing jumps across batch sizes or thread counts. Fixed suffix-tree height counting on highly repetitive corpora and wide-count / signed-length edge cases.
+
+### Index, inference, perturbation and editing performance
+
+- **High-branching inference.** Added an in-memory derived cache reusing successor probability mass across prefixes for high-branching nodes, speeding up `ntp()` and `gen()` without changing the `ANYGRAM2` file format.
+- **Fitting and finite-order perturbation.** Tightened suffix-index build buffers and prefix-cache LOO stepping, compacted `SparseEdgeMap` entries, and simplified finite-order top-layer and general-replacement paths, reducing fit time and peak memory and narrowing the gap between finite-order and unbounded-order perturbation.
+- **Parallel corpus editing.** Parallelized `replace()` across documents (marking equal-length hits before committing in place, and counting/filling variable-length edits in two parallel passes), preventing partial edits on error.
+- **Local allocation.** Removed process-wide `mallopt` tuning at import time in favor of local large-buffer allocation, avoiding side effects on unrelated allocations in the host process.
+
+### Packaging, tests and documentation checks
+
+- **Python 3.8 source builds.** Exported `PyInit__core` explicitly so source builds succeed on Python 3.8.
+- **Tiered CI and automated checks.** Split workflows across pull requests, three-platform checks on `main`, full five-platform manual/tag matrices, and tag-only PyPI publishing with isolated permissions and updated Actions. Extended `tests/check_docs.py` to check bilingual benchmark tables, CSV recomputation, SVG numeric labels, and native exports, and added installed pairing tests with BytePiece.
+
 ## [0.2.0] - 2026-12-31
 
 One model supports unigram, higher finite orders and unbounded order. `fit()` calibrates the base model and the document-prefix cache together. Choose the order and whether to use the cache at query time. For tokenizer experiments, express splits, merges and boundary shifts as sequence replacements.

@@ -714,6 +714,15 @@ class TestScoring(unittest.TestCase):
                 np.testing.assert_allclose(p, np.exp2([-v[-1] for v in bits]), rtol=1e-12)
                 self.assertAlmostEqual(p.sum(), 1.0, places=12)
 
+        stem = [0, 1, 2, 3, 4]
+        docs = [[45 + i] + stem + [w] for w in range(5, 45) for i in range(1 + w % 3)]
+        with AnyGram(1).fit(docs, vocab_size=48) as m:
+            for cache in (False, True):
+                for order in (2, 4, 'inf', 6, 2):
+                    p = m.ntp(stem, order=order, cache=cache)
+                    bits = m.bits([stem + [w] for w in range(48)], order=order, cache=cache, token_wise=True)
+                    np.testing.assert_allclose(p, np.exp2([-v[-1] for v in bits]), rtol=1e-12)
+
     def test_prefix_cache_deep_suffix_disambiguation(self):
         with AnyGram(1).fit([[0, 1]], vocab_size=272) as lm:
             keep = lm.cache_params[29 + 4 * 56]
@@ -821,6 +830,12 @@ class TestPerturbation(unittest.TestCase):
                     AnyGram(1).fit(docs) as m, _fixed_gates(m, edited) as fixed:
                 expected = fixed.train_bits(order=6) - m.train_bits(order=6)
                 np.testing.assert_allclose(m.delta_bits(rules, order=6), expected, rtol=0, atol=1e-6)
+
+        # A 23-token unary history overflows the 16-entry left path.
+        docs = [([0] * 40 + [w]) * 2 for w in words] * 3
+        with AnyGram(1).fit(docs) as m:
+            fixed = m.delta_bits(rules[:1], order=24)[0]
+            np.testing.assert_allclose(m.delta_bits(rules, order=24), fixed, rtol=0, atol=1e-6)
 
     def test_finite_implicit_top_and_long_rule_fallback(self):
         # The five-token top row inside the state for h gains a 2 in the first document's LOO fold.
@@ -1213,6 +1228,26 @@ class TestPerturbation(unittest.TestCase):
             self.assertAlmostEqual(m.delta_bits(rules)[0], other.delta_bits(rules)[0], delta=1e-8)
 
     def test_split_overlapping_row_feedback(self):
+        docs = [[0, 1, 2, i] for i in range(6, 17)]
+        docs[0].insert(0, 19)
+        docs += [[1, 2, 17], [2, 18], [4, 3, 5]] + [[4]] * 5
+        rule = ([3], [0, 1, 2])
+        with AnyGram(1).fit(docs, 48) as m:
+            fixed = m.delta_bits([rule], order=8)[0]
+            for threads in (1, 4):
+                m.n_threads = threads
+                for batch in ([rule], [rule, ([1], [3, 4])]):
+                    self.assertAlmostEqual(m.delta_bits(batch)[0], fixed, delta=1e-9)
+
+        # Both expansions have just SEP->0 and 0->0. A second source token
+        # already supplies 0->0 at the boundary, so the net support change is zero.
+        rules = [([2], [0] * k) for k in (2, 3)]
+        for count in (1, 2):
+            with AnyGram(1).fit([[2] * count] * 4, 4) as m:
+                for cache in (False, True):
+                    expected = _fixed_deltas(m, rules, 8, cache=cache)
+                    np.testing.assert_allclose(m.delta_bits(rules, cache=cache), expected, rtol=0, atol=1e-3)
+
         split = ([2], [0, 0])
         other = [([4], [0, 2]), ([3, 0], [4])]
         filler = np.random.default_rng(11).integers(5, 127, (500, 200), dtype=np.uint32)
@@ -1271,6 +1306,17 @@ class TestPerturbation(unittest.TestCase):
         with AnyGram(1).fit(docs) as a, AnyGram(1).fit(docs[::-1]) as b:
             opts = dict(cache=True)
             np.testing.assert_allclose(a.delta_bits(rule, **opts), b.delta_bits(rule, **opts), rtol=0, atol=1e-10)
+
+        # The two copies of 0 (or 0,2) belong to different documents. Only the first
+        # supplies the branch that could activate its own held-out edge or layer.
+        rules = [([0], [4, 1]), ([1], [0, 0])]
+        for docs in ([[1, 1, 0, 1], [1, 0]], [[1, 2, 3, 0, 2, 3], [0]],
+                     [[1, 2, 3, 0, 2, 3], [1, 2, 1, 2, 0, 2, 0]]):
+            # Keep both orders on the shared scan with the same effective depth.
+            with AnyGram(1).fit(docs + [[]] * 8192, 5) as m:
+                for cache in (False, True):
+                    bounded = m.delta_bits(rules, order=64, cache=cache)[0]
+                    self.assertAlmostEqual(m.delta_bits(rules, cache=cache)[0], bounded, delta=1e-10)
 
     def test_sparse_dense_frequent_row_parity(self):
         rng = np.random.default_rng(709)
@@ -1671,6 +1717,14 @@ class TestPerturbation(unittest.TestCase):
                     fixed = _fixed_deltas(m, rules, order=16, cache=True)
                     np.testing.assert_allclose(fast, fixed, rtol=0, atol=1e-10, err_msg=str(docs))
 
+        # Pair 1 -> 3 occurs twice in the first target but only at the end of the original document.
+        doc = [0, 0, 0, 1, 1, 1, 0, 1, 2, 1, 0, 2, 0, 1, 1, 3]
+        targets = [[2, 1, 3, 1, 3, 1], [1, 2, 3, 2], [1] * 256, [1] * 255 + [2]]
+        rules = [([0], target) for target in targets]
+        with AnyGram(1).fit([doc] + [[]] * 8192, 4) as m:
+            fixed = _fixed_deltas(m, rules, order=2, cache=True)
+            np.testing.assert_allclose(m.delta_bits(rules, order=2, cache=True), fixed, rtol=0, atol=1e-10)
+
     def test_cache_replay_changed_suffix_rows(self):
         cases = [
             ([0, 1, 2] * 2, [0, 1, 2], [0, 1, 3, 1, 3]),
@@ -1690,6 +1744,23 @@ class TestPerturbation(unittest.TestCase):
             fixed = m.delta_bits(rule, order=16, cache=True)[0]
             self.assertGreater(fixed, 0.0)
             self.assertAlmostEqual(m.delta_bits(rule, cache=True)[0], fixed, delta=1e-10)
+
+        # The merge removes the last token's only prior occurrence. The split retains a suffix hit.
+        h = list(range(4, 804))
+        merges = [([0, 1], [2]), ([0, 1], [3])]
+        splits = [([0], [1, 2]), ([0], [1, 3])]
+        for docs, rules, tol in (
+            ([[0, 1] + h + [0], h + [3]], merges, 2e-6),
+            ([h[-10:] + [3, 0, 1] + h + [0], h + [3]], merges, 2e-6),
+            ([[2] + h[-10:] + [2, 0] + h[-100:] + [2]], splits, 1e-10),
+        ):
+            # Keep the finite-order batch on the shared scan, but recount a single rule.
+            with AnyGram(1).fit(docs + [[]] * 8192) as m:
+                for order in (2, 6, 'inf'):
+                    with self.subTest(length=len(docs[0]), order=order):
+                        fast = m.delta_bits(rules, order=order, cache=True)[0]
+                        fixed = m.delta_bits(rules[:1], order=2048 if order == 'inf' else order, cache=True)[0]
+                        self.assertAlmostEqual(fast, fixed, delta=tol)
 
     def test_general_adjacent_matches_have_one_boundary(self):
         for gap in ([], [1], [1, 2]):
@@ -1738,6 +1809,7 @@ class TestPerturbation(unittest.TestCase):
             arr[55:57] = [15, 16]
             docs.append(arr)
         splits = [([w], [w % 5, (w + 1) % 5]) for w in range(20, 30)]
+        splits += [([0], [1, 2, 3]), ([0], [1, 2, 2]), ([0], [1, 2, 1, 2, 3])]
         generals = [
             ([0, 1], [V]),
             ([15, 16], [V]),
@@ -2695,6 +2767,13 @@ class TestBindingAndCABI(unittest.TestCase):
 
     def test_bytepiece_trainer_callbacks(self):
         lib = _binding.get_lib()
+        ptr = c.c_void_p
+        common = [ptr, ptr, c.c_size_t, c.c_uint32, c.c_int, c.c_uint32]
+        for fn, tail in ((lib.ag_bp_probe_v1, [ptr]),
+                         (lib.ag_bp_splits_v1, [c.c_int, ptr, ptr, ptr, c.c_size_t, ptr])):
+            self.assertEqual(fn.argtypes, common + tail, fn.__name__)
+            self.assertIs(fn.restype, c.c_char_p, fn.__name__)
+
         docs = _sample_docs(seed=32, n_docs=19, vocab=16)
         flat, lens = _pack(docs)
         corpus = flat.ctypes.data, lens.ctypes.data, len(lens)
@@ -2716,12 +2795,18 @@ class TestBindingAndCABI(unittest.TestCase):
                     self.assertIsNone(lib.ag_bp_splits_v1(*args, cache, *batch, delta.ctypes.data))
                     expected = model.delta_bits(rules, cache=bool(cache), **opts)
                     np.testing.assert_allclose(delta, expected, atol=1e-9)
-        self.assertTrue(lib.ag_bp_splits_v1(*args, 2, *batch, delta.ctypes.data))
-        offsets[1] = 0
-        self.assertIn(b'invalid vocabulary split', lib.ag_bp_splits_v1(*args, 1, *batch, delta.ctypes.data))
+        self.assertIn(b'null pointer', lib.ag_bp_probe_v1(*args, None))
+        self.assertIn(b'invalid split batch', lib.ag_bp_splits_v1(*args, 1, *batch, None))
+        self.assertIn(b'invalid split batch', lib.ag_bp_splits_v1(*args, 2, *batch, delta.ctypes.data))
+        for length in (0, 1):
+            offsets[1] = length
+            self.assertIn(b'invalid vocabulary split', lib.ag_bp_splits_v1(*args, 1, *batch, delta.ctypes.data))
 
     def test_c_abi_null_pointers_and_exports(self):
         lib = _binding.library()
+        if _binding._prebuilt_path() is not None:
+            from any_gram import _core
+            self.assertTrue(Path(_core.__file__).samefile(lib._name))
         arities = {
             'ag_new': 6, 'ag_load': 6, 'ag_save': 2, 'ag_free': 1, 'ag_set_threads': 2,
             'ag_num_base_params': 0, 'ag_num_cache_params': 0,
@@ -2929,6 +3014,7 @@ class TestNumericalStability(unittest.TestCase):
             [[0, 1], [2, 3], [0, 1], [2, 3], [0, 1], [2, 4]],
             _sample_docs(seed=93, n_docs=12, vocab=10, min_len=5, max_len=24),
             [list(range(10, 10 + n)) + [0] for n in (63, 64, 65, 128, 128)],
+            [[x for k in range(24) for x in [24 + k, *range(k, 24)]], [1, 2, 1, 2], [2, 3]],
         ]
         for docs in cases:
             with AnyGram(n_threads=1).fit(docs) as lm:

@@ -24,7 +24,7 @@ python3 -B tests/test_any_gram.py TestPerturbation.test_order1_closed_form_analy
 
 **What affects coverage?** The wheel includes the compiled engine. The suite also builds a binding fixture and a helper for learning initial values. Use `CXX` to select the compiler. On Windows, run from an MSVC x64 Developer Command Prompt. The temporary filesystem must allow shared libraries to load. Windows skips `fork` and simulates the dangling-link existence check when symlink privileges are unavailable. The file-lock failure simulation runs only where `fcntl` is available. Check the `unittest` skip count when reviewing coverage.
 
-**Documentation only.** [`check_docs.py`](check_docs.py) uses only the Python standard library. It checks math markup, relative links and anchors, translation pairs, Python and C++ examples, source section references and version numbers. Two checks tie the documentation directly to the tests and API:
+**Documentation only.** [`check_docs.py`](check_docs.py) uses only the Python standard library. It checks math markup, relative links and anchors, translation pairs, Python and C++ examples, source section references, versions and native function names. It also compares numbers cell by cell in the bilingual benchmark and engine tables, then checks mixed BPB, cache reductions, perturbation errors and agreement counts against the CSVs. It verifies the engine scores, split metrics and order curves in the corresponding figures. Two checks tie the documentation directly to the tests and API:
 
 - Count the `test_` methods in `test_any_gram.py` and compare the count with the number in `Ran 91 tests` in each test manual. The table below breaks down the total by class.
 - Check the parameter tables in both guides: `base_params` must be `float64[7, 4, 3]` and `cache_params` must be `float64[324]`. The checker also examines parameter array names and any stated dimensions throughout the documentation. [Section 4.1](#41-consistency-across-save-and-load) shows how to convert stored normalized gates to the discounts exposed by the API.
@@ -36,8 +36,8 @@ Run the examples to verify numerical output and inspect the rendered pages to ch
 ### Pre-release checks
 
 1. Run the commands above from the source tree. Also run `ANY_GRAM_FORCE_64=1 python3 -B -m unittest discover -s tests -v` to exercise the wide index. See [Benchmarks §2.2](../docs/benchmarks_en.md#22-large-corpora-and-index-widths) for index selection on large corpora.
-2. The workflow builds `cp38-abi3` wheels for CPython 3.9–3.14 on Linux, Windows and macOS, checking the prebuilt extension plus fit, generation and split-delta calls after each build and running the full suite (on Windows without an active MSVC environment, `check_wheel.py` initializes it first) before auditing the stable ABI. A separate job checks the documentation, builds the source distribution and validates it with `twine` (and compares the tag with the version on tag pushes).
-3. Installed-wheel tests cover Python 3.8–3.14 on Linux x86-64, Python 3.12 on Linux ARM64, Windows x64, Intel macOS and Apple Silicon, and Python 3.8 on Linux ARM64. Test jobs install the matching wheel and extract `tests/`, `tools/` and `benchmarks/` from the source archive. Outside the source tree, `python -IB tests/check_wheel.py` checks the import path and the library in use, then runs the benchmark script and the full suite. Linux builds include both manylinux and musllinux wheels. See [Section 6](#6-native-checks) for native memory and thread checks.
+2. The [workflow](https://github.com/bojone/any-gram/blob/main/.github/workflows/build_wheels.yml) checks the documentation and native core, then validates the source distribution with `twine`. Pull requests install and test that archive on Linux. Pushes to `main` test wheels on Linux, Windows and macOS with CPython 3.12. Manual runs and `vX.Y.Z` tag pushes run the [full platform matrix](../docs/implementation_en.md) on CPython 3.9–3.14 and audit the stable ABI.
+3. `python -IB tests/check_wheel.py --bytepiece` checks the import path, package version and loaded extension. It exercises fitting, generation, split scoring and higher-order BytePiece training, then runs the benchmark script and the full unit suite. On Windows it initializes the MSVC environment as needed. The full matrix also installs the `cp38-abi3` wheel on Python 3.8 on both Linux architectures and runs the checks without `--bytepiece`. Linux x86-64 additionally builds and imports the extension using the 3.8 headers. See [Section 6](#6-native-checks) for native memory and thread checks.
 
 ### Test classes and coverage
 
@@ -89,7 +89,7 @@ The full test uses synthetic documents with repeated segments and shared prefixe
 
 **Document-prefix cache: branching and match depth.**
 
-- `test_prefix_cache_wide_branch_split` gives `[1, 2]` 40 distinct successors. At orders 2 and 3 and at unbounded order, convert the final costs for all 44 candidates back to probabilities and compare each with `ntp()`.
+- `test_prefix_cache_wide_branch_split` gives `[1, 2]` 40 distinct successors. At orders 2 and 3 and at unbounded order, convert the final costs for all 44 candidates back to probabilities and compare each with `ntp()`. A second case alternates orders on a base row with a shared long suffix and 40 successors to check that row reuse distinguishes raw and continuation counts.
 - `test_prefix_cache_deep_suffix_disambiguation` uses a suffix of length $`n`$ (64, 95, 128 or 256) with two successors, `4` and `5`. Looking one token further left leaves only `4`. If $`p`$ is the order-$`n+1`$ distribution and $`g`$ is the new layer's retention gate, the new distribution is $`gp+(1-g)e_4`$, where $`e_4`$ assigns all mass to `4`. Check `ntp()` and the costs of candidates `4`, `5` and `6` at order $`n+2`$ and at unbounded order. Then compare 3 steps of greedy generation with repeated next-token argmax queries.
 
 **`test_probability_distribution_normalization`**
@@ -214,6 +214,8 @@ Merging `[0, 1]` into `[7]` grows the vocabulary from 4 to 8. Pass the new size 
 
 Repeat `[0, 1, 2, 3, 4, w]` twice per document and take 3 copies of each document. The 64 values of `w` are interchangeable, so one rebuild gives a reference for all 64 splits `[w] → [5, 6]`. At the second match, the order-6 query uses only the last 5 tokens of context but must retain the shorter continuation layers in the same compressed state. The leave-one-out base deltas must agree within $`10^{-6}`$ bits at both index widths.
 
+A run of 40 zeros also checks that order 24 recomputes the left path when all 16 cache slots are full.
+
 **`test_finite_implicit_top_and_long_rule_fallback`**
 
 Three documents share a six-token sequence followed by `2`, `0` and `1`, respectively. The five-token top row at order 6 is implicit in the state for this sequence. With the first document held out, splitting `[0] → [2, 3]` gives the row an occurrence of follower `2` in the second document. Adding 8,192 empty documents keeps the token count at 24. With two effective rules, `K * M = 2 * 8220 = 16440`. With either cache setting, the estimate and rebuilt delta must both be negative and differ by at most 1 bit. On this input the difference stays nonzero when rounded to 6 decimal places, making a full-batch recount detectable.
@@ -295,7 +297,7 @@ Five documents share a 1,024-token block, long enough for a final-token probabil
 
 **`test_split_overlapping_row_feedback`**
 
-Use a long single-token run, an interrupted three-token period, and a run padded with 100,000 unrelated tokens. Independently rebuild the edited corpus and install the original 408 gates to compute the full bit difference. In a mixed batch, the flagged split and its duplicate must match this reference, and the other rules must match separate evaluation. Both cache modes use an absolute tolerance of $`10^{-8}`$ bits. A separate case reverses the training documents with caching enabled and checks that the split delta agrees within $`10^{-10}`$ bits when the local row has no recorded overlap.
+On a 58-token corpus that attains equality in Cauchy–Schwarz, check recounts for a single rule and a mixed batch with one and four threads. Also use a long single-token run, an interrupted three-token period, and a run padded with 100,000 unrelated tokens. Independently rebuild the edited corpus and install the original 408 gates to compute the full bit difference. In a mixed batch, the flagged split and its duplicate must match this reference, and the other rules must match separate evaluation. Both cache modes use an absolute tolerance of $`10^{-8}`$ bits. A separate case reverses the training documents with caching enabled and checks that the split delta agrees within $`10^{-10}`$ bits when the local row has no recorded overlap.
 
 **Which splits need a recount on BF16 overflow?** The same test uses three documents at unbounded order with a shared sequence followed by `2`, `0` and `1`, respectively. The first document contains the sequence and its follower once for length 2,048 and twice for length 4,096. With that document held out, the probability of `2` is tiny. The coefficient measuring how a change in follower count affects the loss can exceed the largest finite value in the 16-bit BF16 format. Such coefficients use logarithmic encoding. A rule that has matches in only one document and uses such an extreme coefficient receives a frozen-gate recount.
 
@@ -352,9 +354,13 @@ Contract three or four consecutive `0` tokens to a proper prefix of at least two
 
 Split a token into two or three pieces in a single document. Cover left and right neighbors, adjacent matches and repeated pieces. Also check that later pieces use the cache when every original document contains at most one token. Compare both index widths to frozen-gate rebuilds with an absolute tolerance of $`10^{-10}`$ bits.
 
+At order two, compare several splits of the same source against individual recounts. Cover adjacent hits, new tail followers, an internal pair that only appears at the end of the original document, and the multiplicity and final index of a 256-piece split.
+
 **`test_cache_replay_changed_suffix_rows`**
 
 Leaving out the only document gives a uniform global base. Four cases isolate cache replay: repetition within a shared prefix, contraction to a proper prefix, a single-token expansion containing the source, and an affected transition beyond the right window. Each cached estimate must be within 0.2 bits of frozen-gate rescoring. Two consecutive matches of `[0, 1, 1] → [0, 1, 0]` also test the transition from one to two distinct successors of a shared prefix, with an absolute tolerance of $`10^{-10}`$ bits.
+
+A sequence of 800 distinct tokens gives a tiny global probability. A merge removes the target's only previous occurrence. Check both an empty suffix path and a suffix match with a missing follower, then a split that preserves a follower hit. Compare with frozen-gate recounts at orders 2, 6, and infinity.
 
 **`test_general_replacement_perturbation`**
 
@@ -491,15 +497,15 @@ Verify that a read-only package directory causes the binding to build and reuse 
 
 **`test_bytepiece_trainer_callbacks`**
 
-Call both BytePiece callbacks directly on the same 19 documents with vocabulary size 17 and one thread. Compare orders 3 and infinity (native order `0`) with the leave-one-document-out results from Python. Success returns a null pointer; failure returns an error message.
+Check the `ctypes` argument and return types of both BytePiece callbacks. The C++ test also checks the native signatures with `static_assert`. Call both callbacks directly on the same 19 documents with vocabulary size 17 and one thread. Compare orders 3 and infinity (native order `0`) with the leave-one-document-out results from Python. Success returns a null pointer; failure returns an error message.
 
 - `ag_bp_probe_v1`: the difference from `train_bits(cache=False)` must round to zero at eight decimal places. An undersized vocabulary must fail.
-- `ag_bp_splits_v1`: for cache flags `0` and `1`, compare the four split deltas in bits directly with `delta_bits()` (absolute tolerance $`10^{-9}`$, relative tolerance $`10^{-7}`$). Include a duplicate rule and an unseen word. Reject flag `2` and an empty split.
+- `ag_bp_splits_v1`: for cache flags `0` and `1`, compare the four split deltas in bits directly with `delta_bits()` (absolute tolerance $`10^{-9}`$, relative tolerance $`10^{-7}`$). Include a duplicate rule and an unseen word. Reject flag `2` and splits shorter than two tokens. Both callbacks reject null output pointers.
 
 
 **`test_c_abi_null_pointers_and_exports`**
 
-Compare the exported `ag_*` declarations in the C++ source with all 16 bound symbols and check their arities. The two gate counts must be 84 and 324. Check null-pointer handling in 11 functions, including `ag_set_threads`. Invalid IDs and missing document lengths must raise `ValueError` and preserve the training score.
+Compare the exported `ag_*` declarations in the C++ source with all 16 bound symbols and check their arities. If a prebuilt extension is present, import `any_gram._core` and check that `ctypes` loads the same file. The two gate counts must be 84 and 324. Check null-pointer handling in 11 functions, including `ag_set_threads`. Invalid IDs and missing document lengths must raise `ValueError` and preserve the training score.
 
 ## 6. Native checks
 
@@ -510,7 +516,7 @@ g++ -std=c++17 -O2 -pthread tests/test_core.cpp -o test_core
 ./test_core
 ```
 
-Static and dynamic scheduling must cover ranges up to $`2^{40}+123`$ without gaps or overlaps. The test also checks exception propagation from the caller and workers, thread pool reuse, heavy-light decomposition of a 100,000-level chain with 32- and 64-bit indices, discount product underflow, nested parallel bucket sorting, concurrent scoring on one model, matching thread limits on the session and model, and the perturbation value from §3.1.
+Static and dynamic scheduling must cover ranges up to $`2^{40}+123`$ without gaps or overlaps. The test also checks exception propagation from the caller and workers, thread pool reuse, tree height for decreasing LCPs, heavy-light decomposition of a 100,000-level chain with 32- and 64-bit indices, packed and separate sparse edge slots, discount product underflow, nested parallel bucket sorting, concurrent scoring on one model, matching thread limits on the session and model, and the perturbation value from §3.1.
 
 On Linux with the corresponding GCC runtimes, check memory safety and undefined behavior together, then data races separately. All three programs exit silently with status 0 on success.
 

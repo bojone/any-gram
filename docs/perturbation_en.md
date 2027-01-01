@@ -434,6 +434,8 @@ When two matches touch, only the earlier block records transitions across the bo
 
 **Sharing statistics for one source.** The rules `a b → c` and `a b → d e` have identical match positions, original boundaries, and per-document match counts. Within each source, `GenIndex` groups rules by two flags: whether a rule is a self-containing single-token expansion and whether it recounts all local continuation votes (`full_local`). The latter applies only at finite orders. Let $`L`$ be the longest original document length and $`R=\max(8,\min(n-1,L))`$. The engine enables `full_local` when $`m_r(p+q+4R+2)\le 2^{13}`$. Different target lengths can therefore put rules with the same source in different groups. Each group records `GenLeftHit` boundaries once and pools coverage statistics by token. Each rule then rewrites those boundaries, selects the relevant coverage terms, and computes its own delta.
 
+Within a computation block, `GenIndex` counts non-overlapping matches once per self-overlapping source before forming the coverage groups. Both finite-order event preparation and streaming scoring match group leaders through `GenIndex::for_matches`. Both branches store the targets of each group contiguously in a document, so `doc_group_start` records only the first slot. Ordinary splits can append a group directly when the source token is known to occur only once in that document.
+
 **Numerator and denominator of the continuation unigram.** At a noninitial position $`i`$ in document $`d`$, let $`y`$ be the target and $`T_d\gt0`$ the fold continuation total. With $`\beta_i`$ from §3.2, define
 
 $$
@@ -505,7 +507,9 @@ For six probabilities each rising by 10%, this recovers $`-6\log_2(1.1)`$. For u
 1. Collect count changes. `emit_left_1step` and `emit_left_deep` handle immediate and longer left contexts. `emit_right_dfs` explores successors. `emit_internal_B` handles transitions inside the expansion. The search has its own depth limits, including `kMaxRightDepth` of 16 for rightward traversal, distinct from the position window in §4.3.
 2. Combine count changes with pooled sensitivities. `settle_base_delta` handles empirical and continuation unigrams, `settle_row_edge_and_zero_birth` handles row and edge changes including newly positive counts, and `settle_layer_birth` handles newly active contexts.
 
-**Local coverage of rows and edges.** For some rows and edges, `row_loc`, `row_locs` or `loc_occ` records local coverage. Given $`N\gt0`$ occurrences of which $`L`$ were handled locally, `keep_frac` scales the pooled quantity by $`\max(0,1-L/N)`$. Suppose two positions have sensitivities 1 and 3 and the first has already been handled. Proportional scaling leaves 2, whereas subtracting the first position explicitly leaves 3.
+**Document support under right extension.** Let $`D(s)`$ be the set of documents containing $`s`$. For a successor $`y`$, $`D(sy)\subseteq D(s)`$. If only one document contains $`s`$, every nonempty extension belongs to that same document. If several documents contain $`s`$, each branch needs a separate check. For example, both documents may contain `ab` while only the first contains `abc`. When the first document is held out, that branch cannot contribute to a new successor count.
+
+**Local coverage of rows and edges.** For some rows and edges, `row_loc` and `loc_occ` record local coverage of the row and edge respectively. Given $`N\gt0`$ occurrences of which $`L`$ were handled locally, `keep_frac` scales the pooled quantity by $`\max(0,1-L/N)`$. Suppose two positions have sensitivities 1 and 3 and the first has already been handled. Proportional scaling leaves 2, whereas subtracting the first position explicitly leaves 3.
 
 **Shrinking edges in general replacements.** Under LOO, consider edges with separate statistics and at least three occurrences in continuation rows at depth 1 or 2, representing bigrams or trigrams respectively. Here $`N`$ is the original frequency and $`L`$ counts removals before offsetting any additions. Let $`C`$ be the number of distinct predecessors in the corpus and $`C_d`$ the count after excluding document $`d`$. `ExclTable` supplies the edge frequency $`n_d`$ in that document (`occ_e`) and the number of lost predecessors $`C-C_d`$ (`d_cstar`). Thus we can count the **positions** whose training fold retains every predecessor:
 
@@ -533,7 +537,7 @@ $$
 
 `RowReach` reuses first and second moments to check two sets of rows. For all participating rows, $`N`$ is the original token count. For rows predicted to change discount bins, the last context token gives a tighter bound: sum the original frequencies of the source, its predecessors, the split pieces, and relevant tokens along the rightward search, capped at the corpus token count. Duplicates only loosen this bound.
 
-With a valid bound and exact sums, a violation establishes overlap. Passing the check still allows overlap. The engine tests this one-way condition using floating-point moments.
+With a valid bound and exact sums, a violation establishes overlap. Passing the check still allows overlap. Floating-point arithmetic adds a further consideration. When the sum of row frequencies is below $`N`$, applying Cauchy–Schwarz to all row occurrences rules out a strict violation. Otherwise the engine recounts candidates near equality with fixed gates as well, so small differences in parallel summation order need not switch the evaluation path. Sparse and dense layouts estimate the rounding margin from the same row frequency distribution.
 
 Either overlap check triggers a full recount of that split at fixed gates. A nonfinite estimate also triggers a recount, as does an LOO estimate that relies on an extreme sensitivity for a source token found in just one document. Only affected rules are recounted. At finite order the engine also recounts individual rules when the reverse search for a split or the event table for a general replacement exceeds its work or space allowance. All recounts share the original corpus score. Recalibration can still reverse the sign through $`\Delta_{\mathrm{refit}}-\Delta_{\mathrm{fix}}`$ (§8).
 
@@ -700,7 +704,7 @@ With prefix sums, each interval sum and each first-occurrence correction take co
 
 **Hit correction (`cache_hit_gain_corr`).** At positions 3 and 5 in the example, the inserted pieces `a` and `b` change the frequency of the token being predicted. The engine first replays right windows jointly as in §5.3, then looks up candidates containing the current piece in `split_doc.active`. For a candidate already replayed at this position, only the first-occurrence adjustment to the distinct count remains, after prediction.
 
-For other hits, `cache_hit_gain_corr` calls `cache_uni_step` with $`(Z_0+\Delta Z,U_0+\Delta U,c_0+\Delta c)`$. This accounts for changes to `u0_bin` and for activation of the excess-frequency term when $`Z_0=U_0`$ becomes $`Z_0\gt U_0`$. Set $`P'_{\mathrm{pre}}=\max(0,P+K_{\mathrm{suf}}(p'_{\mathrm{uni}}-p_{\mathrm{uni}}))`$. Subtracting the linear term covered by the interval sum gives the correction in the public sign convention:
+For other hits, `cache_hit_gain_corr` calls `cache_uni_step` with $`(Z_0+\Delta Z,U_0+\Delta U,c_0+\Delta c)`$. This accounts for changes to `u0_bin` and for activation of the excess-frequency term when $`Z_0=U_0`$ becomes $`Z_0\gt U_0`$. Starting from $`(R_{\mathrm{suf}},K_{\mathrm{suf}})=(0,1)`$, the original query composes the affine map over the suffix layers used for prediction. Computing $`P'_{\mathrm{pre}}=R_{\mathrm{suf}}+K_{\mathrm{suf}}p'_{\mathrm{uni}}`$ directly avoids cancellation between the old probability and the correction when a merge removes all previous occurrences of a token. Subtracting the linear term covered by the interval sum gives the correction in the public sign convention:
 
 $$
 \Delta_{\mathrm{hit,corr}}=\bigl[\ell(P'_{\mathrm{pre}})-\ell(P)\bigr]-\bigl(g_i\Delta Z-u_i\Delta U\bigr).
@@ -740,8 +744,9 @@ For each document:
         For ordinary splits: replay active right windows and mark candidates scored jointly here
             If caching, correct frequencies for unreplayed piece hits, then handle first occurrences
             At a source token, close the preceding interval, score the split and open a window as needed
-        For general rules: score the destination at the match start, collect source costs token by token
-            Open a right window at the block end; replay active windows and track each kind of coverage
+        For general rules: score the destination at the match start and update the rule's block endpoint
+            For each active rule, collect source costs inside the block or replay the right window by offset from its end
+            Track numerator and denominator coverage separately
             If caching, handle frequency changes, first occurrences and suffix replay for self-containing expansions outside blocks
         If caching, update prefix sums; insert the observed token if another token follows
     Close open intervals and settle coverage and document-start corrections for matching rules
@@ -772,7 +777,7 @@ The Python entry point in [`core.py`](../any_gram/core.py) validates and packs r
 | Local coverage for general replacements | `[6.4]`, `[6.6]`, `[6.8]` | `GenRuleMeta::local_right_count`, `GenWordCover`, `GenDoc::cover` |
 | Candidate preparation, document scan, and worker reduction | `[6.6]`, `[6.8]`, `[6.9]` | `LooCtx`, `prepare_candidates`, `scan_corpus`, `scan_corpus_impl` |
 | Cache queries, match history and replay | `[4b]` | `cache_uni_step`, `cache_query_only`, `GenMatchHistory`, `CacheReplay`, `cache_replace_step`, `cache_right_step` |
-| Cache interval sums and hit correction | `[4b]`, `[6.7]`, `[6.8]`, `[6.9]` | `cache_hit_gain_corr`, `ActiveByToken`, `CacheSplits::Cand::close_interval`, `GenCacheCand::close_interval`, `scan_corpus_impl` |
+| Cache interval sums and hit correction | `[4b]`, `[6.7]`, `[6.8]`, `[6.9]` | `cache_hit_gain_corr`, `ActiveByToken`, `CacheCand::close_interval`, `scan_corpus_impl` |
 | Document starts, global count changes and final costs | `[6.6]`, `[6.7]` | `FirstWords`, `accumulate_global_adjoint`, `finalize_gains` |
 
 ### 6.3 Validation cases and criteria

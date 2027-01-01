@@ -48,7 +48,7 @@ $$
 \qquad R=1-\frac{\mathrm{BPB}(\mathrm{Base+Cache})}{\mathrm{BPB}(\mathrm{Base})}.
 $$
 
-**运行环境。** any-gram 0.2.0，Linux x86-64，Intel Xeon Platinum 8575C，GCC 11.4（C++17，`-O3 -pthread`），Python 3.12.2，NumPy 2.5.5。主基准使用 16 个线程，大规模压力测试使用 64 个线程，§6 使用单线程。OpenBLAS、OpenMP 和 MKL 的线程数均设为 1。
+**运行环境。** 本文记录 [any-gram 0.2.0](https://github.com/bojone/any-gram/tree/v0.2.0) 的实测结果。复现计时和逐规则增量时，使用该标签的源码或对应发行包。测试平台为 Linux x86-64，Intel Xeon Platinum 8575C，GCC 11.4（C++17，`-O3 -pthread`），Python 3.12.2，NumPy 2.5.5。主基准使用 16 个线程，大规模压力测试使用 64 个线程，§6 使用单线程。OpenBLAS、OpenMP 和 MKL 的线程数均设为 1。
 
 **计量单位。** 用 `perf_counter()` 测量共享主机上的墙钟时间。语料规模用十进制 MB 和 GB，文件和内存大小用 MiB（$`2^{20}`$ 字节）或 GiB（$`2^{30}`$ 字节）。例如，900M 模型文件在[首页](../README.md#性能摘要)记为 2,892.13 MB，在 §2.1 记为 2,758.155 MiB。
 

@@ -48,7 +48,7 @@ $$
 \qquad R=1-\frac{\mathrm{BPB}(\mathrm{Base+Cache})}{\mathrm{BPB}(\mathrm{Base})}.
 $$
 
-**Environment.** The benchmarks used any-gram 0.2.0, Linux x86-64, an Intel Xeon Platinum 8575C, GCC 11.4 (C++17, `-O3 -pthread`), Python 3.12.2 and NumPy 2.5.5. The main runs used 16 threads, the large-corpus stress tests used 64 and §6 used one. OpenBLAS, OpenMP and MKL each used one thread.
+**Environment.** These results were measured with [any-gram 0.2.0](https://github.com/bojone/any-gram/tree/v0.2.0). To reproduce the timings and per-rule deltas, use that tag or its published package. The benchmarks ran on Linux x86-64 with an Intel Xeon Platinum 8575C, GCC 11.4 (C++17, `-O3 -pthread`), Python 3.12.2 and NumPy 2.5.5. The main runs used 16 threads, the large-corpus stress tests used 64 and §6 used one. OpenBLAS, OpenMP and MKL each used one thread.
 
 **Units.** `perf_counter()` measures wall-clock time on a shared machine. Corpus sizes use decimal MB and GB. File and memory sizes use MiB ($`2^{20}`$ bytes) or GiB ($`2^{30}`$ bytes). For example, the 900M file is 2,892.13 MB in the [overview](../README_en.md#performance) and 2,758.155 MiB in §2.1.
 

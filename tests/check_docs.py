@@ -1,4 +1,4 @@
-"""Automated 11-rule documentation, GitHub MathJax, and source-navigation linter.
+"""Documentation, GitHub MathJax, and source-navigation linter.
 
 Zero third-party dependencies; compatible with Python 3.8+.
 Run directly from the repository root:
@@ -21,15 +21,21 @@ Enforced checks:
   9. Global version consistency across ``pyproject.toml``, ``any_gram/__init__.py``,
      ``README.md``, ``README_en.md``, and ``docs/CHANGELOG.md``.
  10. Internal development codename guard across all ``*.md`` and ``tests/test_any_gram.py``.
- 11. Unit-test count sync in ``tests/README*.md`` and stale parameter-layout guard.
+ 11. Unit-test count sync, parameter layouts and native function names.
+ 12. Bilingual benchmark tables and selected results recomputed from CSV.
 """
 
 from __future__ import annotations
 
+import csv
 import re
 import sys
 import unicodedata
+from itertools import zip_longest
+from math import isclose
 from pathlib import Path
+from statistics import mean, median
+from xml.etree import ElementTree
 
 ROOT = Path(__file__).resolve().parent.parent
 _CM_PUNCT_RE = re.compile(r'\\([!"#$%&\'()*+,\-./:;<=>?@\[\\\]^_`{|}~])')
@@ -384,11 +390,12 @@ def check_version_consistency() -> list[str]:
 
     record('pyproject.toml', r'^version\s*=\s*"(\d+\.\d+\.\d+[^"]*)"')
     record('any_gram/__init__.py', r'^__version__\s*=\s*[\'"](\d+\.\d+\.\d+[^\'"]*)[\'"]')
+    record('any_gram/_core.cpp', r'^// .* for any-gram (\S+)')
     record('README.md', r'any--gram-(\d+\.\d+\.\d+(?:\.[A-Za-z0-9]+)?)')
     record('README_en.md', r'any--gram-(\d+\.\d+\.\d+(?:\.[A-Za-z0-9]+)?)')
-    record('docs/CHANGELOG.md', r'^##\s+\[(\d+\.\d+\.\d+[^\]]*)\]')
+    record('docs/CHANGELOG.md', r'^##\s+\[(\d+\.\d+\.\d+[^\]]*)\](?!\s*-\s*(?:开发中|In Development)\b)')
     if (ROOT / 'docs' / 'CHANGELOG_en.md').exists():
-        record('docs/CHANGELOG_en.md', r'^##\s+\[(\d+\.\d+\.\d+[^\]]*)\]')
+        record('docs/CHANGELOG_en.md', r'^##\s+\[(\d+\.\d+\.\d+[^\]]*)\](?!\s*-\s*(?:开发中|In Development)\b)')
 
     versions = {v for v, _ in found.values()}
     if len(versions) > 1:
@@ -437,10 +444,15 @@ def check_test_and_param_sync(md_files: list[Path]) -> list[str]:
                 ln = txt[:m.start()].count('\n') + 1
                 errs.append(f'tests/{name}:{ln}: Ran {m.group(1)} tests disagrees with {n_tests} tests in test_any_gram.py')
     expected = {'base_params': 'float64[7, 4, 3]', 'cache_params': 'float64[324]'}
+    native = (ROOT / 'any_gram' / '_core.cpp').read_text(encoding='utf-8')
+    names = set(re.findall(r'\b(ag_\w+)\(', native))
     row = re.compile(r'^\|\s*`(\w+_params)`\s*\|\s*`([^`]+)`', re.M)
     for p in md_files:
         rel = p.relative_to(ROOT)
         text = p.read_text(encoding='utf-8')
+        if not p.name.startswith('CHANGELOG'):
+            for fn in set(re.findall(r'`(ag_\w+)\b', text)) - names:
+                errs.append(f'{rel}: unknown native function {fn}')
         if p.name in ('guide.md', 'guide_en.md'):
             actual = dict(row.findall(text))
             if actual != expected:
@@ -451,6 +463,117 @@ def check_test_and_param_sync(md_files: list[Path]) -> list[str]:
                     errs.append(f'{rel}:{idx}: unknown parameter array {name}')
                 elif 'float64[' in line and expected[name] not in line:
                     errs.append(f'{rel}:{idx}: expected {expected[name]} for {name}')
+    return errs
+
+
+def check_benchmarks() -> list[str]:
+    """Rule 12: compare numeric cells and recompute selected rows from the published data."""
+    docs = ROOT / 'docs'
+    errs = []
+
+    def rows(name):
+        lines = (docs / name).read_text(encoding='utf-8').splitlines()
+        return [tuple(c.strip(' *') for c in line.split('|')[1:-1])
+                for prev, line in zip(lines, lines[1:])
+                if prev.startswith('|') and line.startswith('|')]
+
+    def numbers(row):
+        def values(cell):
+            items = re.findall(r'[+−-]?\d+(?:[.,]\d+)*%?', cell)
+            return items if re.fullmatch(r'[\d.,/+−% -]+', cell) else sorted(items)
+        return [values(cell) for cell in row]
+
+    for name in ('benchmarks', 'distinction'):
+        for cn, en in zip_longest(rows(name + '.md'), rows(name + '_en.md'), fillvalue=()):
+            if numbers(cn) != numbers(en):
+                errs.append(f'docs/{name}.md: table numbers differ from {name}_en.md: {cn} vs {en}')
+                break
+
+    def check_labels(name, pattern, expected):
+        svg = ElementTree.parse(docs / 'assets' / name)
+        labels = [e.text for e in svg.iter('{http://www.w3.org/2000/svg}text')
+                  if re.fullmatch(pattern, e.text or '')]
+        if labels != expected:
+            errs.append(f'{name}: numeric labels differ from the benchmark data')
+
+    engines = {}
+    with (docs / 'assets/engine_comparison.csv').open(encoding='utf-8', newline='') as f:
+        for r in csv.DictReader(f):
+            label = f"{r['scale_mb']} MB · {int(r['vocab_size']) // 1000}k"
+            group = engines.setdefault(label, {})
+            key = r['layout'], r['order']
+            if key in group:
+                errs.append(f'engine_comparison.csv: duplicate {label} {key}')
+            size = sum(int(r[d + '_bytes']) for d in ('zh', 'en', 'code'))
+            bits = sum(float(r[d + '_bits']) for d in ('zh', 'en', 'code'))
+            if size <= 0 or size != int(r['eval_bytes']) or not isclose(bits / size, float(r['bpb']), rel_tol=1e-12):
+                errs.append(f'engine_comparison.csv: inconsistent byte count or BPB for {label} {key}')
+            group[key] = r
+    modes = [('probing', '6'), ('trie_q8', '6'), ('base', '6'), ('base', 'inf'), ('cache', 'inf')]
+    table = rows('distinction.md')
+    if len(engines) != 6:
+        errs.append('engine_comparison.csv: expected six groups')
+    for label, group in engines.items():
+        if set(group) != set(modes):
+            errs.append(f'engine_comparison.csv: expected five modes for {label}')
+            continue
+        scores = [float(group[mode]['bpb']) for mode in modes]
+        if label == '900 MB · 100k':
+            bars = []
+            for mode in modes:
+                r = group[mode]
+                for domain in ('zh', 'en', 'code'):
+                    bars.append(format(float(r[domain + '_bits']) / int(r[domain + '_bytes']), '.4f'))
+                bars.append(format(int(r['file_bytes']) / 1e9, '.3f'))
+            check_labels('engine_comparison.svg', r'\d+\.\d+', bars)
+        reduction = 1 - scores[-1] / scores[-2]
+        if (label, *(f'{score:.4f}' for score in scores), f'{reduction:.2%}') not in table:
+            errs.append(f'docs/distinction.md: expected engine_comparison.csv results for {label}')
+
+    with (docs / 'assets/perturbation_48.csv').open(encoding='utf-8', newline='') as f:
+        rules = list(csv.DictReader(f))
+    table = rows('benchmarks.md')
+    keys = {(r['rule'], r['cache']) for r in rules}
+    metadata = {(r['rule'], r['source_id'], r['target_ids'], r['occurrences']) for r in rules}
+    if (len(rules) != 96 or keys != {(str(i), c) for i in range(1, 49) for c in ('0', '1')}
+            or len(metadata) != 48 or any(int(r['occurrences']) <= 0 for r in rules)):
+        errs.append('perturbation_48.csv: expected the same 48 rules with positive counts in both modes')
+        return errs
+    labels = []
+    for row in table:
+        if len(row) == 7 and row[2] == '∞':
+            labels.extend([f'{row[0]} / {row[1]}', row[3], row[4]])
+    for ref, label in (('fixed_bits', '固定门控'), ('refit_bits', '重拟合')):
+        for cache, mode in (('0', 'Base'), ('1', 'Base + Cache')):
+            pairs = [(float(r['fast_bits']), float(r[ref]), int(r['occurrences']))
+                     for r in rules if r['cache'] == cache]
+            errors = [abs(a - b) / n for a, b, n in pairs]
+            agree = sum((a < 0) == (b < 0) for a, b, _ in pairs)
+            key = mode, label, f'{mean(errors):.3f}', f'{median(errors):.3f}'
+            agreement = f'{agree} / {len(pairs)}'
+            labels.extend([key[2], agreement])
+            if not any(len(row) >= 7 and row[:4] == key and row[6] == agreement for row in table):
+                errs.append(f'docs/benchmarks.md: expected perturbation_48.csv results for {mode}, {ref}')
+    check_labels('perf_perturbation_overview.svg', r'\d+(?:\.\d+|M? / [\d,]+)', labels)
+
+    orders = [r for r in table if len(r) == 7 and (r[0].isdigit() or r[0] == '∞')]
+    chart = ElementTree.parse(docs / 'assets/bpb_order_curves.svg')
+    curves = list(chart.iter('{http://www.w3.org/2000/svg}polyline'))
+    if len(curves) != 12 or len(orders) != 9:
+        errs.append('bpb_order_curves.svg: expected four panels of three series and nine query orders')
+        return errs
+    for i, curve in enumerate(curves):
+        panel, series = divmod(i, 3)
+        bpb = [float(r[1 + 2 * series + panel // 2]) for r in orders]
+        values = [v - bpb[-1] for v in bpb[3:]] if panel % 2 else bpb
+        y = [float(point.split(',')[1]) for point in curve.get('points', '').split()]
+        # Each axis is linear. Allow two units of the last printed decimal in the SVG coordinates.
+        if len(y) != len(values) or y[0] >= y[-1] or values[0] <= values[-1]:
+            errs.append(f'bpb_order_curves.svg: invalid curve {i + 1}')
+            continue
+        slope = (y[-1] - y[0]) / (values[-1] - values[0])
+        if any(abs(py - y[0] - (v - values[0]) * slope) > 0.02 for py, v in zip(y, values)):
+            errs.append(f'bpb_order_curves.svg: curve {i + 1} differs from the BPB table')
     return errs
 
 
@@ -466,6 +589,7 @@ def main() -> int:
     errs.extend(check_version_consistency())
     errs.extend(check_forbidden_terms(md_files))
     errs.extend(check_test_and_param_sync(md_files))
+    errs.extend(check_benchmarks())
 
     for p in md_files:
         errs.extend(check_markdown_file(p, anchor_cache))

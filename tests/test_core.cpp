@@ -2,6 +2,12 @@
 #include "../any_gram/_core.cpp"
 #include <cassert>
 
+using ProbeV1 = const char* (*)(const uint32_t*, const uint32_t*, size_t, uint32_t, int, uint32_t, double*);
+using SplitsV1 = const char* (*)(const uint32_t*, const uint32_t*, size_t, uint32_t, int, uint32_t, int,
+                                 const uint32_t*, const uint32_t*, const uint32_t*, size_t, double*);
+static_assert(std::is_same_v<decltype(&ag_bp_probe_v1), ProbeV1>);
+static_assert(std::is_same_v<decltype(&ag_bp_splits_v1), SplitsV1>);
+
 void check_schedule() {
     for (int fail : {1, 0}) {
         try {
@@ -63,7 +69,36 @@ void check_products() {
     }
 }
 
+void check_descending_lcp() {
+    constexpr size_t n = 1024;
+    std::array<uint32_t, n + 2> lcp{};
+    for (size_t i = 1; i < n; ++i) lcp[i] = uint32_t(n - i);
+    lcp[n + 1] = 1;
+    std::vector<ag::ChunkRange> chunks{{0, n + 2, -1}};
+    std::vector<ag::GiantBucket> giants;
+    std::vector<size_t> base;
+    const size_t depth = ag::count_suffix_states<uint32_t, uint32_t, 1ULL << 30>(
+        lcp.data(), chunks, giants, 1, base);
+    assert(depth == n - 1);
+}
+
+void check_sparse_slots() {
+    using Map = ag::PerturbTurboBase<uint64_t>::SparseEdgeMap;
+    constexpr uint64_t states = 1ULL << 39, v = states - 1;
+    for (size_t slots : {size_t(4), size_t(1) << 26}) {
+        Map map;
+        map.init(states, ag::kMaxVocab);
+        const uint64_t value = (2ULL << Map::kKindShift) | (slots - 1);
+        map.build(v % Map::kShards, {{v, ag::kMaxVocab - 1, value}, {v - Map::kShards, 0, 0}}, slots);
+        assert(map.find(v, ag::kMaxVocab - 1) == value);
+        assert(map.find(v - Map::kShards, 0) == 0);
+        assert(map.find(v, 0) == Map::kMiss);
+    }
+}
+
 int main() {
+    check_sparse_slots();
+    check_descending_lcp();
     check_schedule();
     check_hld<uint32_t>();
     check_hld<uint64_t>();

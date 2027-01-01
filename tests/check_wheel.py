@@ -1,5 +1,7 @@
 """Check the installed wheel from the sdist's tests, tools and benchmarks."""
 
+import argparse
+from importlib.metadata import version
 import json
 import os
 from pathlib import Path
@@ -39,12 +41,24 @@ def msvc_env():
 
 
 if __name__ == '__main__':
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--bytepiece', action='store_true', help='exercise the installed BytePiece trainer')
+    args = parser.parse_args()
     msvc_env()
     package = Path(get_path('platlib')) / 'any_gram'
     assert (package / '__init__.py').samefile(any_gram.__file__), any_gram.__file__
+    assert any_gram.__version__ == version('any-gram')
+    assert any_gram._binding._prebuilt_path() is not None, 'prebuilt extension missing'
     with any_gram.AnyGram(2).fit([[0, 1, 2, 0, 1], [1, 2, 3]], 4) as model:
         assert Path(model._lib._name).samefile(extension.__file__), model._lib._name
-        assert len(model.gen([0, 1], order=2, cache=True, max_tokens=8, seed=42)) == 8
+        for order in (2, 'inf'):
+            assert len(model.gen([0, 1], order=order, cache=True, max_tokens=8, seed=42)) == 8
+        assert len(model.delta_bits([([1], [2, 3])], order=6, cache=True)) == 1
+    if args.bytepiece:
+        from bytepiece import Trainer
+        docs = ['hello world', 'hello 世界', 'world hello'] * 20
+        tok = Trainer(max_vocab_size=264, order='inf').train(docs, workers=2, verbose=False)
+        assert tok.decode(tok.encode(docs[1])) == docs[1]
     with tempfile.TemporaryDirectory() as folder:
         corpus = Path(folder) / 'corpus.npz'
         rules = Path(folder) / 'rules.json'
