@@ -12,7 +12,7 @@ if sys.platform == 'win32':
     compile_args = ['/O2', '/std:c++17', '/permissive-', '/Zc:lambda', '/EHsc', '/bigobj', '/utf-8']
     link_args = []
 else:
-    compile_args = ['-std=c++17', '-O3', '-g0', '-pthread', '-fvisibility=hidden', '-fvisibility-inlines-hidden']
+    compile_args = ['-std=c++17', '-O3', '-g0', '-fno-math-errno', '-fno-trapping-math', '-pthread', '-fvisibility=hidden', '-fvisibility-inlines-hidden']
     link_args = ['-pthread']
 
 setup(

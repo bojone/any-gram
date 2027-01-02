@@ -67,20 +67,20 @@ The Section Map at the top of [`_core.cpp`](../any_gram/_core.cpp) gives line ra
 
 | Section | Operation | Main symbols |
 | :--- | :--- | :--- |
-| [`[1]`](../any_gram/_core.cpp#L112) | Convert probabilities to bits, schedule work, lock, and allocate memory | `token_bits`, `BigAlloc`, `ZeroBuf`, `ag_trim_heap()` |
-| [`[1b]`](../any_gram/_core.cpp#L483) | Lay out, check, and map files; manage containers | `kEdgeLayout`, `select_edge_mode`, `ModelHeader`, `XXH64`, `MMapFile`, `CompactArr`, `RankBits`, `Documents` |
-| [`[2]`](../any_gram/_core.cpp#L1619) | Encode states and build the suffix index | `EdgeStore`, `FlatNode`, `ColdNode12`, `ColdNode16W`, `Pair2Store`, `PackedRep`, `PackedPos<5>`, `PackedPos<6>`; see §3.1 for build functions |
-| [`[3]`](../any_gram/_core.cpp#L3390) | Look up base model discounts | `Discounts` |
-| [`[4]`](../any_gram/_core.cpp#L3466) | Update the document-prefix cache online and support split and bridge operations | `PatriciaTrie`, `TrieCursor` |
-| [`[4b]`](../any_gram/_core.cpp#L3767) | Evaluate gates, attribute contributions, and project updates | `kSchemaTag`, `kInitU16`, `eval_token`, `eval_ord1_cache`, `update` in `gated` |
-| [`[5]`](../any_gram/_core.cpp#L4756) | Organize the model and access the index | `ModelBase`, `CompactModel<IdxT>`; [`[5.1]`](../any_gram/_core.cpp#L4811) layout, [`[5.2]`](../any_gram/_core.cpp#L4874) edge ranges, quantile buckets, and reverse bitmap for one-token contexts, [`[5.3]`](../any_gram/_core.cpp#L5099) node and edge accessors |
-| [`[5.4]`](../any_gram/_core.cpp#L5348) | Exclude a document and advance the cursor | `ExclTable`, `Cursor`; [`[5.5]`](../any_gram/_core.cpp#L6268) leave-one-document-out traversal and `raw_buckets` |
-| [`[5.6]`](../any_gram/_core.cpp#L6483) | Score and generate | Scoring helpers; [`[5.7]`](../any_gram/_core.cpp#L6506) sampling and prefix cursors, [`[5.8]`](../any_gram/_core.cpp#L6586) calibration and scoring, [`[5.9]`](../any_gram/_core.cpp#L7204) prediction and generation |
-| [`[5.10]`](../any_gram/_core.cpp#L7651) | Edit, save, load, repack, and build | `rewrite_flat`, `save_model`, `load_from_mmap`, `repack_hot_nodes`; [`[5.11]`](../any_gram/_core.cpp#L8329) `build_model` |
-| [`[6]`](../any_gram/_core.cpp#L8650) | Prepare batched perturbations | [`[6.1]`](../any_gram/_core.cpp#L8653) `Empirical`, row and edge accumulators, `FastWriteCache`; [`[6.2]`](../any_gram/_core.cpp#L9159) `PerturbTurboBase<IdxT>` |
-| [`[6.3]`](../any_gram/_core.cpp#L9245) | Access states, organize candidates, and combine contributions | `StateRef`; [`[6.4]`](../any_gram/_core.cpp#L9773) `CandidateIndex` and `GenIndex`, [`[6.5]`](../any_gram/_core.cpp#L10704) backoff bridges, [`[6.6]`](../any_gram/_core.cpp#L10958) worker reduction, [`[6.7]`](../any_gram/_core.cpp#L12232) global settlement |
-| [`[6.8]`](../any_gram/_core.cpp#L13884) | Record per-token contributions and share a scan | `PerturbTurboEngine<IdxT>`; [`[6.9]`](../any_gram/_core.cpp#L15947) `scan_corpus_impl`, `AG_PART` instantiation groups |
-| [`[7]`](../any_gram/_core.cpp#L16602) | Enter a session through the C ABI | `build_index`, `load_model_dispatch`, `fit_joint`, `Session`, `extern "C"` |
+| [`[1]`](../any_gram/_core.cpp#L111) | Convert probabilities to bits, schedule work, lock, and allocate memory | `token_bits`, `BigAlloc`, `ZeroBuf`, `ag_trim_heap()` |
+| [`[1b]`](../any_gram/_core.cpp#L426) | Lay out, check, and map files; manage containers | `kEdgeLayout`, `select_edge_mode`, `ModelHeader`, `XXH64`, `MMapFile`, `CompactArr`, `RankBits`, `Documents` |
+| [`[2]`](../any_gram/_core.cpp#L1359) | Encode states and build the suffix index | `EdgeStore`, `FlatNode`, `ColdNode12`, `ColdNode16W`, `Pair2Store`, `PackedRep`, `PackedPos<5>`, `PackedPos<6>`; see §3.1 for build functions |
+| [`[3]`](../any_gram/_core.cpp#L2939) | Look up base model discounts | `Discounts` |
+| [`[4]`](../any_gram/_core.cpp#L3007) | Update the document-prefix cache online and support split and bridge operations | `PatriciaTrie`, `TrieCursor` |
+| [`[4b]`](../any_gram/_core.cpp#L3411) | Evaluate gates, attribute contributions, and project updates | `kSchemaTag`, `kInitU16`, `eval_token`, `eval_ord1_cache`, `update` in `gated` |
+| [`[5]`](../any_gram/_core.cpp#L4404) | Organize the model and access the index | `ModelBase`, `CompactModel<IdxT>`; [`[5.1]`](../any_gram/_core.cpp#L4457) layout, [`[5.2]`](../any_gram/_core.cpp#L4514) edge ranges, quantile buckets, and reverse bitmap for one-token contexts, [`[5.3]`](../any_gram/_core.cpp#L4821) node and edge accessors |
+| [`[5.4]`](../any_gram/_core.cpp#L5096) | Exclude a document and advance the cursor | `ExclTable`, `Cursor`; [`[5.5]`](../any_gram/_core.cpp#L5984) leave-one-document-out traversal and `raw_buckets` |
+| [`[5.6]`](../any_gram/_core.cpp#L6130) | Score and generate | Scoring helpers; [`[5.7]`](../any_gram/_core.cpp#L6153) sampling and prefix cursors, [`[5.8]`](../any_gram/_core.cpp#L6210) calibration and scoring, [`[5.9]`](../any_gram/_core.cpp#L6831) prediction and generation |
+| [`[5.10]`](../any_gram/_core.cpp#L7165) | Edit, save, load, repack, and build | `rewrite_flat`, `save_model`, `load_from_mmap`, `repack_hot_nodes`; [`[5.11]`](../any_gram/_core.cpp#L7713) `build_model` |
+| [`[6]`](../any_gram/_core.cpp#L7995) | Prepare batched perturbations | [`[6.1]`](../any_gram/_core.cpp#L7998) `Empirical`, row and edge accumulators, `FastWriteCache`; [`[6.2]`](../any_gram/_core.cpp#L8500) `PerturbTurboBase<IdxT>` |
+| [`[6.3]`](../any_gram/_core.cpp#L8576) | Access states, organize candidates, and combine contributions | `StateRef`; [`[6.4]`](../any_gram/_core.cpp#L9083) `CandidateIndex` and `GenIndex`, [`[6.5]`](../any_gram/_core.cpp#L10061) backoff bridges, [`[6.6]`](../any_gram/_core.cpp#L10310) worker reduction, [`[6.7]`](../any_gram/_core.cpp#L11719) global settlement |
+| [`[6.8]`](../any_gram/_core.cpp#L13520) | Record per-token contributions and share a scan | `PerturbTurboEngine<IdxT>`; [`[6.9]`](../any_gram/_core.cpp#L15601) `scan_corpus_impl`, `AG_PART` instantiation groups |
+| [`[7]`](../any_gram/_core.cpp#L16261) | Enter a session through the C ABI | `build_index`, `load_model_dispatch`, `fit_joint`, `Session`, `extern "C"` |
 
 ## 2. Index structures and memory layout
 

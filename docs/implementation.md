@@ -67,20 +67,20 @@ Python 通过 C ABI 调用 C++17 内核。每个已拟合或加载的模型句�
 
 | 区段 | 读者要找的操作 | 主要符号 |
 | :--- | :--- | :--- |
-| [`[1]`](../any_gram/_core.cpp#L112) | 比特换算、线程池、锁与内存分配 | `token_bits`、`BigAlloc`、`ZeroBuf`、`ag_trim_heap()` |
-| [`[1b]`](../any_gram/_core.cpp#L483) | 文件布局、校验、映射与容器 | `kEdgeLayout`、`select_edge_mode`、`ModelHeader`、`XXH64`、`MMapFile`、`CompactArr`、`RankBits`、`Documents` |
-| [`[2]`](../any_gram/_core.cpp#L1619) | 编码状态，构建后缀索引 | `EdgeStore`、`FlatNode`、`ColdNode12`、`ColdNode16W`、`Pair2Store`、`PackedRep`、`PackedPos<5>`、`PackedPos<6>`；构建函数见 §3.1 |
-| [`[3]`](../any_gram/_core.cpp#L3390) | 查基座折扣 | `Discounts` |
-| [`[4]`](../any_gram/_core.cpp#L3466) | 在线更新文档前缀缓存，支持拆分与桥接 | `PatriciaTrie`、`TrieCursor` |
-| [`[4b]`](../any_gram/_core.cpp#L3767) | 计算门控、归因和投影更新 | `gated` 中的 `kSchemaTag`、`kInitU16`、`eval_token`、`eval_ord1_cache`、`update` |
-| [`[5]`](../any_gram/_core.cpp#L4756) | 组织模型与访问索引 | `ModelBase`、`CompactModel<IdxT>`；[`[5.1]`](../any_gram/_core.cpp#L4811) 布局、[`[5.2]`](../any_gram/_core.cpp#L4874) 单词上文的边区间、分位桶与反向位图、[`[5.3]`](../any_gram/_core.cpp#L5099) 节点和边访问器 |
-| [`[5.4]`](../any_gram/_core.cpp#L5348) | 扣除文档、推进游标 | `ExclTable`、`Cursor`；[`[5.5]`](../any_gram/_core.cpp#L6268) 留一遍历与 `raw_buckets` |
-| [`[5.6]`](../any_gram/_core.cpp#L6483) | 打分与生成 | 打分辅助函数；[`[5.7]`](../any_gram/_core.cpp#L6506) 采样与前缀游标、[`[5.8]`](../any_gram/_core.cpp#L6586) 校准与打分、[`[5.9]`](../any_gram/_core.cpp#L7204) 预测与生成 |
-| [`[5.10]`](../any_gram/_core.cpp#L7651) | 改写、存取、重排与构建 | `rewrite_flat`、`save_model`、`load_from_mmap`、`repack_hot_nodes`；[`[5.11]`](../any_gram/_core.cpp#L8329) `build_model` |
-| [`[6]`](../any_gram/_core.cpp#L8650) | 准备批量微扰 | [`[6.1]`](../any_gram/_core.cpp#L8653) `Empirical`、行与边累加槽、`FastWriteCache`；[`[6.2]`](../any_gram/_core.cpp#L9159) `PerturbTurboBase<IdxT>` |
-| [`[6.3]`](../any_gram/_core.cpp#L9245) | 访问状态，组织候选，合并贡献 | `StateRef`；[`[6.4]`](../any_gram/_core.cpp#L9773) `CandidateIndex` 与 `GenIndex`、[`[6.5]`](../any_gram/_core.cpp#L10704) 回退桥、[`[6.6]`](../any_gram/_core.cpp#L10958) 线程汇总、[`[6.7]`](../any_gram/_core.cpp#L12232) 全局结算 |
-| [`[6.8]`](../any_gram/_core.cpp#L13884) | 逐词记录与共享扫描 | `PerturbTurboEngine<IdxT>`；[`[6.9]`](../any_gram/_core.cpp#L15947) `scan_corpus_impl`、`AG_PART` 实例化分组 |
-| [`[7]`](../any_gram/_core.cpp#L16602) | 从 C ABI 进入会话 | `build_index`、`load_model_dispatch`、`fit_joint`、`Session`、`extern "C"` |
+| [`[1]`](../any_gram/_core.cpp#L111) | 比特换算、线程池、锁与内存分配 | `token_bits`、`BigAlloc`、`ZeroBuf`、`ag_trim_heap()` |
+| [`[1b]`](../any_gram/_core.cpp#L426) | 文件布局、校验、映射与容器 | `kEdgeLayout`、`select_edge_mode`、`ModelHeader`、`XXH64`、`MMapFile`、`CompactArr`、`RankBits`、`Documents` |
+| [`[2]`](../any_gram/_core.cpp#L1359) | 编码状态，构建后缀索引 | `EdgeStore`、`FlatNode`、`ColdNode12`、`ColdNode16W`、`Pair2Store`、`PackedRep`、`PackedPos<5>`、`PackedPos<6>`；构建函数见 §3.1 |
+| [`[3]`](../any_gram/_core.cpp#L2939) | 查基座折扣 | `Discounts` |
+| [`[4]`](../any_gram/_core.cpp#L3007) | 在线更新文档前缀缓存，支持拆分与桥接 | `PatriciaTrie`、`TrieCursor` |
+| [`[4b]`](../any_gram/_core.cpp#L3411) | 计算门控、归因和投影更新 | `gated` 中的 `kSchemaTag`、`kInitU16`、`eval_token`、`eval_ord1_cache`、`update` |
+| [`[5]`](../any_gram/_core.cpp#L4404) | 组织模型与访问索引 | `ModelBase`、`CompactModel<IdxT>`；[`[5.1]`](../any_gram/_core.cpp#L4457) 布局、[`[5.2]`](../any_gram/_core.cpp#L4514) 单词上文的边区间、分位桶与反向位图、[`[5.3]`](../any_gram/_core.cpp#L4821) 节点和边访问器 |
+| [`[5.4]`](../any_gram/_core.cpp#L5096) | 扣除文档、推进游标 | `ExclTable`、`Cursor`；[`[5.5]`](../any_gram/_core.cpp#L5984) 留一遍历与 `raw_buckets` |
+| [`[5.6]`](../any_gram/_core.cpp#L6130) | 打分与生成 | 打分辅助函数；[`[5.7]`](../any_gram/_core.cpp#L6153) 采样与前缀游标、[`[5.8]`](../any_gram/_core.cpp#L6210) 校准与打分、[`[5.9]`](../any_gram/_core.cpp#L6831) 预测与生成 |
+| [`[5.10]`](../any_gram/_core.cpp#L7165) | 改写、存取、重排与构建 | `rewrite_flat`、`save_model`、`load_from_mmap`、`repack_hot_nodes`；[`[5.11]`](../any_gram/_core.cpp#L7713) `build_model` |
+| [`[6]`](../any_gram/_core.cpp#L7995) | 准备批量微扰 | [`[6.1]`](../any_gram/_core.cpp#L7998) `Empirical`、行与边累加槽、`FastWriteCache`；[`[6.2]`](../any_gram/_core.cpp#L8500) `PerturbTurboBase<IdxT>` |
+| [`[6.3]`](../any_gram/_core.cpp#L8576) | 访问状态，组织候选，合并贡献 | `StateRef`；[`[6.4]`](../any_gram/_core.cpp#L9083) `CandidateIndex` 与 `GenIndex`、[`[6.5]`](../any_gram/_core.cpp#L10061) 回退桥、[`[6.6]`](../any_gram/_core.cpp#L10310) 线程汇总、[`[6.7]`](../any_gram/_core.cpp#L11719) 全局结算 |
+| [`[6.8]`](../any_gram/_core.cpp#L13520) | 逐词记录与共享扫描 | `PerturbTurboEngine<IdxT>`；[`[6.9]`](../any_gram/_core.cpp#L15601) `scan_corpus_impl`、`AG_PART` 实例化分组 |
+| [`[7]`](../any_gram/_core.cpp#L16261) | 从 C ABI 进入会话 | `build_index`、`load_model_dispatch`、`fit_joint`、`Session`、`extern "C"` |
 
 ## 2. 索引结构与内存布局
 

@@ -135,6 +135,8 @@ def _compile_core(source, target, include=None):
     compile_flags = [
         '-std=c++17',
         '-O3',
+        '-fno-math-errno',
+        '-fno-trapping-math',
         '-fPIC',
         '-pthread',
         '-fvisibility=hidden',
